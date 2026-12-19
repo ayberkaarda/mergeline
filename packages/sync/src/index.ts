@@ -1,0 +1,29 @@
+export { backoffDelay, type BackoffOptions } from './backoff.js';
+export { ChunkAssembler, encodeFrames, type ChunkAssemblerOptions } from './chunking.js';
+export {
+  SimulatedLink,
+  type AcceptFn,
+  type LinkConditions,
+  type LinkStats,
+  type SimulatedLinkOptions,
+} from './memory-transport.js';
+export * from './protocol.js';
+export {
+  SyncProvider,
+  type SyncError,
+  type SyncProviderEvents,
+  type SyncProviderOptions,
+  type SyncStatus,
+  type TokenSource,
+} from './provider.js';
+export { MemoryQueueStore, type OutboundQueueStore, type QueuedUpdate } from './queue.js';
+export {
+  webSocketTransport,
+  type CloseInfo,
+  type Transport,
+  type TransportFactory,
+  type TransportHandlers,
+  type WebSocketConstructor,
+  type WebSocketLike,
+  type WebSocketTransportOptions,
+} from './transport.js';

@@ -1,0 +1,245 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import * as Y from 'yjs';
+import { SimulatedLink, type LinkConditions } from './memory-transport.js';
+import { ErrorCode } from './protocol.js';
+import { SyncProvider, type SyncError, type SyncProviderOptions } from './provider.js';
+import { MemoryQueueStore } from './queue.js';
+import { MemoryUpdateLog, RoomHost, type RoomHostOptions } from './server.js';
+import { prng, waitFor } from './test-utils.js';
+
+const DOC = 'doc-1';
+const FAST_BACKOFF = { baseMs: 5, maxMs: 40 };
+
+describe('SyncProvider with RoomHost over a simulated link', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  });
+
+  function setup(hostOptions: Partial<RoomHostOptions> = {}) {
+    const log = new MemoryUpdateLog();
+    const host = new RoomHost({ log, idleRoomMs: 20, ...hostOptions });
+    cleanups.push(() => host.close());
+
+    function client(
+      options: SyncProviderOptions & { conditions?: Partial<LinkConditions>; seed?: number } = {},
+      doc = new Y.Doc(),
+    ) {
+      const { conditions, seed, ...providerOptions } = options;
+      const link = new SimulatedLink({
+        accept: (socket) => host.accept(DOC, socket, `peer-${doc.clientID}`),
+        ...(seed === undefined ? {} : { random: prng(seed) }),
+        ...conditions,
+      });
+      const provider = new SyncProvider(doc, DOC, link.transport, {
+        backoff: FAST_BACKOFF,
+        ...providerOptions,
+      });
+      const errors: SyncError[] = [];
+      provider.on('error', (error) => errors.push(error));
+      cleanups.push(() => provider.destroyAsync());
+      return { doc, text: doc.getText('t'), provider, link, errors };
+    }
+    return { log, host, client };
+  }
+
+  it('converges two clients after concurrent edits', async () => {
+    const { client } = setup();
+    const a = client();
+    const b = client();
+    await Promise.all([a.provider.whenSynced(), b.provider.whenSynced()]);
+    a.text.insert(0, 'hello ');
+    b.text.insert(0, 'world ');
+    await waitFor(() => a.text.toString() === b.text.toString() && a.text.length === 12);
+    await Promise.all([a.provider.whenSynced(), b.provider.whenSynced()]);
+    expect(a.provider.pendingUpdates).toBe(0);
+  });
+
+  it('reports status transitions', async () => {
+    const { client } = setup();
+    const a = client({ connect: false });
+    const seen: string[] = [];
+    a.provider.on('status', (status) => seen.push(status));
+    expect(a.provider.status).toBe('offline');
+    a.provider.connect();
+    await a.provider.whenSynced();
+    a.text.insert(0, 'x');
+    await waitFor(() => seen.at(-1) === 'synced' && seen.includes('syncing'));
+    a.provider.disconnect();
+    await waitFor(() => a.provider.status === 'offline');
+    expect(seen).toEqual(['connecting', 'online', 'synced', 'syncing', 'synced', 'offline']);
+  });
+
+  it('merges edits made offline on both sides once the cable is back', async () => {
+    const { client } = setup();
+    const a = client();
+    const b = client();
+    await Promise.all([a.provider.whenSynced(), b.provider.whenSynced()]);
+    a.text.insert(0, 'The cat');
+    await waitFor(() => b.text.toString() === 'The cat');
+
+    a.link.setOnline(false);
+    await waitFor(() => a.provider.status === 'offline');
+    a.text.insert(4, 'fast ');
+    b.text.insert(4, 'very ');
+    await waitFor(() => a.provider.pendingUpdates > 0);
+
+    a.link.setOnline(true);
+    await waitFor(() => a.provider.synced && b.provider.synced && a.provider.pendingUpdates === 0);
+    await waitFor(() => a.text.toString() === b.text.toString());
+    expect(a.text.toString()).toMatch(/^The (fast very |very fast )cat$/);
+  });
+
+  it('catches up a late joiner from the log after the room was evicted', async () => {
+    const { client, host, log } = setup({ compactAfterUpdates: 3 });
+    const a = client();
+    await a.provider.whenSynced();
+    for (const word of ['one ', 'two ', 'three ', 'four ']) {
+      a.text.insert(a.text.length, word);
+      await a.provider.whenSynced();
+    }
+    await a.provider.destroyAsync();
+    // The room empties, is evicted and compacted into a snapshot.
+    await waitFor(() => host.roomCount === 0 && log.size(DOC) === 0, 2_000, 'compaction');
+    expect(await log.latestSnapshot(DOC)).toBeDefined();
+
+    const late = client();
+    await late.provider.whenSynced();
+    expect(late.text.toString()).toBe('one two three four ');
+  });
+
+  it('keeps unacknowledged edits in a persistent queue across a restart', async () => {
+    const { client } = setup();
+    const queue = new MemoryQueueStore();
+    const close = queue.close.bind(queue);
+    queue.close = () => Promise.resolve(); // keep it alive for the second provider
+    cleanups.push(close);
+
+    const first = client({ queue, conditions: { online: false } });
+    first.text.insert(0, 'offline edit');
+    await waitFor(() => first.provider.pendingUpdates === 1);
+    await first.provider.destroyAsync();
+    expect(await queue.load()).toHaveLength(1);
+
+    // A fresh document (as after a reload without local persistence) restores the edit from
+    // the queue and delivers it.
+    const second = client({ queue });
+    await second.provider.ready;
+    expect(second.text.toString()).toBe('offline edit');
+    await second.provider.whenSynced();
+    await waitFor(() => second.provider.pendingUpdates === 0);
+    expect(await queue.load()).toEqual([]);
+
+    const reader = client();
+    await reader.provider.whenSynced();
+    expect(reader.text.toString()).toBe('offline edit');
+  });
+
+  it('merges a long offline queue into a single entry', async () => {
+    const { client } = setup();
+    const a = client({ maxQueueEntries: 10, conditions: { online: false } });
+    for (let i = 0; i < 25; i++) a.text.insert(a.text.length, `${i},`);
+    await waitFor(() => a.provider.pendingUpdates > 0 && a.provider.pendingUpdates <= 10);
+    a.link.setOnline(true);
+    a.provider.disconnect();
+    a.provider.connect();
+    await a.provider.whenSynced();
+    const b = client();
+    await b.provider.whenSynced();
+    expect(b.text.toString()).toBe(a.text.toString());
+  });
+
+  it('sends a large offline delta in chunks', async () => {
+    const { client } = setup({ maxMessageBytes: 8 << 20 });
+    const a = client({ conditions: { online: false }, maxFrameBytes: 64 * 1024 });
+    const big = 'x'.repeat(1_500_000);
+    a.text.insert(0, big);
+    a.link.setOnline(true);
+    a.provider.disconnect();
+    a.provider.connect();
+    await a.provider.whenSynced();
+    expect(a.link.stats.framesUp).toBeGreaterThan(20);
+
+    const b = client({ maxFrameBytes: 64 * 1024 });
+    await b.provider.whenSynced();
+    expect(b.text.length).toBe(big.length);
+  });
+
+  it('shares awareness and removes a peer when it goes offline', async () => {
+    const { client } = setup();
+    const a = client();
+    const b = client();
+    a.provider.awareness.setLocalStateField('user', { name: 'Ada' });
+    await Promise.all([a.provider.whenSynced(), b.provider.whenSynced()]);
+    await waitFor(
+      () =>
+        (b.provider.awareness.getStates().get(a.doc.clientID) as { user?: { name: string } })?.user
+          ?.name === 'Ada',
+    );
+    b.provider.awareness.setLocalStateField('user', { name: 'Bob' });
+    await waitFor(() => a.provider.awareness.getStates().has(b.doc.clientID));
+
+    a.link.setOnline(false);
+    await waitFor(() => !b.provider.awareness.getStates().has(a.doc.clientID));
+    // A also forgets everyone else while it is offline.
+    expect(a.provider.awareness.getStates().has(b.doc.clientID)).toBe(false);
+
+    a.link.setOnline(true);
+    await waitFor(() => b.provider.awareness.getStates().has(a.doc.clientID));
+  });
+
+  it('reconnects with backoff while the network is down', async () => {
+    const { client } = setup();
+    const a = client({ conditions: { online: false }, backoff: { baseMs: 10, maxMs: 10 } });
+    await waitFor(() => a.link.stats.connections === 0 && a.provider.status === 'offline');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(a.provider.status).toBe('offline');
+    a.link.setOnline(true);
+    await a.provider.whenSynced();
+    expect(a.link.stats.connections).toBe(1);
+  });
+
+  it('rejects a bad token and retries with a fresh one', async () => {
+    const { client } = setup({ authorize: (_doc, token) => token === 'good' });
+    let calls = 0;
+    const a = client({ token: () => (++calls === 1 ? 'bad' : 'good') });
+    await a.provider.whenSynced();
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(a.errors.map((error) => error.code)).toContain(ErrorCode.Unauthorized);
+  });
+
+  it('converges under latency, jitter and packet loss', async () => {
+    const { client } = setup();
+    const lossy = {
+      latencyMs: 5,
+      jitterMs: 10,
+      dropRate: 0.15,
+    };
+    const options = { ackTimeoutMs: 150, resyncIntervalMs: 100 };
+    const a = client({ ...options, conditions: lossy, seed: 11 });
+    const b = client({ ...options, conditions: lossy, seed: 12 });
+    const c = client({ ...options, seed: 13 });
+    const random = prng(99);
+    const clients = [a, b, c];
+    for (let i = 0; i < 60; i++) {
+      const target = clients[Math.floor(random() * clients.length)]!;
+      const pos = Math.floor(random() * (target.text.length + 1));
+      if (target.text.length > 0 && random() < 0.25) {
+        target.text.delete(Math.min(pos, target.text.length - 1), 1);
+      } else {
+        target.text.insert(pos, String.fromCharCode(97 + (i % 26)));
+      }
+      if (i % 10 === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    a.link.set({ dropRate: 0 });
+    b.link.set({ dropRate: 0 });
+    await waitFor(
+      () =>
+        a.text.toString() === c.text.toString() &&
+        b.text.toString() === c.text.toString() &&
+        clients.every((x) => x.provider.synced && x.provider.pendingUpdates === 0),
+      10_000,
+      'convergence',
+    );
+  });
+});
