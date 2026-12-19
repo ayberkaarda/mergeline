@@ -277,7 +277,8 @@
     overflow-x: auto;
   }
 
-  .bench .sc-bar {
-    grid-template-columns: 112px minmax(0, 1fr) 64px;
+  /* Three short columns fit a phone; labels wrap instead of scrolling the values away. */
+  .bench-all.sc-scrollx .sc-table {
+    min-width: 0;
   }
 }
