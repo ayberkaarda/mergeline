@@ -30,6 +30,14 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
       # Demo stack: hand out room tokens to the bundled web app. Turn off for real deployments.
       DEMO_TOKENS: ${DEMO_TOKENS:-true}
+      # Traces and metrics go to the collector of the `observability` profile. Without that
+      # profile the exports fail quietly; OTEL_SDK_DISABLED=true or an empty endpoint turns them
+      # off. See docs/observability.md.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT-http://otel-collector:4318}
+      OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
+      OTEL_SERVICE_NAME: mergeline-relay
+      OTEL_METRIC_EXPORT_INTERVAL: '5000'
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-1}
     ports:
       - '${RELAY_PORT:-8787}:8787'
     depends_on:
@@ -46,6 +54,94 @@ services:
     depends_on:
       relay:
         condition: service_healthy
+
+  # ---- Demo load (docker compose --profile demo up): bots typing into a few rooms ----
+
+  loadgen:
+    profiles: [demo]
+    image: mergeline-relay:local
+    restart: unless-stopped
+    command: ['node', '--conditions=mergeline-dist', 'dist/loadgen.js']
+    environment:
+      RELAY_URL: http://relay:8787
+      LOADGEN_ROOMS: ${LOADGEN_ROOMS:-3}
+      LOADGEN_BOTS_PER_ROOM: ${LOADGEN_BOTS_PER_ROOM:-2}
+      LOADGEN_TYPING_MS: ${LOADGEN_TYPING_MS:-250}
+      # Must be one of the relay's ALLOWED_ORIGINS to receive demo room tokens.
+      LOADGEN_ORIGIN: http://localhost:8080
+    healthcheck:
+      disable: true
+    depends_on:
+      relay:
+        condition: service_healthy
+
+  # ---- Observability (docker compose --profile observability up): docs/observability.md ----
+
+  otel-collector:
+    profiles: [observability]
+    image: otel/opentelemetry-collector:0.167.0
+    restart: unless-stopped
+    command: ['--config=/etc/otelcol/config.yaml']
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    depends_on:
+      - tempo
+
+  tempo:
+    profiles: [observability]
+    image: grafana/tempo:2.10.11
+    restart: unless-stopped
+    command: ['-config.file=/etc/tempo/tempo.yaml']
+    volumes:
+      - ./observability/tempo.yaml:/etc/tempo/tempo.yaml:ro
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    # Loopback only.
+    ports:
+      - '127.0.0.1:${PROMETHEUS_PORT:-9090}:9090'
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q --spider http://127.0.0.1:9090/-/ready || exit 1']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  grafana:
+    profiles: [observability]
+    image: grafana/grafana:13.4.0
+    restart: unless-stopped
+    environment:
+      # Anyone who can reach the port may view dashboards; editing needs the admin login.
+      GF_AUTH_ANONYMOUS_ENABLED: 'true'
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-mergeline-grafana-change-me}
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/mergeline-relay.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    # Loopback only.
+    ports:
+      - '127.0.0.1:${GRAFANA_PORT:-3000}:3000'
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      tempo:
+        condition: service_started
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q --spider http://127.0.0.1:3000/api/health || exit 1']
+      interval: 5s
+      timeout: 3s
+      retries: 30
 
 volumes:
   pgdata:
