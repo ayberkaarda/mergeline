@@ -118,3 +118,17 @@ a {
     padding: var(--space-4);
   }
 }
+
+.update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-6);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-surface-raised);
+}
+
+.update-banner__error {
+  color: var(--color-danger);
+}

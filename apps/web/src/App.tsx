@@ -1,5 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { Link } from './components/Link';
+import { UpdateBanner } from './components/UpdateBanner';
 import { appInfo } from './appInfo';
 import { DocumentListPage } from './pages/DocumentListPage';
 import { useRoute } from './router';
@@ -22,6 +23,7 @@ export function App() {
         </Link>
         <span className="app-header__tagline">{appInfo.tagline}</span>
       </header>
+      <UpdateBanner />
       <main className="app-main">
         <StoreProvider>
           {route.name === 'documents' && <DocumentListPage />}
