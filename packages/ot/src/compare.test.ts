@@ -132,6 +132,25 @@ describe('classic scenarios', () => {
     expect(welcome?.cause).toBeUndefined();
   });
 
+  it('report only real online and outage transitions', () => {
+    for (const seed of [1, 42, 1234]) {
+      const { ot, crdt } = compareScenario(randomScenario(seed));
+      for (const run of [ot, crdt]) {
+        const up = new Map<string, boolean>();
+        for (const event of run.timeline) {
+          if (!['offline', 'online', 'server-down', 'server-up'].includes(event.kind)) continue;
+          const goesUp = event.kind === 'online' || event.kind === 'server-up';
+          expect(up.get(event.actor) ?? true, `${seed} ${run.engine} ${event.t}`).not.toBe(goesUp);
+          up.set(event.actor, goesUp);
+        }
+      }
+    }
+    // Seed 42 schedules everyone online at the end although only some clients are offline then.
+    const { ot } = compareScenario(randomScenario(42));
+    const end = Math.max(...randomScenario(42).steps.map((s) => s.at));
+    expect(ot.timeline.filter((e) => e.t === end && e.kind === 'online').length).toBeLessThan(3);
+  });
+
   it('rebase a long offline session on reconnect', () => {
     const { ot, crdt } = compareScenario(offlineBurst);
     const [checkpoint] = ot.checkpoints;

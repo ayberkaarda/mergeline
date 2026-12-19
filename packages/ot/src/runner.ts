@@ -388,22 +388,33 @@ export function runWith(
           break;
         }
         case 'offline':
-        case 'online':
-          nodeOf(nodes, step.client).setUp(step.kind === 'online');
-          recorder.event({
-            actor: step.client,
-            kind: step.kind,
-            detail: `${step.client} ${step.kind}`,
-          });
+        case 'online': {
+          // A step that sets the state the node is already in (random scenarios end by putting
+          // everyone online) still refreshes its links but is not reported as a transition.
+          const node = nodeOf(nodes, step.client);
+          const changes = node.up !== (step.kind === 'online');
+          node.setUp(step.kind === 'online');
+          if (changes) {
+            recorder.event({
+              actor: step.client,
+              kind: step.kind,
+              detail: `${step.client} ${step.kind}`,
+            });
+          }
           break;
+        }
         case 'conditions':
           serverLinks.get(step.client)?.set(step.conditions);
           break;
         case 'server-down':
-        case 'server-up':
+        case 'server-up': {
+          const changes = serverNode.up !== (step.kind === 'server-up');
           serverNode.setUp(step.kind === 'server-up');
-          recorder.event({ actor: SERVER, kind: step.kind, detail: step.kind.replace('-', ' ') });
+          if (changes) {
+            recorder.event({ actor: SERVER, kind: step.kind, detail: step.kind.replace('-', ' ') });
+          }
           break;
+        }
         case 'checkpoint': {
           const snapshot = texts();
           const values = Object.values(snapshot);
