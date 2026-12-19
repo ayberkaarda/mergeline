@@ -85,7 +85,7 @@ never forces the whole log into memory.
 | Endpoint           | Purpose                                                                                  |
 | ------------------ | ---------------------------------------------------------------------------------------- |
 | `GET /healthz`     | Liveness and storage check: `{"status":"ok","storage":"postgres","rooms":0,"clients":0}` |
-| `POST /token`      | Issues a room token for `{"docId":"..."}` (demo-grade, origin-checked)                   |
+| `POST /token`      | Issues a room token for `{"docId":"..."}` (demo only: `DEMO_TOKENS`, origin-checked)     |
 | `WS /rooms/:docId` | Binary sync protocol for one document, see [protocol.md](protocol.md)                    |
 
 ## Sync
