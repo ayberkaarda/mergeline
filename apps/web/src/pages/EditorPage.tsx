@@ -182,9 +182,27 @@ function OpenDocument({
         <div className="sc-editor editor-page__scroll editor-page__scroll--locked">
           <LockedDocument docId={meta.id} reason={locked} onUnlock={sync.unlock} />
         </div>
+      ) : doc && !sync.open && encryption.status !== 'unknown' ? (
+        // Not shown, nor editable, before the relay accepts a key this browser has not used yet.
+        <div className="sc-editor editor-page__scroll editor-page__scroll--locked">
+          <section className="notice locked-document" aria-live="polite">
+            <span className="notice__icon locked-document__icon" aria-hidden="true">
+              <Icon name="key" />
+            </span>
+            <h1 className="notice__title">
+              {encryption.status === 'encrypted' ? 'Checking the key' : 'Checking the document'}
+            </h1>
+            <p className="notice__text">{checkingText(encryption.status, sync.state)}</p>
+          </section>
+        </div>
       ) : (
         <div className="sc-editor editor-page__scroll">
           <div className="sc-page editor-page__page">
+            {sync.notice && (
+              <p className="app-status editor-page__notice" role="status">
+                {sync.notice}
+              </p>
+            )}
             <TitleField meta={meta} onDirtyChange={setTitleDirty} />
             {opened.status === 'loading' && <p className="app-status">Opening document…</p>}
             {opened.status === 'error' && (
@@ -197,7 +215,7 @@ function OpenDocument({
                 </button>
               </div>
             )}
-            {doc && presence.ready && (
+            {doc && presence.ready && sync.open && (
               <DocumentEditor
                 document={doc}
                 className="editor-page__editor"
@@ -227,6 +245,14 @@ function OpenDocument({
       </footer>
     </article>
   );
+}
+
+function checkingText(status: string, state: string): string {
+  const what =
+    status === 'encrypted'
+      ? 'This browser has not opened the document with this key before, so it opens once the relay accepts the key.'
+      : 'The relay has not confirmed yet whether this document is encrypted, so it opens once the relay answers.';
+  return state === 'offline' ? `${what} Reconnect to continue.` : what;
 }
 
 /**

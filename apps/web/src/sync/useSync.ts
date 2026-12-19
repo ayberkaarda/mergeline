@@ -9,14 +9,30 @@ import {
   DocumentCipher,
   generateSecret,
   type LockReason,
+  RotationOutcomeUnknownError,
   SyncProvider,
   webSocketTransport,
 } from '@mergeline/sync';
 import { IndexedDbQueueStore } from '@mergeline/sync/idb';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SyncState } from '../components/SyncStatus';
-import { getKey, type KeyRecord, putKey } from '../e2e/keyStore';
-import { capturedKeyStored, sameBytes } from '../e2e/link';
+import {
+  abandonRotation,
+  beginRotation,
+  candidates,
+  getKey,
+  isPlainVerified,
+  isTrusted,
+  type KeyRecord,
+  markPlain,
+  onKeysChanged,
+  promoteKey,
+  rejectKey,
+  sameBytes,
+  stageKey,
+  withDocumentLock,
+} from '../e2e/keyStore';
+import { capturedKeyStored } from '../e2e/link';
 import { fetchRoomToken, roomUrl } from './relay';
 
 /** End-to-end encryption of the open document, as the editor shows it. */
@@ -37,51 +53,102 @@ export interface SyncSnapshot {
   /** Local updates not yet acknowledged by the relay. */
   readonly queued: number;
   readonly encryption: Encryption;
+  /** The relay accepted this browser (and its key) in this session. */
+  readonly accepted: boolean;
+  /**
+   * Whether the document may be shown and edited: the relay accepted it, or this browser trusts
+   * its key offline (it created the document, or the relay accepted the key before).
+   */
+  readonly open: boolean;
+  /** Something to tell the user about the key, such as a link whose key was refused. */
+  readonly notice: string | undefined;
   /** Replaces the document key (encrypted documents, while synced). */
   readonly rotateKey: () => Promise<void>;
-  /** Stores a key typed or pasted into the locked state and tries again. */
+  /** Tries a key typed or pasted into the locked state. */
   readonly unlock: (secret: Uint8Array) => Promise<void>;
 }
+
+type State = Omit<SyncSnapshot, 'rotateKey' | 'unlock' | 'notice'>;
 
 const INITIAL = {
   state: 'local',
   queued: 0,
   encryption: { status: 'unknown' },
-} as const satisfies Omit<SyncSnapshot, 'rotateKey' | 'unlock'>;
+  accepted: false,
+  open: false,
+} as const satisfies State;
+
+const LOCKED = {
+  state: 'offline',
+  queued: 0,
+  encryption: { status: 'locked', reason: 'key-rejected' },
+  accepted: false,
+  open: false,
+} as const satisfies State;
+
+const LINK_REFUSED =
+  'The key in the link you opened does not open this document (it may be outdated). This ' +
+  'browser keeps the key it had.';
 
 /** Shared map in the document that carries its title to collaborators. */
 export const META_MAP = 'meta';
+
+interface Active {
+  readonly provider: SyncProvider;
+  readonly docId: string;
+  /** The key the provider uses; it changes when this tab rotates. */
+  key: Uint8Array | undefined;
+}
 
 /**
  * Connects an open document to the relay once its local state has loaded, keeps its title in
  * sync through the document itself, and reports the sync state and the queue length. Presence
  * travels through the given awareness (see `usePresence`). Local edits never wait for this: they
  * are stored on the device first and delivered whenever the relay is reachable.
+ *
+ * Encrypted documents try their keys in order (a staged link key, the key, pending rotations)
+ * and promote a key only after the relay accepted it; a refused one moves on to the next and
+ * never deletes the key this browser had.
  */
 export function useSync(
   doc: CollaborativeDocument | undefined,
   store: DocumentStore,
   awareness: Awareness | undefined,
 ): SyncSnapshot {
-  const [snapshot, setSnapshot] = useState<Omit<SyncSnapshot, 'rotateKey' | 'unlock'>>(INITIAL);
-  // Bumped to start over with a key that changed (rotated here or in another tab, or unlocked).
+  const [snapshot, setSnapshot] = useState<State>(INITIAL);
+  const [notice, setNotice] = useState<string | undefined>(undefined);
+  // Bumped to start over with another key (refused, rotated elsewhere, staged or unlocked).
   const [generation, setGeneration] = useState(0);
-  const current = useRef<{ provider: SyncProvider; key: KeyRecord } | undefined>(undefined);
+  const current = useRef<Active | undefined>(undefined);
+  /** Keys the relay refused in this session, by document: never tried again unless pasted. */
+  const refused = useRef(new Map<string, Set<string>>());
 
   useEffect(() => {
     if (!(doc instanceof YjsDocument) || !awareness) return;
     let provider: SyncProvider | undefined;
-    let key: KeyRecord | undefined;
-    let cipher: DocumentCipher | undefined;
+    let record: KeyRecord | undefined;
+    /** The key this provider started with. */
+    let started: Uint8Array | undefined;
+    let trusted = false;
+    let accepted = false;
     let stopTitleSync: (() => void) | undefined;
     let cancelled = false;
-
-    /** The key in use: the one loaded, or the one a rotation in this tab switched to. */
+    let refusedHere = refused.current.get(doc.id);
+    if (!refusedHere) {
+      refusedHere = new Set();
+      refused.current.set(doc.id, refusedHere);
+    }
+    const refusedKeys = refusedHere;
+    const usable = (next: KeyRecord | undefined) =>
+      next ? candidates(next).filter((key) => !refusedKeys.has(hex(key))) : [];
+    const restart = () => {
+      if (!cancelled) setGeneration((n) => n + 1);
+    };
     const activeKey = () =>
-      current.current && current.current.provider === provider ? current.current.key : key;
+      current.current && current.current.provider === provider ? current.current.key : started;
 
     const update = () => {
-      if (!provider) return;
+      if (!provider || cancelled) return;
       const key = activeKey();
       const state: SyncState =
         provider.status === 'offline'
@@ -94,49 +161,71 @@ export function useSync(
         : key && provider.cipher
           ? {
               status: 'encrypted',
-              key,
+              key: shown(doc.id, record, key),
               fingerprint: provider.cipher.fingerprint,
               epoch: provider.keyEpoch,
             }
           : { status: 'plain' };
-      setSnapshot({ state, queued: provider.pendingUpdates, encryption });
+      const open = !provider.locked && (accepted || trusted);
+      setSnapshot({ state, queued: provider.pendingUpdates, encryption, accepted, open });
+    };
+
+    const onAccepted = () => {
+      if (accepted) return;
+      accepted = true;
+      update();
+      const key = activeKey();
+      const remembered = key
+        ? promoteKey(doc.id, key).then((next) => {
+            record = next;
+            update();
+          })
+        : markPlain(doc.id);
+      remembered.catch(() => undefined);
     };
 
     const onLocked = (reason: LockReason) => {
-      void (async () => {
-        // A rotation this browser started may have reached the relay without its answer: the
-        // pending key then opens the document.
-        const stored = await getKey(doc.id).catch(() => undefined);
-        if (cancelled) return;
-        if (reason === 'key-rejected' && stored?.pending) {
-          await putKey({
-            ...stored,
-            secret: stored.pending,
-            pending: undefined,
-            source: 'rotated',
-          });
-          if (!cancelled) setGeneration((n) => n + 1);
-          return;
-        }
-        // Another tab rotated the key, or a link brought a new one: start over with it.
-        const inUse = activeKey();
-        if (stored && (!inUse || !sameBytes(stored.secret, inUse.secret))) {
-          setGeneration((n) => n + 1);
-          return;
-        }
+      const key = activeKey();
+      if (reason !== 'key-rejected' || !key) {
         update();
-      })();
+        return;
+      }
+      // Try the next key; the refused one is never deleted if it is this browser's key.
+      refusedKeys.add(hex(key));
+      const wasStaged = record?.staged !== undefined && sameBytes(record.staged, key);
+      void rejectKey(doc.id, key)
+        .catch(() => undefined)
+        .then(() => {
+          if (cancelled) return;
+          if (wasStaged) setNotice(LINK_REFUSED);
+          restart();
+        });
     };
 
     doc.whenLoaded
       .then(async () => {
         await capturedKeyStored();
-        key = await getKey(doc.id);
-        cipher = key ? await DocumentCipher.create(doc.id, key.secret) : undefined;
+        record = await getKey(doc.id);
+        if (!record) {
+          trusted = await isPlainVerified(doc.id).catch(() => false);
+          return 'connect' as const;
+        }
+        const first = usable(record)[0];
+        if (!first) return 'locked' as const;
+        started = first;
+        trusted = sameBytes(first, record.secret) && isTrusted(record);
+        return { cipher: await DocumentCipher.create(doc.id, first) };
       })
       .then(
-        () => {
+        (outcome) => {
           if (cancelled) return;
+          if (outcome === 'locked') {
+            // Every key this browser has was refused: wait for one that might work.
+            setNotice(undefined);
+            setSnapshot(LOCKED);
+            return;
+          }
+          const cipher = outcome === 'connect' ? undefined : outcome.cipher;
           stopTitleSync = syncTitle(doc, store);
           provider = new SyncProvider(doc.ydoc, doc.id, webSocketTransport(roomUrl(doc.id)), {
             token: () => fetchRoomToken(doc.id),
@@ -144,16 +233,36 @@ export function useSync(
             awareness,
             ...(cipher ? { encryption: cipher } : {}),
           });
-          if (key) current.current = { provider, key };
+          current.current = { provider, docId: doc.id, key: started };
           provider.on('status', update);
           provider.on('pending', update);
           provider.on('locked', onLocked);
+          provider.on('accepted', onAccepted);
           // The browser knows about lost connectivity before a half-open socket would time out.
           if (!navigator.onLine) provider.disconnect();
           update();
         },
         () => undefined,
       );
+
+    // A key that changed elsewhere (another tab rotated, a link was opened, a key was pasted):
+    // start over if it is now the first one worth trying.
+    const stopKeys = onKeysChanged(() => {
+      void getKey(doc.id).then(
+        (next) => {
+          if (cancelled) return;
+          const first = usable(next)[0];
+          const key = activeKey();
+          if (first && (!key || !sameBytes(first, key))) {
+            restart();
+            return;
+          }
+          record = next;
+          update();
+        },
+        () => undefined,
+      );
+    });
     const goOffline = () => provider?.disconnect();
     const goOnline = () => provider?.connect();
     window.addEventListener('offline', goOffline);
@@ -161,6 +270,7 @@ export function useSync(
 
     return () => {
       cancelled = true;
+      stopKeys();
       window.removeEventListener('offline', goOffline);
       window.removeEventListener('online', goOnline);
       stopTitleSync?.();
@@ -172,48 +282,63 @@ export function useSync(
 
   const rotateKey = useCallback(async () => {
     const active = current.current;
-    if (!active) throw new Error('This document is not end-to-end encrypted.');
-    const { provider, key } = active;
-    const secret = generateSecret();
-    // Written first: if the page dies after the relay switched keys, the new key is not lost.
-    await putKey({ ...key, pending: secret });
-    try {
-      await provider.rotateKey(await DocumentCipher.create(key.docId, secret));
-    } catch (error) {
-      await putKey({ ...key, pending: undefined }).catch(() => undefined);
-      throw error;
-    }
-    const rotated: KeyRecord = { docId: key.docId, secret, addedAt: Date.now(), source: 'rotated' };
-    await putKey(rotated);
-    if (current.current?.provider === provider) {
-      current.current = { provider, key: rotated };
-      setSnapshot((previous) =>
-        previous.encryption.status === 'encrypted'
-          ? {
-              ...previous,
-              encryption: {
-                status: 'encrypted',
-                key: rotated,
-                fingerprint: provider.cipher?.fingerprint ?? previous.encryption.fingerprint,
-                epoch: provider.keyEpoch,
-              },
-            }
-          : previous,
-      );
-    }
+    const from = active?.key;
+    if (!active || !from) throw new Error('This document is not end-to-end encrypted.');
+    const { provider, docId } = active;
+    // One rotation per document at a time, across every tab of this browser.
+    await withDocumentLock(docId, async () => {
+      const secret = generateSecret();
+      // Recorded first, and only if this tab's key is still the key: if the page dies after the
+      // relay switched keys, the new key is not lost.
+      await beginRotation(docId, from, secret);
+      try {
+        await provider.rotateKey(await DocumentCipher.create(docId, secret));
+      } catch (error) {
+        if (error instanceof RotationOutcomeUnknownError) {
+          throw new Error(
+            'The connection was lost before the relay confirmed the new key. Both keys stay in ' +
+              'this browser, and the one the relay accepts is used when it reconnects.',
+            { cause: error },
+          );
+        }
+        // The rotation certainly did not happen: the old key stays the key.
+        await abandonRotation(docId, secret).catch(() => undefined);
+        throw new Error(`The key was not rotated: ${describe(error)}`, { cause: error });
+      }
+      if (current.current?.provider === provider) current.current.key = secret;
+      // If this write fails the pending copy remains, and is promoted on the next connection.
+      await promoteKey(docId, secret).catch(() => undefined);
+    });
   }, []);
 
   const docId = doc?.id;
   const unlock = useCallback(
     async (secret: Uint8Array) => {
       if (!docId) return;
-      await putKey({ docId, secret, addedAt: Date.now(), source: 'link' });
+      // Pasted on purpose: try it even if it was refused before.
+      refused.current.get(docId)?.delete(hex(secret));
+      setNotice(undefined);
+      await stageKey(docId, secret);
       setGeneration((n) => n + 1);
     },
     [docId],
   );
 
-  return { ...snapshot, rotateKey, unlock };
+  return { ...snapshot, notice, rotateKey, unlock };
+}
+
+/** The record to show for the key in use (a staged or pending key has none of its own yet). */
+function shown(docId: string, record: KeyRecord | undefined, key: Uint8Array): KeyRecord {
+  if (record && sameBytes(record.secret, key)) return record;
+  return { docId, secret: key, addedAt: Date.now(), source: 'link' };
+}
+
+function hex(bytes: Uint8Array): string {
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**

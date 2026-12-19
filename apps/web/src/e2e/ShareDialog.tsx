@@ -70,7 +70,7 @@ export function ShareDialog({
       setCopied(false);
     } catch (e) {
       setRotate('idle');
-      setError(`The key was not rotated: ${e instanceof Error ? e.message : String(e)}`);
+      setError(e instanceof Error ? e.message : `The key was not rotated: ${String(e)}`);
     }
   };
 
