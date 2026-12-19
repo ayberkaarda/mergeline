@@ -37,7 +37,8 @@ Node v22.23.2; rustc 1.99.1 (release profile, LTO); wasm-bindgen 0.2.130; Yjs 13
 - **Memory**: growth after one replay in a fresh process, with only the document kept alive. For
   the WebAssembly CRDT this is the growth of linear memory, which is a high-water mark (it includes
   the slack left behind by vector reallocations) plus the JavaScript heap; for Yjs it is the
-  JavaScript heap after a forced garbage collection.
+  JavaScript heap after a forced garbage collection. The two methods differ, so the figures are
+  not a like-for-like comparison; the benchmark page shows each with its method and no ratio.
 
 Times are the median of 5 runs (synthetic) or 3 runs (automerge-paper); each implementation and
 trace runs in its own Node process. Both implementations reproduce the trace's final text on the

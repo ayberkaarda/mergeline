@@ -184,16 +184,21 @@ behind the editor.
   `import.meta.glob`, so a checkout without the Rust toolchain still builds; the lab then says the
   engine is not included. The web image builds the module in its own stage.
 - **Clients.** Each client is a `WasmTextDoc` with its own replica id, bound to a text field: a
-  change in the field becomes one delete and one insert, and a change from elsewhere rewrites the
-  field and maps the caret through the same diff.
+  change in the field becomes one delete and one insert (the field is not rewritten between the
+  two, so the browser's selection stays), and a change from elsewhere rewrites the field and maps
+  the caret through the same diff.
 - **Relay.** `CrdtRelay` keeps one replica and speaks the sync protocol's Hello, Diff, Update and
   Ack frames with the CRDT's update and state-vector bytes inside; clients connect over the same
-  `SimulatedLink`s as on Yjs. `CrdtSyncClient` queues edits until acknowledged, sends one
-  catch-up update after each handshake when the relay lacks items or an acknowledgement is
-  overdue, and repeats the handshake every 1.5 s to repair lost frames.
-- **Convergence.** A replica's canonical state is its state vector, every item id in document
-  order with its deleted flag and the number of buffered update parts; the verdict is the same
-  function as on Yjs.
+  `SimulatedLink`s as on Yjs. `CrdtSyncClient` keeps every update queued until the relay
+  acknowledges that very update (the link may lose an earlier one), sends one catch-up update
+  after a handshake when the relay lacks items or deletions (the Diff carries the relay's delete
+  set) or an acknowledgement is overdue, and repeats the handshake every 1.5 s to repair lost
+  frames. A Diff or update it cannot read or apply leaves it unsynced until a later handshake
+  succeeds.
+- **Convergence.** A replica's canonical state is its state vector and every item in document
+  order with its id, origins, deleted flag and content. The verdict is the same function as on
+  Yjs, with the relay's copy taking part like a client and buffered update parts on any replica
+  counting as unsettled.
 
 The benchmark page reads the harness output (`packages/crdt-wasm/bench/results.json`) and can run
 a smaller trace in a Web Worker (`apps/web/src/benchmark`) through the same engines.
