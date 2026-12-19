@@ -1,5 +1,7 @@
 import type { Editor } from '@tiptap/core';
+import { Selection } from '@tiptap/pm/state';
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react';
+import { useEffect } from 'react';
 import StarterKit from '@tiptap/starter-kit';
 import type { CollaborativeDocument } from './document';
 import { Presence, type PresenceOptions } from './presence';
@@ -65,8 +67,8 @@ export function DocumentEditor({
         ...document.editorBinding(),
         ...(presence ? [Presence.configure(presence)] : []),
       ],
-      // Never take the focus from a field the user is already typing in (such as the title).
-      autofocus: autoFocus && !typingElsewhere() ? 'end' : false,
+      // Focused below instead, where the check against other fields can run at the last moment.
+      autofocus: false,
       editorProps: {
         attributes: {
           class: 'ml-editor__content',
@@ -79,6 +81,20 @@ export function DocumentEditor({
     },
     [document, presence],
   );
+
+  useEffect(() => {
+    if (!editor || !autoFocus) return;
+    // After the editor is mounted (as Tiptap's own autofocus does), with the check made in the
+    // same task that moves the focus: never take it from a field the user started typing in
+    // meanwhile, such as the title.
+    const frame = requestAnimationFrame(() => {
+      if (editor.isDestroyed || typingElsewhere()) return;
+      const { state, view } = editor;
+      view.dispatch(state.tr.setSelection(Selection.atEnd(state.doc)));
+      view.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [editor, autoFocus]);
 
   return (
     <div className={className ? `ml-editor ${className}` : 'ml-editor'}>
