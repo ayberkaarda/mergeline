@@ -287,6 +287,39 @@ describe('SyncProvider with RoomHost over a simulated link', () => {
     expect(reader.getText('t').toString()).toBe('one two');
   });
 
+  it('reads a timeout given as a function each time it arms a timer', async () => {
+    const log = new MemoryUpdateLog();
+    const host = new RoomHost({ log });
+    cleanups.push(() => host.close());
+    let updates = 0;
+    const link = new SimulatedLink({
+      accept: (socket) => {
+        const handle = host.accept(DOC, socket, 'lossy');
+        return {
+          receive: (frame) => {
+            if (decodeMessage(frame).type === MessageType.Update && ++updates === 1) return;
+            handle.receive(frame);
+          },
+          closed: () => handle.closed(),
+        };
+      },
+    });
+    let reads = 0;
+    const doc = new Y.Doc();
+    const provider = new SyncProvider(doc, DOC, link.transport, {
+      ackTimeoutMs: () => {
+        reads++;
+        return 150;
+      },
+    });
+    cleanups.push(() => provider.destroyAsync());
+    await provider.whenSynced();
+    doc.getText('t').insert(0, 'lost once');
+    await waitFor(() => provider.synced && provider.pendingUpdates === 0 && updates >= 2, 3_000);
+    expect(reads).toBeGreaterThan(0);
+    expect(log.size(DOC)).toBe(1);
+  });
+
   it('keeps the queues of two tabs apart in a shared store', async () => {
     const { client } = setup();
     const queue = new MemoryQueueStore();

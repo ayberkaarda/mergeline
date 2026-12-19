@@ -55,8 +55,11 @@ export interface SyncProviderOptions {
   maxFrameBytes?: number;
   /** Largest message accepted after reassembling chunks. */
   maxMessageBytes?: number;
-  /** Reconnect when an update stays unacknowledged this long. */
-  ackTimeoutMs?: number;
+  /**
+   * Reconnect when an update or a handshake stays unanswered this long. A function is read each
+   * time a timer is armed, so the timeout can follow a link whose latency changes.
+   */
+  ackTimeoutMs?: number | (() => number);
   /** Repeat the state-vector handshake this often while connected (0 = never). */
   resyncIntervalMs?: number;
   /** Merge the outbound queue into one update once it holds more entries than this. */
@@ -94,7 +97,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   readonly #ownsAwareness: boolean;
   readonly #backoff: BackoffOptions;
   readonly #maxFrameBytes: number;
-  readonly #ackTimeoutMs: number;
+  readonly #ackTimeout: number | (() => number);
   readonly #resyncIntervalMs: number;
   readonly #maxQueueEntries: number;
   readonly #assembler: ChunkAssembler;
@@ -150,7 +153,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.awareness = options.awareness ?? new Awareness(doc);
     this.#backoff = options.backoff ?? {};
     this.#maxFrameBytes = options.maxFrameBytes ?? 256 * 1024;
-    this.#ackTimeoutMs = options.ackTimeoutMs ?? 15_000;
+    this.#ackTimeout = options.ackTimeoutMs ?? 15_000;
     this.#resyncIntervalMs = options.resyncIntervalMs ?? 0;
     this.#maxQueueEntries = options.maxQueueEntries ?? 100;
     this.#assembler = new ChunkAssembler({ maxMessageBytes: options.maxMessageBytes ?? 64 << 20 });
@@ -160,6 +163,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     doc.on('update', this.#onDocUpdate);
     this.awareness.on('update', this.#onAwarenessUpdate);
     if (options.connect !== false) this.connect();
+  }
+
+  get #ackTimeoutMs(): number {
+    return typeof this.#ackTimeout === 'function' ? this.#ackTimeout() : this.#ackTimeout;
   }
 
   get status(): SyncStatus {
