@@ -10,7 +10,14 @@ import {
   type Transport,
   type TransportFactory,
 } from '@mergeline/sync';
-import { decodeVector, hasMoreThan } from './wire';
+import {
+  type CrdtVector,
+  decodeUpdate,
+  decodeVector,
+  DeleteSet,
+  deletesMissingFrom,
+  hasMoreThan,
+} from './wire';
 
 export interface CrdtClientOptions {
   readonly room: string;
@@ -34,8 +41,10 @@ interface Outgoing {
 /**
  * Syncs one Mergeline CRDT document with a {@link CrdtRelay}, like the Yjs provider does with
  * the relay: a Hello with the state vector, the relay's Diff, then live Updates acknowledged by
- * the relay. Edits made while disconnected wait in a queue and go out as one catch-up update
- * after the next handshake. Reconnects back off; a periodic handshake repairs lost frames.
+ * the relay. Every update stays queued until the relay acknowledges that very update; edits made
+ * while disconnected, and updates whose acknowledgement is overdue, go out again as one catch-up
+ * update after the next handshake. Reconnects back off; a periodic handshake repairs lost frames,
+ * deletions included: the relay's Diff carries its delete set.
  */
 export class CrdtSyncClient {
   readonly #doc: WasmTextDoc;
@@ -174,10 +183,18 @@ export class CrdtSyncClient {
         this.#diff(message.update, message.stateVector);
         return;
       case MessageType.Update:
-        this.#apply(message.update);
+        try {
+          this.#doc.applyUpdate(message.update, REMOTE_ORIGIN);
+        } catch {
+          // Something from the relay could not be applied: this replica may now lack changes
+          // the relay holds, so it is not synced until a fresh handshake succeeds.
+          this.#handshakeFailed();
+          this.#resync();
+        }
         return;
       case MessageType.Ack:
-        this.#queue = this.#queue.filter((entry) => entry.ref > message.ref);
+        // Only the acknowledged update leaves the queue: an earlier one may have been lost.
+        this.#queue = this.#queue.filter((entry) => entry.ref !== message.ref);
         this.#refreshStatus();
         return;
       case MessageType.Error:
@@ -188,22 +205,38 @@ export class CrdtSyncClient {
     }
   }
 
-  #diff(update: Uint8Array, relayVector: Uint8Array): void {
+  #diff(update: Uint8Array, vectorBytes: Uint8Array): void {
+    // The handshake was answered; whatever happens next, the following one may go out.
     this.#helloSentAt = undefined;
-    this.#apply(update);
-    const relay = decodeVector(relayVector);
+    let relayVector: CrdtVector;
+    let relayDeletes: DeleteSet;
+    try {
+      relayVector = decodeVector(vectorBytes);
+      relayDeletes = new DeleteSet(decodeUpdate(update).deletes);
+      this.#doc.applyUpdate(update, REMOTE_ORIGIN);
+    } catch {
+      // A Diff that cannot be read or applied changes nothing and settles nothing: the periodic
+      // handshake asks again.
+      this.#handshakeFailed();
+      return;
+    }
     const now = Date.now();
     const overdue = this.#queue.some(
       (entry) => entry.sentAt === undefined || now - entry.sentAt > this.#ackTimeout(),
     );
-    if (overdue || hasMoreThan(decodeVector(this.#doc.encodeStateVector()), relay)) {
+    // A Diff carries the relay's whole delete set, so a deletion it lacks shows up here even
+    // when no queued update would bring it.
+    const relayLacks =
+      hasMoreThan(decodeVector(this.#doc.encodeStateVector()), relayVector) ||
+      deletesMissingFrom(this.#doc.items(), relayDeletes);
+    if (overdue || relayLacks) {
       // One update with everything the relay lacks (and every deletion) covers the whole queue.
       const ref = this.#nextRef++;
       this.#queue = [{ ref, sentAt: now }];
       this.#send({
         type: MessageType.Update,
         ref,
-        update: this.#doc.encodeUpdateSince(relayVector),
+        update: this.#doc.encodeUpdateSince(vectorBytes),
       });
     }
     this.#handshaken = true;
@@ -211,12 +244,10 @@ export class CrdtSyncClient {
     this.#refreshStatus();
   }
 
-  #apply(update: Uint8Array): void {
-    try {
-      this.#doc.applyUpdate(update, REMOTE_ORIGIN);
-    } catch {
-      // A malformed update changes nothing; the next handshake brings the real state.
-    }
+  #handshakeFailed(): void {
+    this.#handshaken = false;
+    this.#helloSentAt = undefined;
+    this.#refreshStatus();
   }
 
   #local(update: Uint8Array): void {

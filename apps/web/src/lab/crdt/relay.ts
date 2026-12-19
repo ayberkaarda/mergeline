@@ -111,6 +111,8 @@ export class CrdtRelay {
         } finally {
           stop();
         }
+        // Confirms this update only, not every earlier ref: on a lossy link an earlier one may
+        // never have arrived, and the client keeps that one queued.
         send(peer, { type: MessageType.Ack, ref: message.ref });
         if (accepted) this.#commit(peer, accepted);
         return;
