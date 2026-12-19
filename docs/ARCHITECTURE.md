@@ -106,20 +106,28 @@ The lab's Inspector shows one party's state at a time: a client or the relay.
   sync provider applies remote updates). The relay's state comes from a mirror: the lab gives the
   in-page `RoomHost` an update log that also applies every appended update to its own document,
   and the relay appends right before it applies, so the mirror equals the relay's committed
-  state. Updates are decoded into rows (`packages/inspector`) and kept in a ring buffer of 500
-  rows per party.
-- **Acknowledged or queued.** A client's own row counts as acknowledged once the relay's state
-  vector (insertions) or delete set (deletions) covers it.
-- **Who deleted.** Yjs delete sets do not name the deleter. A row says who deleted only when it
-  is known: the client itself for local deletions, the sending connection at the relay.
+  state. Client updates are decoded into rows (`packages/inspector`); relay rows are read from
+  the mirror's transaction (`afterTransaction`, before deleted content is collected), so they list
+  only what each update changed. Rows are kept in a ring buffer of 500 per party with content
+  previews capped at 160 characters. A reset bumps a generation that stale relay logs check.
+- **On relay or queued.** A client's own row is `on relay` once the relay's state vector
+  (insertions) or delete set (deletions) covers it. This is presence in the relay's state, not a
+  protocol acknowledgement.
+- **Who deleted.** Yjs delete sets do not name the deleter, and a reconnecting client resends
+  its whole delete set. A row says who deleted only for a client's own deletions; at the relay
+  it names the sender and leaves the deleter unknown.
 - **Tombstones.** Lab clients run with garbage collection off, so deleted items keep their
   content and the Items tab can show it; the relay collects deleted content as in production.
 - **Decisive item.** Yjs integrates an item between its left and right origin and, among
   competing items with the same left origin, puts the lower client id to the left. Two items with
   the same parent and the same two origins from different clients were made without seeing each
-  other, so that comparison alone ordered them. The detector reports only this case.
-- **Cost.** The dock subscribes only while expanded, redraws once per animation frame and walks
-  the store only when the followed document changed.
+  other, so that comparison alone ordered them. The detector reports only this case, among the
+  text items the Items tab shows. Origins belong to a run's first unit, so only the first units
+  are claimed to be concurrent.
+- **Cost.** The dock subscribes only while expanded and redraws once per animation frame.
+  Derived state is cached per document until that party's revision changes; the item walk runs
+  only for the tabs that show it. Recording continues while collapsed, since rows cannot be
+  rebuilt afterwards.
 
 ## Client documents and persistence
 

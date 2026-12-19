@@ -90,29 +90,51 @@
   group: A, B, … or Relay) that picks whose state is shown. With three or four clients it starts
   as a 40 px bar that expands.
 - Everything is read from the documents, never mocked. Each client's updates are decoded as they
-  are made or received, and the relay's are decoded as it commits them, into a bounded op log
-  (newest 500 rows per party, runs of typing folded into one row): client, clock range, insert or
-  delete, content, left and right origins, and whether the relay has stored it yet.
+  are made or received, and the relay's as it commits them, into a bounded op log (newest 500
+  rows per party, runs of typing folded into one row, content previews cut at 160 characters with
+  the full clock range kept): client, clock range, insert or delete, content, left and right
+  origins, and whether the relay's state holds it yet (`on relay`, not a protocol Ack: another
+  client may have brought the same deletion there first).
+- Relay rows list what each update changed in the relay's state, read in the transaction before
+  Yjs collects deleted content, so a reconnecting client's replayed delete set adds only the
+  ranges that are new. Delete sets do not name the deleter: a deletion row names its author only
+  for a client's own deletions; at the relay it names the sending client as `from`.
+- Recording goes on while the dock is collapsed, because rows (times, senders, cable events)
+  cannot be rebuilt later; the cost is one decode per update into the bounded log. A reset bumps
+  a generation, so an append that finishes after a reset (or a StrictMode remount) is ignored.
 - Items: the struct store walked in document order, tombstones included, with each run's id,
   origins and author. Lab clients keep deleted content (no garbage collection) so tombstones show
   their text; the relay collects it and keeps only ids and lengths.
-- Decisive item: two items with the same parent, the same left origin and the same right origin,
-  made by different clients, were inserted concurrently at one position, and only the client id
-  ordered them (`1873 < 4120 → A left of B`). Only that case is explained, because it can be
-  proven from the store.
+- Decisive item: two text items with the same parent, the same left origin and the same right
+  origin, made by different clients, compete for one position, and only the client id ordered
+  them (`1873 < 4120 → A left of B`). The origins belong to a run's first unit, so the card claims
+  only the first units (`A:110`, `B:0`) were concurrent; the rest of each run was typed after its
+  own first unit, possibly after the other side had arrived. Only text items shown in the Items
+  tab are considered. A deleted decisive item keeps its tombstone look and label next to the
+  decisive ring.
 - Clocks: every party's state vector with deficits against the union, and a two-way comparison
-  with the followed party (`lacks A:110–116`, `has B:0–9 that Client A lacks`). Delete set: the
-  followed party's deleted ranges with their content where it is kept.
-- The dock redraws at most once per animation frame, derives only what the open tab needs, and
-  does nothing while collapsed. New op-log rows fade from the accent tint over 900 ms (instant
-  with reduced motion).
+  with the followed party (`lacks A:110–116`, `has B:0–9 that Client A lacks`). Equal vectors are
+  `same state` only when the delete sets match too; otherwise `same clocks` with the deletions
+  one side lacks. Delete set: the followed party's deleted ranges with their content where it is
+  kept.
+- The dock redraws at most once per animation frame and does nothing while collapsed. Derived
+  state (item walk and ties, state vector, delete ranges, tombstones) is cached per document until
+  that party changes; the item walk runs only for the Op log and Items tabs (other tabs count
+  items without building the list), and the tie detector looks origins up through an index. After
+  expanding or collapsing, focus moves to the selected tab or to Expand. New op-log rows fade from
+  the accent tint over 900 ms (instant with reduced motion).
 - Code: `packages/inspector` (op-log decoding and ring buffer, item walker, tie detector, clock
   and delete-set helpers), `apps/web/src/lab/inspector/recorder.ts` (per-party recording and the
   relay mirror), `apps/web/src/lab/Inspector.tsx` (the dock).
 - Tests: item walker, tie detector (the same-sentence scenario with ids 1873 and 4120, three-way
-  ties, inserts that had seen each other, split runs), op-log decoding and folding, ring buffer,
-  clock deltas, recorder; Playwright: the decisive card and item after the same-sentence
-  scenario, Follow changing the clock comparison, the four-client bar expanding.
+  ties, inserts that had seen each other, split runs, a run that grew after the other side
+  arrived, element ties left out), op-log decoding, folding and preview cap, stored text with
+  escapes, transaction deltas, ring buffer, clock and delete-set deltas, code-point clipping,
+  recorder (relay replay attribution, stale append after reset, derived-state cache), lab session
+  (seed logged once after a remount, reconnecting client not credited with earlier deletions);
+  Playwright: the decisive card after the same-sentence scenario, after B types on at the end of
+  its run and after the decisive run is deleted, Follow changing the clock comparison, an offline
+  deletion (same clocks, not same state), the four-client bar expanding with focus restored.
 
 ## P5 — Hardening and observability
 
