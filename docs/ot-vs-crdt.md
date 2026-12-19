@@ -5,6 +5,13 @@ backs that decision with measurements: `packages/ot` contains a small, complete 
 text with a central server, and a scenario runner that plays the same scripted edits, network cuts
 and outages against OT and against Mergeline's CRDT (Yjs) on the same simulated network.
 
+The web app's **OT vs CRDT** page (`/compare`) runs the same comparison in the browser: pick a
+built-in scenario or a random seed, read both runs side by side as numbered steps with op notation,
+step through them by virtual time and compare the measurements in a table. Every value on the page
+comes from `compareScenario`; a link with `?scenario=random&seed=N` reproduces a run.
+
+![OT vs CRDT page stepped into the server outage](images/app/compare-dark.png)
+
 ## What `packages/ot` implements
 
 - **Operations** (`operation.ts`): a text operation is a list of `retain n`, `insert s` and
@@ -151,6 +158,8 @@ import { compareScenario, randomScenario, runScenario, scenarios } from '@mergel
 
 const { ot, crdt } = compareScenario(scenarios[0]!);
 ot.timeline; // TimelineEvent[]: edit, queued, send, receive, transform, ack, connect, ...
+// edits carry `index`; OT transform and receive events carry `op`, `original` and `revision`;
+// every event has an `id`, and send and queued events name the event that caused them in `cause`
 ot.converged; // all clients and the server ended with the same text
 crdt.checkpoints; // texts captured by `checkpoint` steps
 

@@ -7,6 +7,7 @@ import {
   type Port,
   type SendStatus,
 } from './network.js';
+import type { Operation } from './operation.js';
 import type { Position, Scenario, ScenarioStep } from './scenario.js';
 
 export type EngineName = 'ot' | 'crdt';
@@ -34,6 +35,8 @@ export type TimelineKind =
   | 'checkpoint';
 
 export interface TimelineEvent {
+  /** Position in the run's timeline, from 0; {@link TimelineEvent.cause} refers to it. */
+  id: number;
   /** Virtual time in milliseconds. */
   t: number;
   engine: EngineName;
@@ -46,12 +49,26 @@ export interface TimelineEvent {
   message?: string;
   /** For `send` events: whether the frame went out, was lost, or hit a broken connection. */
   status?: SendStatus;
-  /** For `edit` events: the text inserted or removed. */
+  /** For `edit` events: where the edit happened, and the text inserted or removed. */
+  index?: number;
   inserted?: string;
   removed?: string;
+  /**
+   * OT `transform` and `receive` events: the operation as this actor applied it, the operation as
+   * it arrived (only when it had to be transformed), and the server revision it became.
+   */
+  op?: Operation;
+  original?: Operation;
+  revision?: number;
   bytes?: number;
   /** Operation pairs transformed for this event (OT). */
   transforms?: number;
+  /**
+   * For `send` and `queued` events: the id of the event that produced them, recorded by the same
+   * actor while handling the same delivery or scenario step (an edit, a received op, an ack, a
+   * connect). Missing when that handling recorded nothing else, e.g. the server answering Hello.
+   */
+  cause?: number;
   /** Human-readable description. */
   detail: string;
   /** The actor's text after the event, for edits and received changes. */
@@ -165,14 +182,49 @@ export class Recorder {
   };
   lastChange = 0;
   readonly #texts = new Map<string, string>();
+  /** Scheduler task the two fields below belong to. */
+  #task = -1;
+  /** Per actor, the latest event of the current task that frames can belong to. */
+  readonly #causes = new Map<string, number>();
+  /** Frames and queue notes of the current task recorded before the event that caused them. */
+  #waiting: TimelineEvent[] = [];
 
   constructor(
     readonly engine: EngineName,
     readonly scheduler: Scheduler,
   ) {}
 
-  event(event: Omit<TimelineEvent, 't' | 'engine'>): void {
-    this.timeline.push({ t: this.scheduler.now, engine: this.engine, ...event });
+  /**
+   * Records an event. Everything one scheduler task records is caused by the delivery or scenario
+   * step that task handles, so a `send` or `queued` event belongs to the event of the same actor
+   * in the same task: the latest one before it, or, when a protocol sends before it records what
+   * happened (a client resends its buffer, then reports the ack), the first one after it.
+   */
+  event(event: Omit<TimelineEvent, 'id' | 't' | 'engine'>): void {
+    if (this.scheduler.task !== this.#task) {
+      this.#task = this.scheduler.task;
+      this.#causes.clear();
+      this.#waiting = [];
+    }
+    const recorded: TimelineEvent = {
+      id: this.timeline.length,
+      t: this.scheduler.now,
+      engine: this.engine,
+      ...event,
+    };
+    if (event.kind === 'send' || event.kind === 'queued') {
+      const cause = this.#causes.get(event.actor);
+      if (cause === undefined) this.#waiting.push(recorded);
+      else recorded.cause = cause;
+    } else {
+      this.#causes.set(event.actor, recorded.id);
+      this.#waiting = this.#waiting.filter((early) => {
+        if (early.actor !== event.actor) return true;
+        early.cause = recorded.id;
+        return false;
+      });
+    }
+    this.timeline.push(recorded);
   }
 
   /** Reports `actor`'s visible text; only an actual change moves {@link lastChange}. */
@@ -309,6 +361,7 @@ export function runWith(
             actor: step.client,
             kind: 'edit',
             detail: `insert ${JSON.stringify(step.text)} at ${index}`,
+            index,
             inserted: step.text,
             text: replica.text(),
           });
@@ -328,28 +381,40 @@ export function runWith(
             actor: step.client,
             kind: 'edit',
             detail: `delete ${count} at ${index}`,
+            index,
             removed: before.slice(index, end),
             text: replica.text(),
           });
           break;
         }
         case 'offline':
-        case 'online':
-          nodeOf(nodes, step.client).setUp(step.kind === 'online');
-          recorder.event({
-            actor: step.client,
-            kind: step.kind,
-            detail: `${step.client} ${step.kind}`,
-          });
+        case 'online': {
+          // A step that sets the state the node is already in (random scenarios end by putting
+          // everyone online) still refreshes its links but is not reported as a transition.
+          const node = nodeOf(nodes, step.client);
+          const changes = node.up !== (step.kind === 'online');
+          node.setUp(step.kind === 'online');
+          if (changes) {
+            recorder.event({
+              actor: step.client,
+              kind: step.kind,
+              detail: `${step.client} ${step.kind}`,
+            });
+          }
           break;
+        }
         case 'conditions':
           serverLinks.get(step.client)?.set(step.conditions);
           break;
         case 'server-down':
-        case 'server-up':
+        case 'server-up': {
+          const changes = serverNode.up !== (step.kind === 'server-up');
           serverNode.setUp(step.kind === 'server-up');
-          recorder.event({ actor: SERVER, kind: step.kind, detail: step.kind.replace('-', ' ') });
+          if (changes) {
+            recorder.event({ actor: SERVER, kind: step.kind, detail: step.kind.replace('-', ' ') });
+          }
           break;
+        }
         case 'checkpoint': {
           const snapshot = texts();
           const values = Object.values(snapshot);

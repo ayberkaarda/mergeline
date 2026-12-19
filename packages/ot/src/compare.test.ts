@@ -45,6 +45,112 @@ describe('classic scenarios', () => {
     expect(transform?.actor).toBe('server');
   });
 
+  it('record where edits happen and which operations the OT side applied', () => {
+    const { ot, crdt } = compareScenario(insertDeleteOverlap);
+    for (const run of [ot, crdt]) {
+      const edits = run.timeline.filter((e) => e.kind === 'edit');
+      expect(edits.map((e) => [e.actor, e.index, e.inserted ?? e.removed])).toEqual([
+        ['A', 4, 'quick brown '],
+        ['B', 10, 'very '],
+      ]);
+    }
+    // B's insert at 10 arrives after A's delete of 4..16 and lands at 4 as revision 2.
+    const transform = ot.timeline.find((e) => e.kind === 'transform' && e.peer === 'B');
+    expect(transform?.revision).toBe(2);
+    expect(transform?.original?.components).toEqual([
+      { retain: 10 },
+      { insert: 'very ' },
+      { retain: 16 },
+    ]);
+    expect(transform?.op?.components).toEqual([{ retain: 4 }, { insert: 'very ' }, { retain: 10 }]);
+    // An op that needed no transform carries no original.
+    const applied = ot.timeline.find((e) => e.kind === 'transform' && e.peer === 'A');
+    expect(applied?.revision).toBe(1);
+    expect(applied?.original).toBeUndefined();
+    const acks = ot.timeline.filter((e) => e.kind === 'ack');
+    expect(acks.map((e) => [e.actor, e.revision])).toEqual([
+      ['A', 1],
+      ['B', 2],
+    ]);
+  });
+
+  it('tie every frame to the event that sent it', () => {
+    const { ot, crdt } = compareScenario(concurrentInsert);
+    for (const run of [ot, crdt]) {
+      expect(run.timeline.map((e) => e.id)).toEqual(run.timeline.map((_, i) => i));
+      for (const event of run.timeline) {
+        if (event.cause === undefined) continue;
+        expect(['send', 'queued']).toContain(event.kind);
+        const cause = run.timeline[event.cause]!;
+        expect(cause.actor).toBe(event.actor);
+        expect(cause.t).toBe(event.t);
+        expect(['send', 'queued']).not.toContain(cause.kind);
+      }
+    }
+    // At 600 ms B first applies A's revision 1, then gets the ack for its own revision 2 and only
+    // then sends its buffered keystrokes: the submit belongs to the ack, although the client
+    // sends it before it reports the ack.
+    const submit = ot.timeline.find((e) => e.t === 600 && e.actor === 'B' && e.kind === 'send');
+    expect(submit?.message).toBe('submit');
+    const cause = ot.timeline[submit!.cause!];
+    expect([cause?.kind, cause?.revision]).toEqual(['ack', 2]);
+    expect(cause!.id).toBeGreaterThan(submit!.id);
+    const received = ot.timeline.find(
+      (e) => e.t === 600 && e.actor === 'B' && e.kind === 'receive',
+    );
+    expect(received?.id).toBeLessThan(submit!.id);
+    // The server's transform owns its ack and broadcast.
+    const transform = ot.timeline.find((e) => e.kind === 'transform' && e.revision === 2)!;
+    expect(
+      ot.timeline.filter((e) => e.cause === transform.id).map((e) => [e.message, e.peer]),
+    ).toEqual([
+      ['ack', 'B'],
+      ['broadcast', 'A'],
+    ]);
+    // A local edit owns the note that it has to wait, or the frame it sent.
+    const firstEdit = ot.timeline.find((e) => e.kind === 'edit' && e.actor === 'A')!;
+    expect(ot.timeline.filter((e) => e.cause === firstEdit.id).map((e) => e.kind)).toEqual([
+      'queued',
+    ]);
+    const burst = compareScenario(offlineBurst);
+    for (const run of [burst.ot, burst.crdt]) {
+      const online = run.timeline.find((e) => e.kind === 'edit' && e.actor === 'A')!;
+      const owned = run.timeline.filter((e) => e.cause === online.id);
+      expect(
+        owned.map((e) => [e.kind, e.peer]),
+        run.engine,
+      ).toEqual([['send', 'server']]);
+    }
+  });
+
+  it('leave frames without a cause when nothing else happened', () => {
+    // The server answers Hello with the catch-up and Welcome and records nothing else.
+    const { ot } = compareScenario(offlineBurst);
+    const welcome = ot.timeline.find(
+      (e) => e.message === 'welcome' && e.peer === 'C' && e.t > 2500,
+    );
+    expect(welcome?.cause).toBeUndefined();
+  });
+
+  it('report only real online and outage transitions', () => {
+    for (const seed of [1, 42, 1234]) {
+      const { ot, crdt } = compareScenario(randomScenario(seed));
+      for (const run of [ot, crdt]) {
+        const up = new Map<string, boolean>();
+        for (const event of run.timeline) {
+          if (!['offline', 'online', 'server-down', 'server-up'].includes(event.kind)) continue;
+          const goesUp = event.kind === 'online' || event.kind === 'server-up';
+          expect(up.get(event.actor) ?? true, `${seed} ${run.engine} ${event.t}`).not.toBe(goesUp);
+          up.set(event.actor, goesUp);
+        }
+      }
+    }
+    // Seed 42 schedules everyone online at the end although only some clients are offline then.
+    const { ot } = compareScenario(randomScenario(42));
+    const end = Math.max(...randomScenario(42).steps.map((s) => s.at));
+    expect(ot.timeline.filter((e) => e.t === end && e.kind === 'online').length).toBeLessThan(3);
+  });
+
   it('rebase a long offline session on reconnect', () => {
     const { ot, crdt } = compareScenario(offlineBurst);
     const [checkpoint] = ot.checkpoints;
