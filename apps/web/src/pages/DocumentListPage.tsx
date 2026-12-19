@@ -1,6 +1,8 @@
 import { type DocumentMeta, MAX_TITLE_LENGTH } from '@mergeline/editor';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from '../components/Link';
+import { createEncryptedDocument } from '../e2e/createDocument';
+import { deleteKey, encryptedIds, onKeysChanged } from '../e2e/keyStore';
 import { useDocumentList } from '../hooks';
 import { navigate, routePath } from '../router';
 import { describeError, useStore } from '../storeContext';
@@ -14,12 +16,14 @@ export function DocumentListPage({ currentId }: { readonly currentId?: string | 
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [query, setQuery] = useState('');
+  const encrypted = useEncryptedIds();
 
   const create = async () => {
     setCreating(true);
     setError(null);
     try {
-      const meta = await store.create();
+      // New documents are end-to-end encrypted: the key exists before the document does.
+      const meta = await createEncryptedDocument(store);
       navigate(routePath({ name: 'editor', id: meta.id }));
     } catch (e) {
       setError(describeError(e));
@@ -87,6 +91,7 @@ export function DocumentListPage({ currentId }: { readonly currentId?: string | 
             <DocumentRow
               key={meta.id}
               meta={meta}
+              encrypted={encrypted.has(meta.id)}
               current={meta.id === currentId}
               onError={setError}
             />
@@ -106,12 +111,34 @@ export function DocumentListPage({ currentId }: { readonly currentId?: string | 
 
 type RowMode = 'view' | 'rename' | 'confirm-delete';
 
+/** Ids of the documents this browser holds an end-to-end encryption key for. */
+function useEncryptedIds(): Set<string> {
+  const [ids, setIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    let active = true;
+    const load = () =>
+      void encryptedIds().then(
+        (next) => active && setIds(next),
+        () => undefined,
+      );
+    load();
+    const stop = onKeysChanged(load);
+    return () => {
+      active = false;
+      stop();
+    };
+  }, []);
+  return ids;
+}
+
 function DocumentRow({
   meta,
+  encrypted,
   current,
   onError,
 }: {
   readonly meta: DocumentMeta;
+  readonly encrypted: boolean;
   readonly current: boolean;
   readonly onError: (message: string | null) => void;
 }) {
@@ -171,6 +198,7 @@ function DocumentRow({
           to={routePath({ name: 'editor', id: meta.id })}
           className="document-row__link"
           title={meta.title}
+          encrypted={encrypted}
           current={current}
           time={
             <time
@@ -215,7 +243,13 @@ function DocumentRow({
               variant="danger"
               size="sm"
               disabled={busy}
-              onClick={() => void run(() => store.delete(meta.id))}
+              onClick={() =>
+                void run(async () => {
+                  await store.delete(meta.id);
+                  // The key goes with the document: this browser no longer opens it.
+                  await deleteKey(meta.id).catch(() => undefined);
+                })
+              }
             >
               Confirm delete
             </Button>

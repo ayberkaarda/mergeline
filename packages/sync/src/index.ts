@@ -1,4 +1,15 @@
 export { backoffDelay, type BackoffOptions } from './backoff.js';
+export {
+  DecryptError,
+  DocumentCipher,
+  SealedKind,
+  decodeSecret,
+  encodeSecret,
+  generateSecret,
+  readEnvelope,
+  type OpenedUpdate,
+  type SealContext,
+} from './e2e.js';
 export { ChunkAssembler, encodeFrames, type ChunkAssemblerOptions } from './chunking.js';
 export {
   SimulatedLink,
@@ -11,7 +22,10 @@ export {
 } from './memory-transport.js';
 export * from './protocol.js';
 export {
+  RotationOutcomeUnknownError,
+  RotationRefusedError,
   SyncProvider,
+  type LockReason,
   type SyncError,
   type SyncProviderEvents,
   type SyncProviderOptions,

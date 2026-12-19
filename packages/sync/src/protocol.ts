@@ -18,6 +18,11 @@ export const MessageType = {
   Awareness: 4,
   Error: 5,
   Chunk: 6,
+  SealedHello: 7,
+  SealedDiff: 8,
+  SealedAck: 9,
+  SealedSnapshot: 10,
+  Rotate: 11,
 } as const;
 export type MessageType = (typeof MessageType)[keyof typeof MessageType];
 
@@ -36,8 +41,26 @@ export const ErrorCode = {
   Overloaded: 6,
   /** No Hello arrived within the handshake deadline. */
   HandshakeTimeout: 7,
+  /** The document is end-to-end encrypted and the client did not present a key. */
+  KeyRequired: 8,
+  /**
+   * The key does not open this document: it is wrong, it was rotated, or the document is not
+   * end-to-end encrypted.
+   */
+  KeyRejected: 9,
 } as const;
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
+
+/** Outcome carried by a {@link SealedAckMessage}, independent of the sequence number. */
+export const AckStatus = {
+  /** Stored: an update under `seq`, a snapshot or rotation covering `seq` (0 in an empty room). */
+  Stored: 0,
+  /** Not applied because the document moved on meanwhile; catch up and try again. */
+  Stale: 1,
+  /** Not applied and not worth retrying now: a relay limit (rate, size or quota) refused it. */
+  Refused: 2,
+} as const;
+export type AckStatus = (typeof AckStatus)[keyof typeof AckStatus];
 
 /** Client → relay: opens (or refreshes) a sync session for one document. */
 export interface HelloMessage {
@@ -98,6 +121,95 @@ export interface ChunkMessage {
   bytes: Uint8Array;
 }
 
+/**
+ * Client → relay: opens (or refreshes) a session for an end-to-end encrypted document. Instead of
+ * a state vector the client sends the last sequence number it has applied; the relay cannot read
+ * updates, so it cannot compute a Diff from a state vector.
+ */
+export interface SealedHelloMessage {
+  type: typeof MessageType.SealedHello;
+  docId: string;
+  token: string;
+  /** Access proof derived from the document secret; the relay compares its SHA-256. */
+  proof: Uint8Array;
+  /** Updates with a sequence number up to this one are already applied (0 = none). */
+  afterSeq: number;
+}
+
+/** One stored ciphertext update of an encrypted document. */
+export interface SealedEntry {
+  seq: number;
+  /** An envelope of kind update (see e2e.ts). */
+  bytes: Uint8Array;
+}
+
+/** Relay → client: the answer to a SealedHello. */
+export interface SealedDiffMessage {
+  type: typeof MessageType.SealedDiff;
+  /** Key epoch of the document; bumped by every rotation. */
+  epoch: number;
+  /** Highest sequence number stored for the document. */
+  lastSeq: number;
+  /** Updates stored after the latest snapshot, so clients know when to compact. */
+  sinceSnapshot: number;
+  /**
+   * Sequence number the snapshot covers: the room's recovery base, the oldest checkpoint the
+   * relay keeps. 0 with an empty snapshot when none is sent.
+   */
+  snapshotSeq: number;
+  /** An envelope of kind snapshot, or empty when the client is past the recovery base. */
+  snapshot: Uint8Array;
+  /**
+   * The newest checkpoint, when it is newer than the base and the base is sent: not applied, but
+   * checked against the history it claims to cover before a client compacts on top of it.
+   */
+  checkSeq: number;
+  check: Uint8Array;
+  /** Updates after `max(afterSeq, snapshotSeq)`, in sequence order, up to a byte budget. */
+  entries: SealedEntry[];
+  /** More entries follow: ask again with `afterSeq` = the last entry's `seq`. */
+  more: boolean;
+}
+
+/**
+ * Relay → client: what became of the update, snapshot or rotation with this `ref`. `status` says
+ * whether it was stored; `seq` is the sequence number it was stored under (updates) or covers
+ * (snapshots and rotations, 0 for a rotation of an empty room).
+ */
+export interface SealedAckMessage {
+  type: typeof MessageType.SealedAck;
+  ref: number;
+  seq: number;
+  status: AckStatus;
+}
+
+/**
+ * Client → relay: an encrypted snapshot covering every update up to `uptoSeq`. `baseSeq` names the
+ * checkpoint the client's document was built from and checked against (0 = the start of the log):
+ * the relay keeps it, and every update after it, as the recovery base.
+ */
+export interface SealedSnapshotMessage {
+  type: typeof MessageType.SealedSnapshot;
+  ref: number;
+  uptoSeq: number;
+  baseSeq: number;
+  snapshot: Uint8Array;
+}
+
+/**
+ * Client → relay: replaces the document key. `snapshot` is encrypted under the new key (epoch
+ * `epoch`) and must cover the relay's last sequence number.
+ */
+export interface RotateMessage {
+  type: typeof MessageType.Rotate;
+  ref: number;
+  epoch: number;
+  /** SHA-256 of the new access proof. */
+  verifier: Uint8Array;
+  uptoSeq: number;
+  snapshot: Uint8Array;
+}
+
 export type Message =
   | HelloMessage
   | DiffMessage
@@ -105,7 +217,12 @@ export type Message =
   | AckMessage
   | AwarenessMessage
   | ErrorMessage
-  | ChunkMessage;
+  | ChunkMessage
+  | SealedHelloMessage
+  | SealedDiffMessage
+  | SealedAckMessage
+  | SealedSnapshotMessage
+  | RotateMessage;
 
 /** Raised for any frame that does not decode to a valid message. */
 export class ProtocolError extends Error {
@@ -151,6 +268,45 @@ export function encodeMessage(message: Message): Uint8Array {
       writeUint(encoder, message.index);
       writeUint(encoder, message.total);
       encoding.writeVarUint8Array(encoder, message.bytes);
+      break;
+    case MessageType.SealedHello:
+      encoding.writeVarString(encoder, message.docId);
+      encoding.writeVarString(encoder, message.token);
+      encoding.writeVarUint8Array(encoder, message.proof);
+      writeUint(encoder, message.afterSeq);
+      break;
+    case MessageType.SealedDiff:
+      writeUint(encoder, message.epoch);
+      writeUint(encoder, message.lastSeq);
+      writeUint(encoder, message.sinceSnapshot);
+      writeUint(encoder, message.snapshotSeq);
+      encoding.writeVarUint8Array(encoder, message.snapshot);
+      writeUint(encoder, message.checkSeq);
+      encoding.writeVarUint8Array(encoder, message.check);
+      writeUint(encoder, message.entries.length);
+      for (const entry of message.entries) {
+        writeUint(encoder, entry.seq);
+        encoding.writeVarUint8Array(encoder, entry.bytes);
+      }
+      encoding.writeUint8(encoder, message.more ? 1 : 0);
+      break;
+    case MessageType.SealedAck:
+      writeUint(encoder, message.ref);
+      writeUint(encoder, message.seq);
+      encoding.writeUint8(encoder, message.status);
+      break;
+    case MessageType.SealedSnapshot:
+      writeUint(encoder, message.ref);
+      writeUint(encoder, message.uptoSeq);
+      writeUint(encoder, message.baseSeq);
+      encoding.writeVarUint8Array(encoder, message.snapshot);
+      break;
+    case MessageType.Rotate:
+      writeUint(encoder, message.ref);
+      writeUint(encoder, message.epoch);
+      encoding.writeVarUint8Array(encoder, message.verifier);
+      writeUint(encoder, message.uptoSeq);
+      encoding.writeVarUint8Array(encoder, message.snapshot);
       break;
   }
   return encoding.toUint8Array(encoder);
@@ -207,6 +363,69 @@ function decodeBody(decoder: decoding.Decoder, type: number): Message {
       if (total < 1 || index >= total) throw new ProtocolError('invalid chunk index');
       return { type, transferId, index, total, bytes: readBytes(decoder) };
     }
+    case MessageType.SealedHello:
+      return {
+        type,
+        docId: decoding.readVarString(decoder),
+        token: decoding.readVarString(decoder),
+        proof: readBytes(decoder),
+        afterSeq: readUint(decoder),
+      };
+    case MessageType.SealedDiff: {
+      const epoch = readUint(decoder);
+      const lastSeq = readUint(decoder);
+      const sinceSnapshot = readUint(decoder);
+      const snapshotSeq = readUint(decoder);
+      const snapshot = readBytes(decoder);
+      const checkSeq = readUint(decoder);
+      const check = readBytes(decoder);
+      const count = readUint(decoder);
+      // Each entry takes at least two bytes: refuse a count the frame cannot hold before
+      // allocating anything for it.
+      if (count > (decoder.arr.length - decoder.pos) / 2)
+        throw new ProtocolError('too many entries');
+      const entries: SealedEntry[] = [];
+      for (let i = 0; i < count; i++)
+        entries.push({ seq: readUint(decoder), bytes: readBytes(decoder) });
+      const more = readFlag(decoder);
+      return {
+        type,
+        epoch,
+        lastSeq,
+        sinceSnapshot,
+        snapshotSeq,
+        snapshot,
+        checkSeq,
+        check,
+        entries,
+        more,
+      };
+    }
+    case MessageType.SealedAck: {
+      const ref = readUint(decoder);
+      const seq = readUint(decoder);
+      const status = readUint8(decoder);
+      if (status !== AckStatus.Stored && status !== AckStatus.Stale && status !== AckStatus.Refused)
+        throw new ProtocolError(`unknown ack status ${status}`);
+      return { type, ref, seq, status };
+    }
+    case MessageType.SealedSnapshot:
+      return {
+        type,
+        ref: readUint(decoder),
+        uptoSeq: readUint(decoder),
+        baseSeq: readUint(decoder),
+        snapshot: readBytes(decoder),
+      };
+    case MessageType.Rotate:
+      return {
+        type,
+        ref: readUint(decoder),
+        epoch: readUint(decoder),
+        verifier: readBytes(decoder),
+        uptoSeq: readUint(decoder),
+        snapshot: readBytes(decoder),
+      };
     default:
       throw new ProtocolError(`unknown message type ${type}`);
   }
@@ -223,6 +442,17 @@ function readUint(decoder: decoding.Decoder): number {
   const value = decoding.readVarUint(decoder);
   if (!Number.isSafeInteger(value)) throw new ProtocolError('integer out of range');
   return value;
+}
+
+function readUint8(decoder: decoding.Decoder): number {
+  if (decoder.pos >= decoder.arr.length) throw new ProtocolError('truncated message');
+  return decoding.readUint8(decoder);
+}
+
+function readFlag(decoder: decoding.Decoder): boolean {
+  const value = readUint8(decoder);
+  if (value > 1) throw new ProtocolError(`invalid flag ${value}`);
+  return value === 1;
 }
 
 function writeUint(encoder: encoding.Encoder, value: number): void {

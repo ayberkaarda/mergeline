@@ -7,6 +7,8 @@ import {
 } from '@mergeline/editor';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from '../components/Link';
+import { LockedDocument } from '../e2e/LockedDocument';
+import { ShareDialog } from '../e2e/ShareDialog';
 import { SaveIndicator } from '../components/SaveIndicator';
 import { SyncStatus } from '../components/SyncStatus';
 import { useDocumentMeta, useOpenDocument, useSaveState } from '../hooks';
@@ -15,7 +17,7 @@ import { PresenceFaces } from '../presence/PresenceFaces';
 import { usePresence } from '../presence/usePresence';
 import { describeError, useStore } from '../storeContext';
 import { useSync } from '../sync/useSync';
-import { Icon, LockBadge } from '../ui';
+import { Button, Icon, LockBadge, type LockState } from '../ui';
 
 /** Delay before content edits bump the document's "updated" time in the list. */
 const TOUCH_DELAY_MS = 1000;
@@ -123,6 +125,17 @@ function OpenDocument({
   const presence = usePresence(doc);
   const sync = useSync(doc, store, presence.awareness);
   const [titleDirty, setTitleDirty] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const { encryption } = sync;
+  const locked = encryption.status === 'locked' ? encryption.reason : undefined;
+  const lock: LockState | undefined =
+    encryption.status === 'encrypted'
+      ? 'on'
+      : encryption.status === 'locked'
+        ? 'missing'
+        : encryption.status === 'plain'
+          ? 'off'
+          : undefined;
 
   useTouchOnSave(doc, meta.id);
   useEffect(() => (doc ? registerPendingWork(() => doc.flush()) : undefined), [doc]);
@@ -146,39 +159,83 @@ function OpenDocument({
         </nav>
         <span className="sc-spacer" />
         <div className="editor-page__status">
-          <SyncStatus state={sync.state} queued={sync.queued} peers={presence.peers.length} />
-          <LockBadge state="off" />
+          {!locked && (
+            <SyncStatus state={sync.state} queued={sync.queued} peers={presence.peers.length} />
+          )}
+          {lock && <LockBadge state={lock} />}
           <PresenceFaces
             peers={presence.peers}
             self={presence.self}
             onChange={presence.setIdentity}
           />
+          <Button
+            icon="share"
+            className="editor-page__share"
+            disabled={encryption.status !== 'encrypted' && encryption.status !== 'plain'}
+            onClick={() => setSharing(true)}
+          >
+            Share
+          </Button>
         </div>
       </header>
-      <div className="sc-editor editor-page__scroll">
-        <div className="sc-page editor-page__page">
-          <TitleField meta={meta} onDirtyChange={setTitleDirty} />
-          {opened.status === 'loading' && <p className="app-status">Opening document…</p>}
-          {opened.status === 'error' && (
-            <div className="editor-page__load-error" role="alert">
-              <p className="app-status app-status--error">
-                Cannot read this document from local storage: {opened.message}
-              </p>
-              <button type="button" className="button" onClick={onRetry}>
-                Try again
-              </button>
-            </div>
-          )}
-          {doc && presence.ready && (
-            <DocumentEditor
-              document={doc}
-              className="editor-page__editor"
-              presence={presence.editor}
-              autoFocus
-            />
-          )}
+      {locked && doc ? (
+        <div className="sc-editor editor-page__scroll editor-page__scroll--locked">
+          <LockedDocument docId={meta.id} reason={locked} onUnlock={sync.unlock} />
         </div>
-      </div>
+      ) : doc && !sync.open && encryption.status !== 'unknown' ? (
+        // Not shown, nor editable, before the relay accepts a key this browser has not used yet.
+        <div className="sc-editor editor-page__scroll editor-page__scroll--locked">
+          <section className="notice locked-document" aria-live="polite">
+            <span className="notice__icon locked-document__icon" aria-hidden="true">
+              <Icon name="key" />
+            </span>
+            <h1 className="notice__title">
+              {encryption.status === 'encrypted' ? 'Checking the key' : 'Checking the document'}
+            </h1>
+            <p className="notice__text">{checkingText(encryption.status, sync.state)}</p>
+          </section>
+        </div>
+      ) : (
+        <div className="sc-editor editor-page__scroll">
+          <div className="sc-page editor-page__page">
+            {sync.notice && (
+              <p className="app-status editor-page__notice" role="status">
+                {sync.notice}
+              </p>
+            )}
+            <TitleField meta={meta} onDirtyChange={setTitleDirty} />
+            {opened.status === 'loading' && <p className="app-status">Opening document…</p>}
+            {opened.status === 'error' && (
+              <div className="editor-page__load-error" role="alert">
+                <p className="app-status app-status--error">
+                  Cannot read this document from local storage: {opened.message}
+                </p>
+                <button type="button" className="button" onClick={onRetry}>
+                  Try again
+                </button>
+              </div>
+            )}
+            {doc && presence.ready && sync.open && (
+              <DocumentEditor
+                document={doc}
+                className="editor-page__editor"
+                presence={presence.editor}
+                autoFocus
+              />
+            )}
+          </div>
+        </div>
+      )}
+      {sharing && (
+        <ShareDialog
+          docId={meta.id}
+          title={meta.title}
+          encryption={encryption}
+          synced={sync.state === 'synced'}
+          onRotate={sync.rotateKey}
+          onClose={() => setSharing(false)}
+        />
+      )}
       <footer className="sc-statusbar editor-page__statusbar">
         <SaveIndicator state={saveState} onRetry={doc ? () => doc.retrySave() : undefined} />
         <span className="sc-spacer" />
@@ -188,6 +245,14 @@ function OpenDocument({
       </footer>
     </article>
   );
+}
+
+function checkingText(status: string, state: string): string {
+  const what =
+    status === 'encrypted'
+      ? 'This browser has not opened the document with this key before, so it opens once the relay accepts the key.'
+      : 'The relay has not confirmed yet whether this document is encrypted, so it opens once the relay answers.';
+  return state === 'offline' ? `${what} Reconnect to continue.` : what;
 }
 
 /**

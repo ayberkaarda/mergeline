@@ -127,6 +127,59 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
     expect((await storage.latestSnapshot(id))?.uptoSeq).toBe(7);
   });
 
+  it('claims a key only for a document without data, and rotates it atomically', async () => {
+    const fresh = doc('key-fresh');
+    const used = doc('key-used');
+    const verifier = new Uint8Array(32).fill(1);
+    expect(await storage.roomKey(fresh)).toBeUndefined();
+    expect(await storage.claimRoomKey(fresh, verifier)).toBe(true);
+    expect(await storage.claimRoomKey(fresh, new Uint8Array(32))).toBe(false);
+    expect(await storage.roomKey(fresh)).toEqual({ epoch: 0, verifier, baseSeq: 0 });
+
+    await append(used, 1);
+    expect(await storage.claimRoomKey(used, verifier)).toBe(false);
+    expect(await storage.roomKey(used)).toBeUndefined();
+
+    await append(fresh, 3);
+    await storage.putSnapshot(fresh, 1, Uint8Array.of(9));
+    const next = new Uint8Array(32).fill(2);
+    const rotation = { epoch: 1, verifier: next, uptoSeq: 3, snapshot: Uint8Array.of(7, 7) };
+    expect(await storage.rotateRoomKey(fresh, { ...rotation, fromEpoch: 1 })).toBe(false);
+    expect(await storage.roomKey(fresh)).toEqual({ epoch: 0, verifier, baseSeq: 0 });
+    expect(await storage.rotateRoomKey(fresh, { ...rotation, fromEpoch: 0 })).toBe(true);
+    expect(await storage.roomKey(fresh)).toEqual({ epoch: 1, verifier: next, baseSeq: 3 });
+    expect(await storage.latestSnapshot(fresh)).toEqual({
+      docId: fresh,
+      uptoSeq: 3,
+      bytes: Uint8Array.of(7, 7),
+    });
+    expect((await storage.readUpdates(fresh, 0)).updates).toHaveLength(0);
+    // Sequence numbers keep counting after the rotation.
+    expect(await storage.appendUpdate(fresh, Uint8Array.of(1), 'c')).toBe(4);
+  });
+
+  it('keeps the recovery base an encrypted snapshot names, and nothing older', async () => {
+    const id = doc('sealed-base');
+    const verifier = new Uint8Array(32).fill(3);
+    expect(await storage.claimRoomKey(id, verifier)).toBe(true);
+    await append(id, 6);
+    const put = (baseSeq: number, uptoSeq: number, epoch = 0) =>
+      storage.putSealedSnapshot(id, { epoch, baseSeq, uptoSeq, snapshot: Uint8Array.of(uptoSeq) });
+    expect(await put(0, 2, 1)).toBe(false); // another key epoch
+    expect(await put(0, 2)).toBe(true);
+    expect((await storage.readUpdates(id, 0)).updates).toHaveLength(6);
+    expect(await put(2, 4)).toBe(true);
+    expect((await storage.roomKey(id))?.baseSeq).toBe(2);
+    expect((await storage.snapshotAt(id, 2))?.bytes).toEqual(Uint8Array.of(2));
+    expect((await storage.latestSnapshot(id))?.uptoSeq).toBe(4);
+    expect((await storage.readUpdates(id, 0)).updates.map((u) => u.seq)).toEqual([3, 4, 5, 6]);
+    // Naming the base again replaces the newest checkpoint and keeps the base.
+    expect(await put(2, 5)).toBe(true);
+    expect(await storage.snapshotAt(id, 4)).toBeUndefined();
+    expect((await storage.snapshotAt(id, 2))?.uptoSeq).toBe(2);
+    expect((await storage.latestSnapshot(id))?.uptoSeq).toBe(5);
+  });
+
   it('serializes concurrent appends', async () => {
     const id = doc('concurrent');
     const seqs = await Promise.all(
@@ -134,6 +187,166 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
     );
     expect([...seqs].sort((x, y) => x - y)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   });
+});
+
+interface Injected {
+  storage: Storage;
+  /** Makes the next `op` on `table` for `docId` fail inside its transaction. */
+  inject(table: 'snapshot' | 'update', op: 'INSERT' | 'DELETE', docId: string): Promise<void>;
+  clear(): Promise<void>;
+  close(): Promise<void>;
+}
+
+async function sqliteInjected(): Promise<Injected> {
+  const dir = mkdtempSync(join(tmpdir(), 'mergeline-'));
+  const path = join(dir, 'inject.db');
+  const storage = new SqliteStorage(path);
+  await storage.migrate();
+  const side = new DatabaseSync(path);
+  const triggers: string[] = [];
+  return {
+    storage,
+    inject: (table, op, docId) => {
+      const name = `fail_${triggers.length}`;
+      const row = op === 'INSERT' ? 'NEW' : 'OLD';
+      side.exec(
+        `CREATE TRIGGER ${name} BEFORE ${op} ON "${table}" WHEN ${row}.doc_id = '${docId}'
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;`,
+      );
+      triggers.push(name);
+      return Promise.resolve();
+    },
+    clear: () => {
+      for (const name of triggers.splice(0)) side.exec(`DROP TRIGGER ${name}`);
+      return Promise.resolve();
+    },
+    close: async () => {
+      side.close();
+      await storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function postgresInjected(): Promise<Injected> {
+  const storage = new PostgresStorage(postgresUrl ?? '');
+  await storage.migrate();
+  const side = new pg.Client({ connectionString: postgresUrl });
+  await side.connect();
+  await side.query(`CREATE OR REPLACE FUNCTION mergeline_injected_failure() RETURNS trigger AS $$
+    BEGIN RAISE EXCEPTION 'injected failure'; END $$ LANGUAGE plpgsql`);
+  const triggers: Array<[string, string]> = [];
+  return {
+    storage,
+    inject: async (table, op, docId) => {
+      const name = `fail_${process.pid}_${triggers.length}_${Date.now()}`;
+      const row = op === 'INSERT' ? 'NEW' : 'OLD';
+      await side.query(
+        `CREATE TRIGGER ${name} BEFORE ${op} ON "${table}" FOR EACH ROW
+         WHEN (${row}.doc_id = '${docId}') EXECUTE FUNCTION mergeline_injected_failure()`,
+      );
+      triggers.push([name, table]);
+    },
+    clear: async () => {
+      for (const [name, table] of triggers.splice(0)) {
+        await side.query(`DROP TRIGGER ${name} ON "${table}"`);
+      }
+    },
+    close: async () => {
+      await side.end();
+      await storage.close();
+    },
+  };
+}
+
+const injectedFactories: Array<[string, () => Promise<Injected>, boolean]> = [
+  ['sqlite', sqliteInjected, true],
+  ['postgres', postgresInjected, Boolean(postgresUrl)],
+];
+
+describe.each(injectedFactories)('%s key rotation and snapshot rollback', (_name, open, on) => {
+  let db: Injected;
+  const doc = (suffix: string) => `rollback-${process.pid}-${Date.now()}-${suffix}`;
+  // Every mutation after the key row: a failure at any of them must leave nothing changed.
+  const steps = [
+    ['snapshot', 'INSERT'],
+    ['snapshot', 'DELETE'],
+    ['update', 'DELETE'],
+  ] as const;
+
+  beforeEach(async (ctx) => {
+    if (!on) ctx.skip();
+    db = await open();
+  });
+  afterEach(async () => {
+    if (on) await db.close();
+  });
+
+  /** A sealed document with updates 1..4 and checkpoints at 1 (base) and 2. */
+  async function prepared(id: string) {
+    const { storage } = db;
+    const verifier = new Uint8Array(32).fill(1);
+    await storage.claimRoomKey(id, verifier);
+    for (let i = 0; i < 4; i++) await storage.appendUpdate(id, Uint8Array.of(i), 'c');
+    await storage.putSealedSnapshot(id, {
+      epoch: 0,
+      baseSeq: 0,
+      uptoSeq: 1,
+      snapshot: Uint8Array.of(1),
+    });
+    await storage.putSealedSnapshot(id, {
+      epoch: 0,
+      baseSeq: 1,
+      uptoSeq: 2,
+      snapshot: Uint8Array.of(2),
+    });
+    return { verifier, state: await state(id) };
+  }
+
+  async function state(id: string) {
+    const { storage } = db;
+    return {
+      key: await storage.roomKey(id),
+      base: await storage.snapshotAt(id, 1),
+      latest: await storage.latestSnapshot(id),
+      updates: (await storage.readUpdates(id, 0)).updates.map((u) => u.seq),
+    };
+  }
+
+  for (const [table, op] of steps) {
+    it(`rolls a rotation back when ${op} on ${table} fails`, async () => {
+      const id = doc(`rotate-${table}-${op}`);
+      const { state: before } = await prepared(id);
+      await db.inject(table, op, id);
+      await expect(
+        db.storage.rotateRoomKey(id, {
+          fromEpoch: 0,
+          epoch: 1,
+          verifier: new Uint8Array(32).fill(9),
+          uptoSeq: 4,
+          snapshot: Uint8Array.of(4),
+        }),
+      ).rejects.toThrow(/injected failure/);
+      expect(await state(id)).toEqual(before);
+      await db.clear();
+    });
+
+    it(`rolls a sealed snapshot back when ${op} on ${table} fails`, async () => {
+      const id = doc(`snapshot-${table}-${op}`);
+      const { state: before } = await prepared(id);
+      await db.inject(table, op, id);
+      await expect(
+        db.storage.putSealedSnapshot(id, {
+          epoch: 0,
+          baseSeq: 2,
+          uptoSeq: 4,
+          snapshot: Uint8Array.of(4),
+        }),
+      ).rejects.toThrow(/injected failure/);
+      expect(await state(id)).toEqual(before);
+      await db.clear();
+    });
+  }
 });
 
 function uniqueLockKey(): number {

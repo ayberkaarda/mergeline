@@ -49,6 +49,30 @@ export function resolvePageOptions(options: ReadUpdatesOptions): Required<ReadUp
 
 export type StorageKind = 'sqlite' | 'postgres';
 
+/** Key record of an end-to-end encrypted document: its epoch and SHA-256 of the access proof. */
+export interface RoomKeyRecord {
+  epoch: number;
+  verifier: Uint8Array;
+  /** The recovery base: the oldest checkpoint kept, with every update after it. */
+  baseSeq: number;
+}
+
+/** A client snapshot of an encrypted document (see `putSealedSnapshot`). */
+export interface SealedCheckpointRecord {
+  epoch: number;
+  baseSeq: number;
+  uptoSeq: number;
+  snapshot: Uint8Array;
+}
+
+export interface KeyRotationRecord {
+  fromEpoch: number;
+  epoch: number;
+  verifier: Uint8Array;
+  uptoSeq: number;
+  snapshot: Uint8Array;
+}
+
 /** Persistence for the relay's per-document update log and snapshots. */
 export interface Storage {
   readonly kind: StorageKind;
@@ -74,5 +98,26 @@ export interface Storage {
   putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void>;
   /** Returns the snapshot with the highest `uptoSeq`, if any. */
   latestSnapshot(docId: string): Promise<SnapshotRecord | undefined>;
+  /** Key record of an end-to-end encrypted document; `undefined` for a plain one. */
+  roomKey(docId: string): Promise<RoomKeyRecord | undefined>;
+  /**
+   * Records the key of a document at epoch 0, only while it has no key and no stored data.
+   * Returns whether it did.
+   */
+  claimRoomKey(docId: string, verifier: Uint8Array): Promise<boolean>;
+  /**
+   * In one transaction, and only if the key is still at `fromEpoch`: stores the new key and the
+   * snapshot as the recovery base, and deletes older snapshots and the updates it covers.
+   * Returns whether it did.
+   */
+  rotateRoomKey(docId: string, rotation: KeyRotationRecord): Promise<boolean>;
+  /** The snapshot stored for exactly `uptoSeq`, if any. */
+  snapshotAt(docId: string, uptoSeq: number): Promise<SnapshotRecord | undefined>;
+  /**
+   * In one transaction, and only while the key is at `checkpoint.epoch`: stores the snapshot,
+   * records `baseSeq` as the recovery base, and deletes every snapshot other than the base and
+   * the new one, and every update up to the base. Returns whether it did.
+   */
+  putSealedSnapshot(docId: string, checkpoint: SealedCheckpointRecord): Promise<boolean>;
   close(): Promise<void>;
 }
