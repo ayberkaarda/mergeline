@@ -29,6 +29,15 @@ check_web() {
   echo "web /: serves Mergeline"
 }
 
+check_pwa() {
+  local manifest headers
+  manifest="$(curl -fsS "$WEB_URL/manifest.webmanifest")" || return 1
+  [[ "$manifest" == *'"name":"Mergeline"'* ]] || return 1
+  headers="$(curl -fsSI "$WEB_URL/sw.js")" || return 1
+  [[ "$headers" == *'no-cache'* ]] || return 1
+  echo "web /manifest.webmanifest and /sw.js (no-cache): ok"
+}
+
 check_web_proxy() {
   local body
   body="$(curl -fsS "$WEB_URL/healthz")" || return 1
@@ -38,5 +47,6 @@ check_web_proxy() {
 
 retry check_relay || { echo "relay health check failed: $RELAY_URL/healthz" >&2; exit 1; }
 retry check_web || { echo "web check failed: $WEB_URL/" >&2; exit 1; }
+retry check_pwa || { echo "PWA check failed: $WEB_URL/manifest.webmanifest, $WEB_URL/sw.js" >&2; exit 1; }
 retry check_web_proxy || { echo "web proxy check failed: $WEB_URL/healthz" >&2; exit 1; }
 echo "smoke test passed"
