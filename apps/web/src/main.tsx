@@ -1,8 +1,15 @@
+import '@fontsource-variable/instrument-sans';
+import '@fontsource-variable/jetbrains-mono';
+import '@fontsource-variable/newsreader/opsz.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { registerServiceWorker } from './pwa';
+import { initTheme } from './theme';
 import './styles/index.css';
+
+// Before the first render, so the app never paints in the wrong theme.
+initTheme();
 
 const container = document.getElementById('root');
 if (!container) {

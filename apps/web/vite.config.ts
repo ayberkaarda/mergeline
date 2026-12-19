@@ -2,7 +2,8 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-const BACKGROUND = '#0f1114';
+/** --surface-0 of the default (dark) theme. */
+const BACKGROUND = '#0d0f11';
 const RELAY_URL = 'http://127.0.0.1:8787';
 
 /** Same-origin relay paths, as nginx serves them in Compose. */
@@ -42,7 +43,8 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,webmanifest}'],
+        // Latin font subsets are precached so offline reloads keep the type; others load on demand.
+        globPatterns: ['**/*.{js,css,html,svg,png,webmanifest}', '**/*-latin-*.woff2'],
         navigateFallback: '/index.html',
         // Relay endpoints must always hit the network.
         navigateFallbackDenylist: [/^\/rooms\//, /^\/healthz(?:\?|$)/],

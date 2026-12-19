@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { dismissUpdate, installUpdate, useUpdateAvailable } from '../pwa';
 import { describeError } from '../storeContext';
+import { Button, Icon } from '../ui';
 
 /** Offers a new app version; never reloads on its own. */
 export function UpdateBanner() {
@@ -23,18 +24,14 @@ export function UpdateBanner() {
 
   return (
     <div className="update-banner" role="status">
+      <Icon name="refresh" size="sm" />
       <span className="update-banner__text">A new version of Mergeline is available.</span>
-      <button
-        type="button"
-        className="button button--primary"
-        disabled={busy}
-        onClick={() => void update()}
-      >
+      <Button variant="primary" size="sm" disabled={busy} onClick={() => void update()}>
         Update
-      </button>
-      <button type="button" className="button button--quiet" onClick={dismissUpdate}>
+      </Button>
+      <Button variant="ghost" size="sm" onClick={dismissUpdate}>
         Later
-      </button>
+      </Button>
       {error && (
         <span className="update-banner__error" role="alert">
           {error}

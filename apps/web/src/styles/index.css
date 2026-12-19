@@ -1,5 +1,8 @@
-/* Entry point. Visual values live in tokens.css; component files only reference tokens. */
+/* Entry point. Values live in tokens.css; everything else only references tokens. */
 @import './tokens.css';
 @import './base.css';
+@import './components.css';
+@import './screens.css';
+@import './app.css';
 @import './documents.css';
 @import './editor.css';

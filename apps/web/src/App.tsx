@@ -1,47 +1,120 @@
 import { lazy, Suspense } from 'react';
 import { Link } from './components/Link';
+import { ThemeToggle } from './components/ThemeToggle';
 import { UpdateBanner } from './components/UpdateBanner';
 import { appInfo } from './appInfo';
 import { DocumentListPage } from './pages/DocumentListPage';
-import { useRoute } from './router';
+import { type Route, routePath, useRoute } from './router';
 import { StoreProvider } from './storeContext';
+import { BrandMark, Icon, type IconName } from './ui';
 
 // The editor pulls in ProseMirror and Yjs; keep it out of the list page's initial chunk.
 const EditorPage = lazy(() =>
   import('./pages/EditorPage').then((module) => ({ default: module.EditorPage })),
 );
 
+interface NavItem {
+  readonly label: string;
+  readonly icon: IconName;
+  /** Set once the section exists; until then the entry is shown but not a link. */
+  readonly path?: string;
+  readonly matches?: (route: Route) => boolean;
+}
+
+const NAV: readonly NavItem[] = [
+  {
+    label: 'Documents',
+    icon: 'document',
+    path: routePath({ name: 'documents' }),
+    matches: (route) => route.name === 'documents' || route.name === 'editor',
+  },
+  { label: 'Lab', icon: 'lab' },
+  { label: 'Timeline', icon: 'timeline' },
+  { label: 'Benchmark', icon: 'benchmark' },
+  { label: 'OT vs CRDT', icon: 'compare' },
+];
+
+/** Which pane leads on narrow screens: the list, or the page next to it. */
+const viewOf = (route: Route) => (route.name === 'documents' ? 'list' : 'page');
+
 export function App() {
   const route = useRoute();
 
   return (
-    <div className="app">
-      <header className="app-header">
-        <Link to="/" className="app-header__brand" aria-label={`${appInfo.name} home`}>
-          <img className="app-header__logo" src="/favicon.svg" alt="" width={24} height={24} />
+    <div className="sc-app ml-root app">
+      <header className="sc-top app-header">
+        <Link to="/" className="sc-brand app-header__brand" aria-label={`${appInfo.name} home`}>
+          <BrandMark />
           <span className="app-header__name">{appInfo.name}</span>
         </Link>
-        <span className="app-header__tagline">{appInfo.tagline}</span>
+        <nav className="sc-nav" aria-label="Main">
+          {NAV.map((item) =>
+            item.path ? (
+              <Link
+                key={item.label}
+                to={item.path}
+                aria-current={item.matches?.(route) ? 'page' : undefined}
+              >
+                <Icon name={item.icon} />
+                {item.label}
+              </Link>
+            ) : (
+              <span
+                key={item.label}
+                className="sc-nav__soon"
+                aria-disabled="true"
+                title="Not available yet"
+              >
+                <Icon name={item.icon} />
+                {item.label}
+              </span>
+            ),
+          )}
+        </nav>
+        <span className="sc-spacer" />
+        <ThemeToggle />
       </header>
       <UpdateBanner />
-      <main className="app-main">
-        <StoreProvider>
-          {route.name === 'documents' && <DocumentListPage />}
-          {route.name === 'editor' && (
-            <Suspense fallback={<p className="app-status">Loading editor�</p>}>
-              <EditorPage id={route.id} />
-            </Suspense>
-          )}
-          {route.name === 'not-found' && (
-            <section className="not-found">
-              <h1>Page not found</h1>
-              <Link to="/" className="button">
-                Back to documents
-              </Link>
-            </section>
-          )}
-        </StoreProvider>
-      </main>
+      <StoreProvider>
+        <div className="sc-body app-body" data-view={viewOf(route)}>
+          <DocumentListPage currentId={route.name === 'editor' ? route.id : undefined} />
+          <main className="sc-main app-main">
+            {route.name === 'documents' && <NoDocumentOpen />}
+            {route.name === 'editor' && (
+              <Suspense fallback={<p className="app-status">Loading editor…</p>}>
+                <EditorPage id={route.id} />
+              </Suspense>
+            )}
+            {route.name === 'not-found' && (
+              <section className="notice not-found">
+                <h1 className="notice__title">Page not found</h1>
+                <p className="notice__text">Nothing lives at this address.</p>
+                <div className="notice__actions">
+                  <Link to="/" className="button">
+                    Back to documents
+                  </Link>
+                </div>
+              </section>
+            )}
+          </main>
+        </div>
+      </StoreProvider>
     </div>
+  );
+}
+
+/** Main pane while no document is open (desktop; phones show the list instead). */
+function NoDocumentOpen() {
+  return (
+    <section className="notice notice--empty" aria-label="No document open">
+      <span className="notice__icon">
+        <Icon name="document" />
+      </span>
+      <p className="notice__title">No document open</p>
+      <p className="notice__text">
+        Pick one from the list or start a new one. Documents live in this browser and keep working
+        offline.
+      </p>
+    </section>
   );
 }
