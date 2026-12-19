@@ -177,6 +177,11 @@ export interface RandomScenarioOptions {
   partitions?: boolean;
   /** Probability that a frame is lost on each link. */
   dropRate?: number;
+  /**
+   * Make every character unique (CJK and, for every other one, astral-plane characters that
+   * take two UTF-16 code units), so a test can check that no insert is lost or duplicated.
+   */
+  uniqueText?: boolean;
 }
 
 /**
@@ -184,7 +189,22 @@ export interface RandomScenarioOptions {
  * jitter and outages. Everything is back online at the end, so both engines must converge.
  */
 export function randomScenario(seed: number, options: RandomScenarioOptions = {}): Scenario {
-  const { clients: count = 3, edits = 40, partitions = true, dropRate = 0 } = options;
+  const {
+    clients: count = 3,
+    edits = 40,
+    partitions = true,
+    dropRate = 0,
+    uniqueText = false,
+  } = options;
+  let nextChar = 0;
+  const fresh = (length: number, fallback: string) => {
+    if (!uniqueText) return fallback.slice(0, length);
+    let out = '';
+    for (let i = 0; i < length; i++, nextChar++) {
+      out += String.fromCodePoint(nextChar % 2 ? 0x1f300 + nextChar : 0x4e00 + nextChar);
+    }
+    return out;
+  };
   let state = seed >>> 0 || 1;
   const random = () => {
     // xorshift32
@@ -206,10 +226,17 @@ export function randomScenario(seed: number, options: RandomScenarioOptions = {}
     const at = int(horizon);
     const index: Position = random() < 0.2 ? 'end' : int(30);
     const r = random();
-    if (r < 0.55)
-      steps.push({ at, kind: 'insert', client, index, text: 'xyz'.slice(0, 1 + int(3)) });
+    if (r < 0.55) steps.push({ at, kind: 'insert', client, index, text: fresh(1 + int(3), 'xyz') });
     else if (r < 0.85) steps.push({ at, kind: 'delete', client, index, length: 1 + int(4) });
-    else steps.push({ at, kind: 'type', client, index, text: 'abc', intervalMs: 10 + int(40) });
+    else
+      steps.push({
+        at,
+        kind: 'type',
+        client,
+        index,
+        text: fresh(3, 'abc'),
+        intervalMs: 10 + int(40),
+      });
   }
   if (partitions) {
     for (let i = 0; i < Math.max(1, edits / 10); i++) {
@@ -238,7 +265,7 @@ export function randomScenario(seed: number, options: RandomScenarioOptions = {}
     id: `random-${seed}`,
     title: `Random scenario ${seed}`,
     summary: `${count} clients, ${edits} random edits${partitions ? ' with outages' : ''}.`,
-    initialText: 'The quick brown fox jumps over the lazy dog.',
+    initialText: uniqueText ? fresh(20, '') : 'The quick brown fox jumps over the lazy dog.',
     clients,
     peerLinks,
     steps,
