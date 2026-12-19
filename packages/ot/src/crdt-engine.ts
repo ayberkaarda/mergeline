@@ -22,10 +22,6 @@ const NAMES = ['hello', 'diff', 'update', 'ack'] as const;
 const VERSION = 1;
 const TEXT = 'text';
 
-/** Client id of the document that holds the initial text, shared by every replica. */
-const SEED_CLIENT = 0x7fff_fff0;
-const RELAY_CLIENT = 0x7fff_fff1;
-
 interface Connection {
   port: Port;
   peer: string;
@@ -49,9 +45,23 @@ function isEmptyUpdate(update: Uint8Array): boolean {
 export const crdtEngine: EngineDefinition = {
   name: 'crdt',
   usesPeerLinks: true,
-  create({ scenario, serverLinks, peerLinks, recorder }) {
+  create({ scenario, serverLinks, peerLinks, recorder, random }) {
+    // Yjs picks a random 32-bit client id per document, and ids are written into every update and
+    // state vector as varints. Small sequential ids would shrink frames unrealistically, so draw
+    // representative random ids from a seeded stream (deterministic per scenario seed).
+    const drawId = random('yjs-client-ids');
+    const used = new Set<number>();
+    const clientId = () => {
+      for (;;) {
+        const id = Math.floor(drawId() * 2 ** 32);
+        if (!used.has(id)) {
+          used.add(id);
+          return id;
+        }
+      }
+    };
     const seed = new Y.Doc();
-    seed.clientID = SEED_CLIENT;
+    seed.clientID = clientId();
     seed.getText(TEXT).insert(0, scenario.initialText);
     const initial = Y.encodeStateAsUpdate(seed);
     seed.destroy();
@@ -65,7 +75,7 @@ export const crdtEngine: EngineDefinition = {
       doc.on('update', (update: Uint8Array, origin: unknown) => {
         if (origin instanceof Object && node.connections.has(origin as Connection)) {
           const from = (origin as Connection).peer;
-          recorder.changed();
+          recorder.text(id, doc.getText(TEXT).toString());
           if (isRelay) relayChanges++;
           recorder.event({
             actor: id,
@@ -186,9 +196,9 @@ export const crdtEngine: EngineDefinition = {
       });
     };
 
-    const relay = makeNode(SERVER, RELAY_CLIENT, true);
+    const relay = makeNode(SERVER, clientId(), true);
     const nodes = new Map<string, CrdtNode>();
-    scenario.clients.forEach(({ id }, i) => nodes.set(id, makeNode(id, i + 1, false)));
+    for (const { id } of scenario.clients) nodes.set(id, makeNode(id, clientId(), false));
     for (const [id, link] of serverLinks) {
       wire(link, 'b', relay, id);
       wire(link, 'a', nodes.get(id)!, SERVER);
@@ -227,6 +237,21 @@ export const crdtEngine: EngineDefinition = {
       serverText: () => relay.doc.getText(TEXT).toString(),
       serverWork: () => ({ transforms: 0, operations: relayChanges }),
       clientTransforms: () => 0,
+      // A client still has pending work if merging its state would change the relay's copy.
+      pending: () => {
+        const relayState = Y.encodeStateAsUpdate(relay.doc);
+        return Object.fromEntries(
+          [...nodes].map(([id, node]) => {
+            const probe = new Y.Doc();
+            Y.applyUpdate(probe, relayState);
+            let changes = 0;
+            probe.on('update', () => changes++);
+            Y.applyUpdate(probe, Y.encodeStateAsUpdate(node.doc));
+            probe.destroy();
+            return [id, changes > 0 ? 1 : 0];
+          }),
+        );
+      },
     };
   },
 };
