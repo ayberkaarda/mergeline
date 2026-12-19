@@ -80,7 +80,8 @@ describe('recorder', () => {
     expect(recorder.parties().map((party) => party.key)).toEqual(['a', 'b', 'relay']);
     expect(notified).toBeGreaterThanOrEqual(4);
 
-    // A deletion names its actor only where that is known.
+    // A deletion names its actor only where that is known: the client's own deletions. The
+    // relay knows who sent it, not who deleted.
     const before = Y.encodeStateVector(b);
     a.getText('t').delete(0, 1);
     const deletion = Y.encodeStateAsUpdate(a, before);
@@ -89,7 +90,7 @@ describe('recorder', () => {
     const lastDel = (party: 'a' | 'b' | 'relay') =>
       recorder.rows(party).findLast((row) => row.kind === 'del');
     expect(lastDel('a')).toMatchObject({ actor: A, content: 'h' });
-    expect(lastDel('relay')?.actor).toBe(A);
+    expect(lastDel('relay')).toMatchObject({ actor: undefined, from: 'A', content: 'h' });
     expect(lastDel('b')).toMatchObject({ actor: undefined, content: 'h' });
 
     recorder.detach('b');
@@ -97,5 +98,90 @@ describe('recorder', () => {
     expect(recorder.slotOf(B)).toBe('b');
     expect(recorder.rows('b')).toEqual([]);
     stop();
+  });
+});
+
+describe('relay rows', () => {
+  it('list only what a replayed delete set adds and never credit the sender as deleter', async () => {
+    const recorder = new InspectorRecorder();
+    recorder.reset('room');
+    const relayLog = recorder.createRelayLog();
+    const a = replica(A);
+    const b = replica(B);
+    a.getText('t').insert(0, 'abcdef');
+    Y.applyUpdate(b, Y.encodeStateAsUpdate(a));
+    await relayLog.appendUpdate('room', Y.encodeStateAsUpdate(a), 'client-A');
+
+    // B deletes "b"; the relay stores it and A receives it.
+    const relayState = () => Y.encodeStateVector(recorder.relayDoc);
+    b.getText('t').delete(1, 1);
+    await relayLog.appendUpdate('room', Y.encodeStateAsUpdate(b, relayState()), 'client-B');
+    Y.applyUpdate(a, Y.encodeStateAsUpdate(b));
+    // A deletes "e" offline and reconnects: its catch-up carries its whole delete set.
+    a.getText('t').delete(3, 1);
+    const replay = Y.encodeStateAsUpdate(a, relayState());
+    await relayLog.appendUpdate('room', replay, 'client-A');
+
+    const deletions = recorder
+      .rows('relay')
+      .filter((row) => row.kind === 'del')
+      .map(({ from, actor, clock, length, content }) => ({ from, actor, clock, length, content }));
+    expect(deletions).toEqual([
+      { from: 'B', actor: undefined, clock: 1, length: 1, content: 'b' },
+      { from: 'A', actor: undefined, clock: 4, length: 1, content: 'e' },
+    ]);
+    expect(recorder.relayDoc.getText('t').toString()).toBe('acdf');
+  });
+
+  it('ignore an append that finishes after a reset', async () => {
+    const recorder = new InspectorRecorder();
+    recorder.reset('room');
+    const stale = recorder.createRelayLog();
+    const old = replica(A);
+    old.getText('t').insert(0, 'old');
+    // The append resolves after the reset below, in the same room.
+    const late = stale.appendUpdate('room', Y.encodeStateAsUpdate(old), 'client-A');
+    recorder.reset('room');
+    const relayLog = recorder.createRelayLog();
+    const fresh = replica(B);
+    fresh.getText('t').insert(0, 'new');
+    const current = relayLog.appendUpdate('room', Y.encodeStateAsUpdate(fresh), 'client-B');
+    await Promise.all([late, current]);
+    expect(recorder.relayDoc.getText('t').toString()).toBe('new');
+    expect(recorder.rows('relay').map((row) => [row.kind, row.from, row.content])).toEqual([
+      ['ins', 'B', 'new'],
+    ]);
+  });
+
+  it('log nothing for an update the relay already holds', async () => {
+    const recorder = new InspectorRecorder();
+    recorder.reset('room');
+    const relayLog = recorder.createRelayLog();
+    const a = replica(A);
+    a.getText('t').insert(0, 'seed');
+    await relayLog.appendUpdate('room', Y.encodeStateAsUpdate(a));
+    await relayLog.appendUpdate('room', Y.encodeStateAsUpdate(a));
+    expect(recorder.rows('relay')).toHaveLength(1);
+  });
+});
+
+describe('derived state', () => {
+  it('is cached per document until the party changes', () => {
+    const recorder = new InspectorRecorder();
+    recorder.reset('room');
+    const a = replica(A);
+    recorder.attach('a', 'A', a, {});
+    let runs = 0;
+    const read = () =>
+      recorder.derive('a', a, 'text', (doc) => {
+        runs++;
+        return doc.getText('t').toString();
+      });
+    expect(read()).toBe('');
+    expect(read()).toBe('');
+    expect(runs).toBe(1);
+    a.getText('t').insert(0, 'x');
+    expect(read()).toBe('x');
+    expect(runs).toBe(2);
   });
 });

@@ -1,7 +1,14 @@
 import { MemoryUpdateLog } from '@mergeline/sync/server';
 import * as Y from 'yjs';
 import type { Slot } from '../scenarios';
-import { type ClientLabel, decodeOps, OpLog, type OpRecord } from '@mergeline/inspector';
+import {
+  type ClientLabel,
+  type DecodedOp,
+  decodeOps,
+  OpLog,
+  type OpRecord,
+  transactionOps,
+} from '@mergeline/inspector';
 
 /** Whose state the inspector shows: one of the clients, or the relay. */
 export type PartyKey = Slot | 'relay';
@@ -45,6 +52,10 @@ export class MirroredUpdateLog extends MemoryUpdateLog {
  * Records what the inspector shows: an operation log per party (each client and the relay),
  * kept as updates are made, received and stored, and the documents to read state from. Reading
  * happens only when the inspector draws; recording is a decode per update.
+ *
+ * Recording goes on while the inspector is collapsed. Rows cannot be rebuilt later (their time,
+ * source and sender, and cable events, are only known when they happen), and the cost is bounded:
+ * one decode per update into a ring of 500 rows per party with clipped previews.
  */
 export class InspectorRecorder {
   readonly #listeners = new Set<() => void>();
@@ -54,8 +65,16 @@ export class InspectorRecorder {
   readonly #former = new Map<number, Slot>();
   /** Bumped per party whenever its document changes. */
   readonly #revisions = new Map<PartyKey, number>();
+  /** Derived state per document, kept until that party's revision changes. */
+  readonly #derived = new WeakMap<Y.Doc, Map<string, { revision: number; value: unknown }>>();
   #relayDoc = new Y.Doc();
   #room = '';
+  /**
+   * Bumped by {@link reset}. A relay log made before a reset may still finish an append
+   * afterwards (appends are asynchronous, and a StrictMode remount resets twice); its updates
+   * belong to the old relay and are ignored.
+   */
+  #generation = 0;
   #version = 0;
   #startedAt = Date.now();
 
@@ -91,17 +110,34 @@ export class InspectorRecorder {
     this.#relayDoc.destroy();
     this.#relayDoc = new Y.Doc();
     this.#room = room;
+    this.#generation++;
     this.#startedAt = Date.now();
     this.#changed('relay');
   }
 
-  /** A log the relay can use; it mirrors every committed update into {@link relayDoc}. */
+  /**
+   * A log the relay can use; it mirrors every committed update into {@link relayDoc}. The relay
+   * rows list what each update changed in the relay's state, not everything it carried: a client
+   * that reconnects sends its whole delete set, and the ranges the relay already had are left out.
+   * A delete set does not say who deleted, so the relay's deletion rows name the sender only.
+   */
   createRelayLog(): MirroredUpdateLog {
+    const generation = this.#generation;
     return new MirroredUpdateLog((docId, update, peerId) => {
-      if (docId !== this.#room) return;
-      Y.applyUpdate(this.#relayDoc, update);
-      const from = this.#peerLabel(peerId);
-      this.#record('relay', update, this.#relayDoc, 'remote', from);
+      if (generation !== this.#generation || docId !== this.#room) return;
+      const doc = this.#relayDoc;
+      const ops: DecodedOp[] = [];
+      // Read in `afterTransaction`, before Yjs collects the deleted content.
+      const collect = (transaction: Y.Transaction) => {
+        for (const op of transactionOps(transaction)) ops.push(op);
+      };
+      doc.on('afterTransaction', collect);
+      try {
+        Y.applyUpdate(doc, update);
+      } finally {
+        doc.off('afterTransaction', collect);
+      }
+      this.#add('relay', ops, 'remote', this.#peerLabel(peerId), undefined);
     });
   }
 
@@ -119,18 +155,22 @@ export class InspectorRecorder {
   ): void {
     this.#attached.get(slot)?.detach();
     this.#former.delete(doc.clientID);
+    // Deletions carry no author: a client's own transactions are its deletions, and the ones
+    // that arrive from the relay have no known deleter.
     if (seed) {
-      this.#record(
+      this.#add(
         slot,
-        seed.update,
-        doc,
+        decodeOps(seed.update, doc),
         seed.local ? 'local' : 'remote',
         seed.local ? undefined : 'seed',
+        seed.local ? doc.clientID : undefined,
       );
     }
     const onUpdate = (update: Uint8Array, origin: unknown) => {
-      const remote = origin === remoteOrigin;
-      this.#record(slot, update, doc, remote ? 'remote' : 'local', remote ? 'relay' : undefined);
+      // The update of a transaction lists only what it changed, so nothing is listed twice.
+      const ops = decodeOps(update, doc);
+      if (origin === remoteOrigin) this.#add(slot, ops, 'remote', 'relay', undefined);
+      else this.#add(slot, ops, 'local', undefined, doc.clientID);
     };
     doc.on('update', onUpdate);
     this.#attached.set(slot, {
@@ -206,6 +246,24 @@ export class InspectorRecorder {
     return this.#revisions.get(party) ?? 0;
   }
 
+  /**
+   * `compute(doc)` for a party's document, cached until the party's revision changes: switching
+   * whom to follow, or redrawing for another party's change, reuses it.
+   */
+  derive<T>(party: PartyKey, doc: Y.Doc, key: string, compute: (doc: Y.Doc) => T): T {
+    const revision = this.revision(party);
+    let entries = this.#derived.get(doc);
+    if (!entries) {
+      entries = new Map();
+      this.#derived.set(doc, entries);
+    }
+    const cached = entries.get(key);
+    if (cached && cached.revision === revision) return cached.value as T;
+    const value = compute(doc);
+    entries.set(key, { revision, value });
+    return value;
+  }
+
   /** Slot of a client id: a client on screen, or one that has left. */
   slotOf(client: number): Slot | undefined {
     for (const attached of this.#attached.values()) {
@@ -228,13 +286,6 @@ export class InspectorRecorder {
     return match?.[1] ?? 'seed';
   }
 
-  #clientIdOf(letter: string | undefined): number | undefined {
-    for (const attached of this.#attached.values()) {
-      if (attached.letter === letter) return attached.doc.clientID;
-    }
-    return undefined;
-  }
-
   #log(party: PartyKey): OpLog {
     let log = this.#logs.get(party);
     if (!log) {
@@ -244,20 +295,17 @@ export class InspectorRecorder {
     return log;
   }
 
-  #record(
+  /** Logs decoded operations; `deleter` is who made the deletions among them, when known. */
+  #add(
     party: PartyKey,
-    update: Uint8Array,
-    doc: Y.Doc,
+    ops: readonly DecodedOp[],
     source: 'local' | 'remote',
     from: string | undefined,
+    deleter: number | undefined,
   ): void {
     const at = Date.now();
     const log = this.#log(party);
-    // Deletions carry no author: they are this party's own when local, the sender's at the
-    // relay, and unknown when they arrive from the relay.
-    const deleter =
-      party === 'relay' ? this.#clientIdOf(from) : source === 'local' ? doc.clientID : undefined;
-    for (const op of decodeOps(update, doc)) {
+    for (const op of ops) {
       const actor = op.kind === 'ins' ? op.client : deleter;
       log.add({ ...op, at, source, from, actor, note: undefined });
     }

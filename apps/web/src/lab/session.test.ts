@@ -77,6 +77,40 @@ describe('LabSession', () => {
     expect(contentToPlainText(replica(session, 'B').doc)).toContain('Ship the release on Friday.');
   });
 
+  it('logs the seed once at the relay when it is started again (a StrictMode remount)', async () => {
+    const once = lab();
+    await advance(0);
+    const twice = lab();
+    twice.stop();
+    twice.start();
+    await waitFor(converged(twice), 5_000, 'initial sync');
+    await waitFor(converged(once), 5_000, 'initial sync');
+    const seedRows = (session: LabSession) =>
+      session.inspector.rows('relay').filter((row) => row.from === 'seed').length;
+    expect(seedRows(once)).toBeGreaterThan(0);
+    expect(seedRows(twice)).toBe(seedRows(once));
+  });
+
+  it('does not credit a reconnecting client with deletions the relay already had', async () => {
+    const session = lab();
+    await waitFor(converged(session), 5_000, 'initial sync');
+    const b = replica(session, 'B');
+    const spot = locate(b.doc, 'Friday');
+    spot.text.delete(spot.index, 3);
+    await waitFor(converged(session), 10_000, 'B deletion synced');
+    session.setConnected('a', false);
+    const a = replica(session, 'A');
+    const ship = locate(a.doc, 'Ship');
+    ship.text.delete(ship.index, 1);
+    session.setConnected('a', true);
+    await waitFor(converged(session), 20_000, 'reconnect');
+    const deletions = session.inspector.rows('relay').filter((row) => row.kind === 'del');
+    expect(deletions.map((row) => [row.from, row.actor, row.content])).toEqual([
+      ['B', undefined, 'Fri'],
+      ['A', undefined, 'S'],
+    ]);
+  });
+
   it('diverges while a client is cut off and converges after it is plugged back in', async () => {
     const session = lab();
     session.setNetwork('a', { latencyMs: 0, dropPercent: 0 });
