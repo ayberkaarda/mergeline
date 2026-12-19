@@ -4,6 +4,8 @@ import { Inspector } from '../lab/Inspector';
 import { RelayLane, RelayStrip } from '../lab/RelayLane';
 import { SCENARIOS, scenarioById } from '../lab/scenarios';
 import { LabSession, type LabSnapshot } from '../lab/session';
+import { navigate, routePath } from '../router';
+import { setTimelineHistory } from '../timeline/store';
 import { Button, ConvergenceBadge, cx, Icon, Segmented, shortHash } from '../ui';
 
 const FUZZ_STEPS = 100;
@@ -107,6 +109,16 @@ function LabToolbar({ session, snapshot }: { session: LabSession; snapshot: LabS
       <span className="sc-spacer" />
       <Button variant="ghost" icon="refresh" onClick={() => session.reset()}>
         Reset
+      </Button>
+      <Button
+        variant="ghost"
+        icon="timeline"
+        onClick={() => {
+          setTimelineHistory(session.history.capture());
+          navigate(routePath({ name: 'timeline' }));
+        }}
+      >
+        Open in timeline
       </Button>
       <Button
         variant="primary"
