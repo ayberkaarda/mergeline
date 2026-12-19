@@ -4,6 +4,8 @@ import { SqliteStorage } from './sqlite.js';
 import type { Storage } from './types.js';
 
 export type {
+  KeyRotationRecord,
+  RoomKeyRecord,
   ReadUpdatesOptions,
   SnapshotRecord,
   Storage,

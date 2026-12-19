@@ -2,12 +2,15 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  CLAIM_KEY_SQL,
   MIGRATIONS_TABLE_SQL,
   NEXT_SEQ_SQL,
   READ_PAGE_SQL,
   sqliteMigrations,
 } from './migrations.js';
 import {
+  type KeyRotationRecord,
+  type RoomKeyRecord,
   resolvePageOptions,
   type ReadUpdatesOptions,
   type SnapshotRecord,
@@ -134,6 +137,46 @@ export class SqliteStorage implements Storage {
     return Promise.resolve(
       row && { docId, uptoSeq: Number(row.upto_seq), bytes: new Uint8Array(row.bytes) },
     );
+  }
+
+  roomKey(docId: string): Promise<RoomKeyRecord | undefined> {
+    const row = this.#db
+      .prepare('SELECT epoch, verifier FROM room_key WHERE doc_id = ?')
+      .get(docId) as { epoch: number; verifier: Uint8Array } | undefined;
+    return Promise.resolve(
+      row && { epoch: Number(row.epoch), verifier: new Uint8Array(row.verifier) },
+    );
+  }
+
+  claimRoomKey(docId: string, verifier: Uint8Array): Promise<boolean> {
+    const result = this.#db
+      .prepare(CLAIM_KEY_SQL(['?', '?', '?', '?']))
+      .run(docId, verifier, docId, docId);
+    return Promise.resolve(Number(result.changes) === 1);
+  }
+
+  rotateRoomKey(docId: string, rotation: KeyRotationRecord): Promise<boolean> {
+    const rotated = this.#transaction(() => {
+      const updated = this.#db
+        .prepare('UPDATE room_key SET epoch = ?, verifier = ? WHERE doc_id = ? AND epoch = ?')
+        .run(rotation.epoch, rotation.verifier, docId, rotation.fromEpoch);
+      if (Number(updated.changes) !== 1) return false;
+      this.#db
+        .prepare(
+          `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES (?, ?, ?)
+           ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
+        )
+        .run(docId, rotation.uptoSeq, rotation.snapshot);
+      // Snapshots and updates of the old key go: the relay keeps no ciphertext it replaced.
+      this.#db
+        .prepare('DELETE FROM snapshot WHERE doc_id = ? AND upto_seq <> ?')
+        .run(docId, rotation.uptoSeq);
+      this.#db
+        .prepare('DELETE FROM "update" WHERE doc_id = ? AND seq <= ?')
+        .run(docId, rotation.uptoSeq);
+      return true;
+    });
+    return Promise.resolve(rotated);
   }
 
   close(): Promise<void> {

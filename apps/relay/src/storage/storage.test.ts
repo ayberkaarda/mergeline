@@ -127,6 +127,37 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
     expect((await storage.latestSnapshot(id))?.uptoSeq).toBe(7);
   });
 
+  it('claims a key only for a document without data, and rotates it atomically', async () => {
+    const fresh = doc('key-fresh');
+    const used = doc('key-used');
+    const verifier = new Uint8Array(32).fill(1);
+    expect(await storage.roomKey(fresh)).toBeUndefined();
+    expect(await storage.claimRoomKey(fresh, verifier)).toBe(true);
+    expect(await storage.claimRoomKey(fresh, new Uint8Array(32))).toBe(false);
+    expect(await storage.roomKey(fresh)).toEqual({ epoch: 0, verifier });
+
+    await append(used, 1);
+    expect(await storage.claimRoomKey(used, verifier)).toBe(false);
+    expect(await storage.roomKey(used)).toBeUndefined();
+
+    await append(fresh, 3);
+    await storage.putSnapshot(fresh, 1, Uint8Array.of(9));
+    const next = new Uint8Array(32).fill(2);
+    const rotation = { epoch: 1, verifier: next, uptoSeq: 3, snapshot: Uint8Array.of(7, 7) };
+    expect(await storage.rotateRoomKey(fresh, { ...rotation, fromEpoch: 1 })).toBe(false);
+    expect(await storage.roomKey(fresh)).toEqual({ epoch: 0, verifier });
+    expect(await storage.rotateRoomKey(fresh, { ...rotation, fromEpoch: 0 })).toBe(true);
+    expect(await storage.roomKey(fresh)).toEqual({ epoch: 1, verifier: next });
+    expect(await storage.latestSnapshot(fresh)).toEqual({
+      docId: fresh,
+      uptoSeq: 3,
+      bytes: Uint8Array.of(7, 7),
+    });
+    expect((await storage.readUpdates(fresh, 0)).updates).toHaveLength(0);
+    // Sequence numbers keep counting after the rotation.
+    expect(await storage.appendUpdate(fresh, Uint8Array.of(1), 'c')).toBe(4);
+  });
+
   it('serializes concurrent appends', async () => {
     const id = doc('concurrent');
     const seqs = await Promise.all(

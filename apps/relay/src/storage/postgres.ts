@@ -1,11 +1,14 @@
 import pg from 'pg';
 import {
+  CLAIM_KEY_SQL,
   MIGRATIONS_TABLE_SQL,
   NEXT_SEQ_SQL,
   READ_PAGE_SQL,
   postgresMigrations,
 } from './migrations.js';
 import {
+  type KeyRotationRecord,
+  type RoomKeyRecord,
   resolvePageOptions,
   type ReadUpdatesOptions,
   type SnapshotRecord,
@@ -193,6 +196,50 @@ export class PostgresStorage implements Storage {
     );
     const row = rows[0];
     return row && { docId, uptoSeq: toNumber(row.upto_seq), bytes: new Uint8Array(row.bytes) };
+  }
+
+  async roomKey(docId: string): Promise<RoomKeyRecord | undefined> {
+    const { rows } = await this.#pool.query<{ epoch: string; verifier: Buffer }>(
+      'SELECT epoch, verifier FROM room_key WHERE doc_id = $1',
+      [docId],
+    );
+    const row = rows[0];
+    return row && { epoch: toNumber(row.epoch), verifier: new Uint8Array(row.verifier) };
+  }
+
+  async claimRoomKey(docId: string, verifier: Uint8Array): Promise<boolean> {
+    if (this.#ownershipLost) throw this.#ownershipLost;
+    const result = await this.#pool.query(CLAIM_KEY_SQL(['$1', '$2', '$1', '$1']), [
+      docId,
+      Buffer.from(verifier),
+    ]);
+    return result.rowCount === 1;
+  }
+
+  rotateRoomKey(docId: string, rotation: KeyRotationRecord): Promise<boolean> {
+    if (this.#ownershipLost) return Promise.reject(this.#ownershipLost);
+    return this.#withTransaction(async (client) => {
+      const updated = await client.query(
+        'UPDATE room_key SET epoch = $1, verifier = $2 WHERE doc_id = $3 AND epoch = $4',
+        [rotation.epoch, Buffer.from(rotation.verifier), docId, rotation.fromEpoch],
+      );
+      if (updated.rowCount !== 1) return false;
+      await client.query(
+        `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES ($1, $2, $3)
+         ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
+        [docId, rotation.uptoSeq, Buffer.from(rotation.snapshot)],
+      );
+      // Snapshots and updates of the old key go: the relay keeps no ciphertext it replaced.
+      await client.query('DELETE FROM snapshot WHERE doc_id = $1 AND upto_seq <> $2', [
+        docId,
+        rotation.uptoSeq,
+      ]);
+      await client.query('DELETE FROM "update" WHERE doc_id = $1 AND seq <= $2', [
+        docId,
+        rotation.uptoSeq,
+      ]);
+      return true;
+    });
   }
 
   async close(): Promise<void> {
