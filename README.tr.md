@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); iki ila dört simüle istemcinin kendi ağ kabloları arkasında düzenleme yaptığı ve bir rozetin yakınsamayı bildirdiği Lab sayfası (P3); CI'da ve her gece çalışan bir yakınsama fuzz testi, OpenTelemetry ile relay telemetrisi ve bir Grafana panosu (P5); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Uygulamanın kendisi hâlâ Yjs ile çalışıyor; kendi CRDT'miz henüz editöre bağlanmadı. Bir zaman çizelgesi kaydırıcısı, kaydedilmiş bir Lab çalıştırmasını düzenleme düzenleme yeniden oynatır (M2 modülü, incelemede). Gezinme çubuğundaki Benchmark ve OT vs CRDT sayfaları şimdilik yer tutucu. Bkz. [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); iki ila dört simüle istemcinin kendi ağ kabloları arkasında düzenleme yaptığı ve bir rozetin yakınsamayı bildirdiği Lab sayfası (P3); CI'da ve her gece çalışan bir yakınsama fuzz testi, OpenTelemetry ile relay telemetrisi ve bir Grafana panosu (P5); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Uygulamanın kendisi hâlâ Yjs ile çalışıyor; kendi CRDT'miz henüz editöre bağlanmadı. `main` dalında ayrıca kaydedilmiş bir Lab çalıştırmasını düzenleme düzenleme yeniden oynatan bir zaman çizelgesi kaydırıcısı (M2 modülü) ve adlar, renkler, canlı imleçler ve seçimlerle varlık bilgisi (presence, M3 modülü) var. OT vs CRDT sayfası bu karşılaştırmayı tarayıcıda çalıştırır (M6b modülü, incelemede); gezinme çubuğundaki Benchmark sayfası şimdilik yer tutucu. Bkz. [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -146,6 +146,12 @@ ot.converged; // all clients and the server ended with the same text
 ```
 
 Gerçekleştirme, ağ modeli ve ölçülen sonuçlar: [docs/ot-vs-crdt.md](docs/ot-vs-crdt.md).
+
+**OT vs CRDT** sayfası (`/compare`, M6b modülü), beş hazır senaryodan biri ya da rastgele bir tohum (seed) için `compareScenario`'yu tarayıcıda çalıştırır. İki çalıştırma, işlem gösterimiyle numaralanmış adımlar halinde yan yana durur; örneğin sunucu geç gelen bir eklemeyi dönüştürdüğünde `T(ins(10,"very "), r1) = ins(4,"very ") → r2`. Her sütunun altında her kopyanın metnini ve ne zaman yakınsadığını gösteren bir sonuç kutusu vardır. Bir adım denetimi iki sütunu aynı sanal zamana kadar açar; bir tablo mesajları, hattaki baytları, sunucu ve istemci transform'larını, bağlantıları, düşen çerçeveleri ve yakınsama süresini karşılaştırır. Her değer çalıştırmadan gelir; tohumlu bir bağlantı aynı çalıştırmayı yeniden üretir.
+
+<p>
+<img src="docs/images/app/compare-dark.png" alt="Koyu temada OT vs CRDT sayfası, sunucu kesintisi senaryosu 2.500 ms'ye kadar adımlanmış: OT ve CRDT için işlem gösterimli, numaralı adımlardan oluşan iki sütun, ikisi de sunucu kapalıyken alınan kontrol noktasında bitiyor; OT sonuç kutusunda üç farklı istemci metni, CRDT'dekinde ise doğrudan bağlantıları üzerinden aynı metinde buluşmuş A ve B istemcileri" width="900">
+</p>
 
 ### Zaman çizelgesi kaydırıcısı (M2)
 
@@ -301,7 +307,8 @@ Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
 | M1    | Rust'ta kendi FugueMax CRDT'miz, WebAssembly'ye derlenmiş, Yjs'e karşı benchmark'lanmış (ADR 0004)         | Tamamlandı |
 | M6    | OT motoru, senaryo çalıştırıcısı ve OT ile CRDT karşılaştırması ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Tamamlandı |
 | M2    | Zaman çizelgesi kaydırıcısı: kaydedilmiş bir Lab çalıştırmasının istemci renkleriyle yeniden oynatılması   | Tamamlandı |
-| M3    | Varlık bilgisi (presence): adlar, renkler, canlı imleçler ve seçimler, belge araç çubuğunda yüzler         | İncelemede |
+| M3    | Varlık bilgisi (presence): adlar, renkler, canlı imleçler ve seçimler, belge araç çubuğunda yüzler         | Tamamlandı |
+| M6b   | OT vs CRDT sayfası: iki çalıştırma adım adım, sanal zamanda eşzamanlı, bir ölçüm tablosuyla                | İncelemede |
 | M4    | Uçtan uca şifreleme                                                                                        | Planlandı  |
 
 ### Bilinen sınırlamalar

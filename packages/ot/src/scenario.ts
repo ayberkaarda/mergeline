@@ -172,6 +172,10 @@ export const scenarios: readonly Scenario[] = [
 
 export interface RandomScenarioOptions {
   clients?: number;
+  /**
+   * Scripted edit actions: an insert, a delete or a typed run. The edits a run applies differ:
+   * a typed run is one edit per character, and a delete with nothing left to remove is skipped.
+   */
   edits?: number;
   /** Include offline periods, server outages and changing link conditions. */
   partitions?: boolean;
@@ -264,7 +268,7 @@ export function randomScenario(seed: number, options: RandomScenarioOptions = {}
   return {
     id: `random-${seed}`,
     title: `Random scenario ${seed}`,
-    summary: `${count} clients, ${edits} random edits${partitions ? ' with outages' : ''}.`,
+    summary: `${count} clients, ${edits} scripted edit actions${partitions ? ' and outages' : ''}.`,
     initialText: uniqueText ? fresh(20, '') : 'The quick brown fox jumps over the lazy dog.',
     clients,
     peerLinks,
