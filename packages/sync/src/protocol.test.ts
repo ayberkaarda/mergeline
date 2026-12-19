@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AckStatus,
   decodeMessage,
   encodeMessage,
   ErrorCode,
@@ -74,18 +75,27 @@ function randomMessage(random: () => number): Message {
         sinceSnapshot: randomUint(random),
         snapshotSeq: randomUint(random),
         snapshot: randomBytes(random, 256),
+        checkSeq: randomUint(random),
+        check: randomBytes(random, 256),
         entries: Array.from({ length: Math.floor(random() * 4) }, () => ({
           seq: randomUint(random),
           bytes: randomBytes(random, 64),
         })),
+        more: random() < 0.5,
       };
     case 9:
-      return { type: MessageType.SealedAck, ref: randomUint(random), seq: randomUint(random) };
+      return {
+        type: MessageType.SealedAck,
+        ref: randomUint(random),
+        seq: randomUint(random),
+        status: AckStatus.Refused,
+      };
     case 10:
       return {
         type: MessageType.SealedSnapshot,
         ref: randomUint(random),
         uptoSeq: randomUint(random),
+        baseSeq: randomUint(random),
         snapshot: randomBytes(random, 256),
       };
     case 11:
@@ -131,13 +141,22 @@ describe('protocol codec', () => {
         sinceSnapshot: 2,
         snapshotSeq: 7,
         snapshot: Uint8Array.of(1, 2, 3),
+        checkSeq: 8,
+        check: Uint8Array.of(7),
         entries: [
           { seq: 8, bytes: Uint8Array.of(4) },
           { seq: 9, bytes: Uint8Array.of(5, 6) },
         ],
+        more: true,
       },
-      { type: MessageType.SealedAck, ref: 3, seq: 0 },
-      { type: MessageType.SealedSnapshot, ref: 4, uptoSeq: 9, snapshot: Uint8Array.of(1) },
+      { type: MessageType.SealedAck, ref: 3, seq: 0, status: AckStatus.Stored },
+      {
+        type: MessageType.SealedSnapshot,
+        ref: 4,
+        uptoSeq: 9,
+        baseSeq: 2,
+        snapshot: Uint8Array.of(1),
+      },
       {
         type: MessageType.Rotate,
         ref: 5,
@@ -223,8 +242,29 @@ describe('protocol codec', () => {
   });
 
   it('refuses a SealedDiff whose entry count the frame cannot hold', () => {
-    // version, type, epoch 0, lastSeq 0, since 0, snapshotSeq 0, empty snapshot, count 100.
-    const frame = Uint8Array.of(PROTOCOL_VERSION, MessageType.SealedDiff, 0, 0, 0, 0, 0, 100);
+    // version, type, epoch, lastSeq, since, snapshotSeq, empty snapshot, checkSeq, empty check,
+    // count 100.
+    const frame = Uint8Array.of(PROTOCOL_VERSION, MessageType.SealedDiff, 0, 0, 0, 0, 0, 0, 0, 100);
     expect(() => decodeMessage(frame)).toThrow(ProtocolError);
+  });
+
+  it('refuses an unknown ack status and a flag other than 0 or 1', () => {
+    const ack = encodeMessage({ type: MessageType.SealedAck, ref: 1, seq: 0, status: 0 });
+    ack[ack.length - 1] = 7;
+    expect(() => decodeMessage(ack)).toThrow(ProtocolError);
+    const diff = encodeMessage({
+      type: MessageType.SealedDiff,
+      epoch: 0,
+      lastSeq: 0,
+      sinceSnapshot: 0,
+      snapshotSeq: 0,
+      snapshot: new Uint8Array(),
+      checkSeq: 0,
+      check: new Uint8Array(),
+      entries: [],
+      more: false,
+    });
+    diff[diff.length - 1] = 2;
+    expect(() => decodeMessage(diff)).toThrow(ProtocolError);
   });
 });
