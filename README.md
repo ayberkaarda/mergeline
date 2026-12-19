@@ -155,6 +155,10 @@ The Lab records every update each client makes, exactly as Yjs emitted it and in
 <img src="docs/images/app/timeline-dark.png" alt="Timeline in the dark theme: the replayed release checklist with text underlined in each client's colour, a struck-through deletion and Client B's offline sentence flagged as op 6, a side card naming that operation and when it reached the relay, and the scrubber with lanes for Client A and Client B, one hatched offline span on each and two dashed sync lines" width="900">
 </p>
 
+### Presence (M3)
+
+Each browser picks a name and one of the four replica colours (stored locally, editable from its own face in the doc toolbar); collaborators appear as faces next to the lock badge and as carets with name flags and coloured selections in the text. Everything received over awareness is validated first: names are cleaned and cut to 32 characters, colours only choose a palette slot, and states that stop being renewed disappear after 30 s. Details: [docs/protocol.md](docs/protocol.md#presence-state).
+
 ## Tech stack
 
 | Component    | Path                                                           | Stack                                                                                                |
@@ -296,8 +300,8 @@ Optional modules ([Modules](#modules)):
 | ------ | ----------------------------------------------------------------------------------------------- | --------- |
 | M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly, benchmarked against Yjs (ADR 0004)          | Done      |
 | M6     | OT engine, scenario runner and OT vs CRDT comparison ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Done      |
-| M2     | Timeline scrubber: replay of a recorded lab run with per-client attribution                     | In review |
-| M3     | Presence                                                                                        | Planned   |
+| M2     | Timeline scrubber: replay of a recorded lab run with per-client attribution                     | Done      |
+| M3     | Presence: names, colours, live carets and selections, faces in the doc toolbar                  | In review |
 | M4     | End-to-end encryption                                                                           | Planned   |
 
 ### Known limitations

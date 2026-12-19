@@ -1,11 +1,11 @@
 # Status
 
-| Field          | Value                           |
-| -------------- | ------------------------------- |
-| Current phase  | P4 — Inspector                  |
-| Open PR        | P4 inspector (`feat/inspector`) |
-| Last CI result | Green on `main`                 |
-| Next step      | M3 — Presence                   |
+| Field          | Value                                                                    |
+| -------------- | ------------------------------------------------------------------------ |
+| Current phase  | Optional modules                                                         |
+| Open PR        | M3 presence (`feat/presence`)                                            |
+| Last CI result | Green on `main`                                                          |
+| Next step      | OT vs CRDT page, engine toggle and benchmark page, end-to-end encryption |
 
 ## Phases
 
@@ -24,7 +24,8 @@
 | ------ | ---------------------------------------------------- | --------- |
 | M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done      |
 | M6     | OT engine, scenario runner and OT vs CRDT comparison | Done      |
-| M2     | Timeline scrubber                                    | In review |
+| M2     | Timeline scrubber                                    | Done      |
+| M3     | Presence: names, colours, carets and selections      | In review |
 
 ## P1 — Local-only editor
 
@@ -187,3 +188,40 @@
   deletion; a 5,000-update performance check. Playwright: keyboard and pointer scrubbing, hiding
   deleted text, saving a point, play and pause, stepping to one sync and through two syncs at
   their times, the empty state.
+
+## M3 — Presence
+
+- Each browser has a stored identity (name and one of the four replica colours), created as
+  `Guest NNNN` on first use and changed from its own face in the doc toolbar. A name is sent when
+  it is committed (Enter, leaving the field, closing the form) and Escape discards it; the form
+  says the name shows on every document opened in this browser. Tabs of the profile re-read the
+  stored identity on every change, storage event and resubscription, so they agree on the last
+  write. It travels in the awareness `user` field as `{ name, color }`.
+- Received states are validated before they reach the page: names lose control, format and
+  invisible characters and are cut to 32 code points (blank names fall back to the guest name),
+  colours only select one of the four palette slots, remote cursors must be well-formed relative
+  positions, and nothing remote is written as markup or style. The editor's default caret and
+  selection builders follow the same rule; the cursor plugin publishes only `cursor`.
+- Remote carets with a name flag and selections in the collaborator's colour; the flag fades
+  after 3 s without movement (instantly with reduced motion) and is updated in place on a
+  rename. Carets are `aria-hidden` decorations and nothing is announced while people type.
+- Presence faces in the doc toolbar: collaborators by name, `+N` past three, and "you" last;
+  the collaborators' faces are a button that opens a list of full names (keyboard and touch).
+  The group's accessible name and the "others online" pill count the same validated list.
+- The local state is withdrawn on `pagehide` and when the document closes; offline, remote
+  states and clocks are dropped; a state not renewed for 30 s loses its face and caret at that
+  moment and gets them back with the next renewal. The lab panes draw carets through the same
+  renderer, in the lab colours.
+- Relay: awareness messages are validated whole before anything is applied, states are limited
+  to 4 KiB, each connection has a rate budget past which updates are coalesced, clocks of removed
+  clients are kept for 60 s and at most 256 per room, and a reconnecting client's claim on an id
+  its half-open previous connection still owns is applied once that id is released (see
+  [protocol.md](protocol.md#awareness)).
+- Tests: Vitest for name cleaning (invisible-only names), colour mapping, cursor validation,
+  safe default builders, the outbound state, expiry and renewal under a simulated clock, editor
+  autofocus, identity storage (cross-tab races, late events, resubscription), caret idle and
+  in-place updates, faces, the people list and the identity form; relay tests for size limits,
+  partial payloads, rate budget, metadata retention and ownership recovery (close, withdrawal and
+  timeout). Playwright with two browser profiles for names, carets, selection, rename and colour
+  change, departure on close and on going offline, plus two tabs of one profile renaming at once,
+  document switches, `pagehide`/`pageshow` and expiry under a controlled clock.

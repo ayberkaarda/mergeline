@@ -122,11 +122,6 @@
   margin: 0;
 }
 
-/* Remote carets are widgets inside the text; keep their flags above the line. */
-.lab-pane .ml-caret {
-  pointer-events: none;
-}
-
 .lab-pane__foot {
   gap: var(--space-3);
 }

@@ -155,6 +155,10 @@ Lab, her istemcinin yaptığı her güncellemeyi Yjs'in ürettiği hâliyle ve y
 <img src="docs/images/app/timeline-dark.png" alt="Koyu temada zaman çizelgesi: her istemcinin rengiyle altı çizili yeniden oynatılan sürüm kontrol listesi, üstü çizili bir silme ve B istemcisinin çevrimdışı yazdığı, op 6 olarak bayraklanan cümle; o işlemi ve relay'e ulaştığı anı gösteren yan kart; A ve B istemcileri için şeritleri, her birinde bir taralı çevrimdışı aralık ve iki kesikli senkronizasyon çizgisi olan kaydırıcı" width="900">
 </p>
 
+### Varlık bilgisi (M3)
+
+Her tarayıcı bir ad ve dört replika renginden birini seçer (yerelde saklanır, belge araç çubuğundaki kendi yüzünden değiştirilir); ortak çalışanlar kilit rozetinin yanında yüzler, metinde ise ad etiketli imleçler ve kendi renklerinde seçimler olarak görünür. Awareness üzerinden gelen her şey önce doğrulanır: adlar temizlenir ve 32 karaktere kısaltılır, renkler yalnızca bir palet yuvası seçer, yenilenmeyen durumlar 30 sn sonra kaybolur. Ayrıntılar: [docs/protocol.md](docs/protocol.md#presence-state).
+
 ## Teknoloji yığını
 
 | Bileşen     | Yol                                                            | Yığın                                                                                                   |
@@ -296,8 +300,8 @@ Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
 | ----- | ---------------------------------------------------------------------------------------------------------- | ---------- |
 | M1    | Rust'ta kendi FugueMax CRDT'miz, WebAssembly'ye derlenmiş, Yjs'e karşı benchmark'lanmış (ADR 0004)         | Tamamlandı |
 | M6    | OT motoru, senaryo çalıştırıcısı ve OT ile CRDT karşılaştırması ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Tamamlandı |
-| M2    | Zaman çizelgesi kaydırıcısı: kaydedilmiş bir Lab çalıştırmasının istemci renkleriyle yeniden oynatılması   | İncelemede |
-| M3    | Varlık bilgisi (presence)                                                                                  | Planlandı  |
+| M2    | Zaman çizelgesi kaydırıcısı: kaydedilmiş bir Lab çalıştırmasının istemci renkleriyle yeniden oynatılması   | Tamamlandı |
+| M3    | Varlık bilgisi (presence): adlar, renkler, canlı imleçler ve seçimler, belge araç çubuğunda yüzler         | İncelemede |
 | M4    | Uçtan uca şifreleme                                                                                        | Planlandı  |
 
 ### Bilinen sınırlamalar

@@ -20,14 +20,3 @@ export async function fetchRoomToken(docId: string): Promise<string> {
   if (typeof body.token !== 'string') throw new Error('token response without a token');
   return body.token;
 }
-
-const COLORS = ['#7cc4ff', '#7ee0a1', '#f2c46d', '#ff9ecf', '#b69cff', '#ffa86b'];
-
-/** A display identity for this tab, shown to collaborators through awareness. */
-export function createIdentity(random: () => number = Math.random): {
-  name: string;
-  color: string;
-} {
-  const number = Math.floor(random() * 9000) + 1000;
-  return { name: `Guest ${number}`, color: COLORS[Math.floor(random() * COLORS.length)]! };
-}

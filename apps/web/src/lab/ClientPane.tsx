@@ -1,8 +1,9 @@
-import { DocumentEditor, MemoryDocument, type PresenceUser } from '@mergeline/editor';
-import { useId, useMemo, useState } from 'react';
-import { ClientPaneHeader, cx, createCaretElement, Icon, type NetworkConditions } from '../ui';
+import { DocumentEditor, MemoryDocument } from '@mergeline/editor';
+import { useEffect, useId, useMemo, useState } from 'react';
+import { CaretRenderer } from '../presence/carets';
+import { ClientPaneHeader, cx, Icon, type NetworkConditions } from '../ui';
 import { useNow } from './hooks';
-import type { NetworkSettings, Slot } from './scenarios';
+import type { NetworkSettings } from './scenarios';
 import type { LabSession, ReplicaSnapshot } from './session';
 
 export interface ClientPaneProps {
@@ -23,10 +24,6 @@ function definedFields(change: Partial<NetworkConditions>): Partial<NetworkSetti
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
-function isSlot(value: unknown): value is Slot {
-  return value === 'a' || value === 'b' || value === 'c' || value === 'd';
-}
-
 /** One simulated client: its identity and network, its own editor and its sync state. */
 export function ClientPane({ session, snapshot, compact }: ClientPaneProps) {
   const { replica, cable, network, pending, reconnectAt, vector, stats, status } = snapshot;
@@ -34,20 +31,14 @@ export function ClientPane({ session, snapshot, compact }: ClientPaneProps) {
   const networkId = useId();
   const now = useNow(cable === 'reconnecting' && reconnectAt !== undefined);
 
+  // The same carets as the app's editor, in the lab clients' colours and names.
+  const carets = useMemo(() => new CaretRenderer(replica.provider.awareness), [replica]);
+  useEffect(() => carets.attach(), [carets]);
+
   const document = useMemo(
     () =>
       new MemoryDocument(`lab-${replica.slot}`, replica.doc, {
-        presence: {
-          awareness: replica.provider.awareness,
-          cursor: (user: PresenceUser) =>
-            createCaretElement({
-              slot: isSlot(user.slot) ? user.slot : 'a',
-              name: user.name,
-            }),
-          selection: (user: PresenceUser) => ({
-            class: `ml-sel ml-c-${isSlot(user.slot) ? user.slot : 'a'}`,
-          }),
-        },
+        presence: carets.options,
         attribution: {
           since: () => session.baseline,
           classFor: (client) => {
@@ -56,7 +47,7 @@ export function ClientPane({ session, snapshot, compact }: ClientPaneProps) {
           },
         },
       }),
-    [replica, session],
+    [replica, session, carets],
   );
 
   const cableMeta =
