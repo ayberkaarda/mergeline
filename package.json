@@ -1,0 +1,36 @@
+{
+  "name": "mergeline",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Local-first collaborative editor with a CRDT merge visualizer.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.30.1",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev:web": "pnpm --filter @mergeline/web dev",
+    "dev:relay": "pnpm --filter @mergeline/relay dev",
+    "build": "pnpm -r build",
+    "lint": "eslint apps packages e2e eslint.config.js playwright.config.ts",
+    "format": "prettier --write apps packages e2e docs deploy .github \"*.{json,md,yaml,js,ts}\"",
+    "format:check": "prettier --check apps packages e2e docs deploy .github \"*.{json,md,yaml,js,ts}\"",
+    "typecheck": "pnpm -r typecheck && tsc -p e2e --noEmit",
+    "test": "pnpm -r test",
+    "e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^22.20.8",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.3",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.76.0",
+    "vitest": "^5.1.2"
+  }
+}
