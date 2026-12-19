@@ -96,6 +96,7 @@ function LabToolbar({ session, snapshot }: { session: LabSession; snapshot: LabS
         options={CLIENT_COUNTS}
         value={String(snapshot.replicas.length) as '2' | '3' | '4'}
         onChange={(value) => session.setClientCount(Number(value))}
+        disabled={busy}
       />
       <span className="sc-spacer" />
       <Button variant="ghost" icon="refresh" onClick={() => session.reset()}>

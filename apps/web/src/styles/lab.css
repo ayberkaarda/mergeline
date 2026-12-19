@@ -317,3 +317,9 @@
     text-overflow: ellipsis;
   }
 }
+
+/* Client count is fixed while a scenario or the fuzzer runs. */
+.lab-bar .ml-seg__opt:disabled {
+  color: var(--ink-disabled);
+  cursor: not-allowed;
+}
