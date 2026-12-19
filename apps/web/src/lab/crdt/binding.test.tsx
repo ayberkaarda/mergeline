@@ -96,4 +96,25 @@ describe.skipIf(!built)('usePlainTextBinding', () => {
     expect([element.selectionStart, element.selectionEnd]).toEqual([1, 1]);
     doc.destroy();
   });
+
+  it('keeps the caret between the same characters across a batch of changes', () => {
+    const doc = new WasmTextDoc(1);
+    doc.insert(0, 'abcd');
+    const other = new WasmTextDoc(2);
+    other.applyUpdate(doc.encodeUpdateSince());
+    render(<Field doc={doc} edit={() => undefined} />);
+    const element = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'document' });
+    element.focus();
+    element.setSelectionRange(2, 2);
+
+    // Two edits made offline arrive as one update.
+    const known = doc.encodeStateVector();
+    other.insert(0, 'X');
+    other.insert(5, 'Y');
+    doc.applyUpdate(other.encodeUpdateSince(known));
+    expect(element.value).toBe('XabcdY');
+    expect([element.selectionStart, element.selectionEnd]).toEqual([3, 3]);
+    doc.destroy();
+    other.destroy();
+  });
 });
