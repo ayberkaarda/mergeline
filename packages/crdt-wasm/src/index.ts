@@ -42,11 +42,17 @@ export interface TextCrdt {
   encodeStateVector(): Uint8Array;
   /** Everything a replica with `stateVector` is missing; the whole document when omitted. */
   encodeUpdateSince(stateVector?: Uint8Array): Uint8Array;
-  /** Applies an update from any replica; out-of-order parts wait for their dependencies. */
+  /**
+   * Applies an update from any replica; out-of-order parts wait for their dependencies.
+   * Listeners receive only the part that was new, so re-delivered updates are silent.
+   * Throws, changing nothing, when the update is malformed or conflicts with known items.
+   */
   applyUpdate(update: Uint8Array, origin?: unknown): void;
   /** Subscribes to updates. Returns an unsubscribe function. */
   onUpdate(listener: UpdateListener): () => void;
   items(): CrdtItem[];
+  /** Releases the resources held by the document; it cannot be used afterwards. */
+  destroy(): void;
 }
 
 interface RawDoc {
@@ -54,12 +60,13 @@ interface RawDoc {
   readonly length: number;
   readonly itemCount: number;
   readonly pendingCount: number;
-  text(): string;
-  insert(pos: number, text: string): Uint8Array;
+  units(): Uint16Array;
+  insertUnits(pos: number, units: Uint16Array): Uint8Array;
   delete(pos: number, len: number): Uint8Array;
   encodeStateVector(): Uint8Array;
   encodeUpdateSince(stateVector: Uint8Array): Uint8Array;
-  applyUpdate(update: Uint8Array): void;
+  applyUpdate(update: Uint8Array): Uint8Array;
+  applyUpdateQuiet(update: Uint8Array): boolean;
   items(): Uint32Array;
   free(): void;
 }
@@ -175,7 +182,17 @@ export class WasmTextDoc implements TextCrdt {
   }
 
   insert(pos: number, text: string): void {
-    this.#emit(this.#live().insert(toIndex(pos), text), LOCAL_ORIGIN);
+    this.insertUnits(pos, toUnits(text));
+  }
+
+  /** Inserts raw UTF-16 code units, so unpaired surrogates are kept as they are. */
+  insertUnits(pos: number, units: Uint16Array): void {
+    this.#emit(this.#live().insertUnits(toIndex(pos), units), LOCAL_ORIGIN);
+  }
+
+  /** The visible text as raw UTF-16 code units. */
+  units(): Uint16Array {
+    return this.#live().units();
   }
 
   delete(pos: number, len: number): void {
@@ -183,7 +200,7 @@ export class WasmTextDoc implements TextCrdt {
   }
 
   text(): string {
-    return this.#live().text();
+    return fromUnits(this.#live().units());
   }
 
   encodeStateVector(): Uint8Array {
@@ -195,8 +212,12 @@ export class WasmTextDoc implements TextCrdt {
   }
 
   applyUpdate(update: Uint8Array, origin: unknown = 'remote'): void {
-    this.#live().applyUpdate(update);
-    this.#emit(update, origin);
+    const raw = this.#live();
+    if (this.#listeners.size === 0) {
+      raw.applyUpdateQuiet(update);
+      return;
+    }
+    this.#emit(raw.applyUpdate(update), origin);
   }
 
   onUpdate(listener: UpdateListener): () => void {
@@ -244,4 +265,20 @@ export class WasmTextDoc implements TextCrdt {
 function toIndex(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   return Math.min(Math.floor(value), 0xffff_ffff);
+}
+
+function toUnits(text: string): Uint16Array {
+  const units = new Uint16Array(text.length);
+  for (let i = 0; i < text.length; i++) units[i] = text.charCodeAt(i);
+  return units;
+}
+
+const DECODE_CHUNK = 0x2000;
+
+function fromUnits(units: Uint16Array): string {
+  let out = '';
+  for (let i = 0; i < units.length; i += DECODE_CHUNK) {
+    out += String.fromCharCode(...units.subarray(i, i + DECODE_CHUNK));
+  }
+  return out;
 }
