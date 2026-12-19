@@ -1,0 +1,336 @@
+/* Inspector dock under the lab: the parts the screen layouts (sc-dock, sc-dockbar) leave open. */
+
+.lab-dock__head {
+  min-height: 37px;
+}
+
+.lab-dock__head .ml-tabs {
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.lab-dock__head .ml-tab {
+  flex: none;
+}
+
+.lab-dock__follow {
+  font: 500 13px/18px var(--font-sans);
+  color: var(--ink-2);
+}
+
+.lab-dock__head .ml-seg__opt {
+  min-width: 28px;
+}
+
+.lab-dock__main {
+  position: relative;
+  min-height: 0;
+}
+
+.lab-dock__scroll {
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.lab-dock__empty,
+.lab-dock__note {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  font: 400 13px/18px var(--font-sans);
+  color: var(--ink-2);
+  max-width: 72ch;
+}
+
+.lab-items .lab-dock__empty {
+  padding: 0;
+}
+
+.lab-dock__aside {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.lab-dock__subhead {
+  margin-top: var(--space-2);
+}
+
+.lab-dock__aside .ml-clock {
+  flex-wrap: wrap;
+}
+
+.lab-kv--followed > span:first-child {
+  color: var(--ink-1);
+}
+
+/* Items tab: the decisive explanation, then every text node's items in document order. */
+.lab-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+
+.lab-why {
+  flex: none;
+}
+
+.lab-why .sc-why__title {
+  margin: 0;
+}
+
+.lab-why .sc-rule {
+  font: 400 12px/16px var(--font-mono);
+  font-feature-settings: 'zero' 1;
+}
+
+.lab-why p code {
+  font: 500 12px/16px var(--font-mono);
+}
+
+.lab-why__more {
+  font-size: 12px !important;
+  color: var(--ink-3) !important;
+}
+
+.lab-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lab-block {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-3);
+}
+
+.lab-block__name {
+  padding-top: 7px;
+  font: 500 12px/16px var(--font-sans);
+  color: var(--ink-3);
+}
+
+.lab-block__items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lab-block__items > li {
+  display: flex;
+}
+
+/* Clocks and delete-set tables */
+.lab-table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 13px/18px var(--font-sans);
+}
+
+.lab-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+  padding: 6px var(--space-4);
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--line-1);
+  text-align: left;
+  font: 600 11px/14px var(--font-sans);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.lab-table tbody th,
+.lab-table td {
+  padding: 6px var(--space-4);
+  border-bottom: 1px solid var(--line-1);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.lab-table tbody th {
+  font: 500 13px/18px var(--font-sans);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.lab-table tr[data-followed] th {
+  color: var(--ink-1);
+}
+
+.lab-mono {
+  font: 400 12px/16px var(--font-mono);
+  font-feature-settings: 'zero' 1;
+  white-space: nowrap;
+}
+
+.lab-mono s {
+  color: var(--ink-2);
+  text-decoration-color: var(--ink-3);
+}
+
+.lab-party {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lab-party .ml-icon {
+  color: var(--ink-2);
+}
+
+.lab-delta {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.lab-delta > span + span::before {
+  content: '·';
+  margin: 0 8px;
+  color: var(--ink-3);
+}
+
+.lab-delta code {
+  font: 400 12px/16px var(--font-mono);
+  color: var(--ink-1);
+}
+
+.lab-delta .lab-delta__wait {
+  color: var(--wait);
+}
+
+/* One-line tombstone in the side column */
+.lab-tombs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lab-tomb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  box-shadow: inset 0 0 0 1px var(--line-control);
+  background-image: repeating-linear-gradient(135deg, transparent 0 5px, var(--line-1) 5px 6px);
+  font: 400 11px/14px var(--font-mono);
+  color: var(--ink-3);
+  white-space: pre;
+}
+
+.lab-tomb__text {
+  font-size: 12px;
+  color: var(--ink-2);
+  text-decoration-color: var(--ink-3);
+}
+
+.lab-tomb__id {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.lab-tomb__id::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--c);
+}
+
+/* Collapsed bar with three or four clients */
+.lab-dockbar .ml-icon {
+  color: var(--ink-2);
+}
+
+.lab-dockbar__title {
+  margin: 0 var(--space-1) 0 -8px;
+  font: 600 13px/18px var(--font-sans);
+  color: var(--ink-1);
+}
+
+.lab-dockbar__tab,
+.lab-dockbar__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font: 500 13px/18px var(--font-sans);
+  cursor: pointer;
+}
+
+.lab-dockbar__tab {
+  margin: 0 -6px;
+}
+
+.lab-dockbar__tab:hover,
+.lab-dockbar__toggle:hover {
+  background: var(--surface-2);
+  color: var(--ink-1);
+}
+
+@media (max-width: 900px) {
+  .lab-dock {
+    flex: none;
+  }
+
+  .lab-dock__head {
+    padding: 0 var(--space-4) 8px;
+    gap: 8px;
+  }
+
+  .lab-dock__head .ml-tabs {
+    flex: 1 1 100%;
+    margin: 0 calc(-1 * var(--space-4));
+  }
+
+  .lab-dock__head .ml-seg {
+    margin-right: auto;
+  }
+
+  .lab-dock__main {
+    max-height: 360px;
+  }
+
+  .lab-dock__scroll {
+    height: auto;
+    max-height: 360px;
+  }
+
+  .lab-dock__aside {
+    overflow: visible;
+  }
+
+  .lab-block {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .lab-block__name {
+    padding-top: 0;
+  }
+
+  .lab-dockbar__tab {
+    display: none;
+  }
+}
