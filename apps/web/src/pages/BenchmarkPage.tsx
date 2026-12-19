@@ -9,7 +9,6 @@ import {
   type EngineResult,
   kib,
   median,
-  memoryBytes,
   MIN_TIMER_STEPS,
   mib,
   ms,
@@ -105,16 +104,7 @@ export function BenchmarkPage() {
                 yjs={trace.yjs.localMs}
                 note={`median of ${trace.mergeline.localMs.length} runs, every edit encoded`}
               />
-              <MetricCard
-                title="Memory after replay"
-                better="lower"
-                unit="MiB"
-                format={mib}
-                mergeline={memoryBytes(trace.mergeline) ?? 0}
-                yjs={memoryBytes(trace.yjs) ?? 0}
-                words={{ more: 'more memory', less: 'less memory' }}
-                note="WASM linear memory + JS heap"
-              />
+              <MemoryCard mergeline={trace.mergeline} yjs={trace.yjs} />
               <SizeCard mergeline={trace.mergeline} yjs={trace.yjs} />
             </div>
             <div className="sc-grid-chart">
@@ -223,6 +213,59 @@ function MetricCard({ title, better, unit, format, mergeline, yjs, words, note }
           </span>
         </p>
       )}
+    </section>
+  );
+}
+
+/**
+ * Memory after one replay. The engines are measured in different ways (WebAssembly linear memory
+ * only grows, so its figure is a high-water mark; Yjs lives on the garbage-collected JavaScript
+ * heap), so the card names each method and draws no ratio or verdict between them.
+ */
+function MemoryCard({
+  mergeline,
+  yjs,
+}: {
+  readonly mergeline: EngineResult;
+  readonly yjs: EngineResult;
+}) {
+  const id = useId();
+  const row = (name: string, kind: 'ours' | 'base', value: string, method: string) => (
+    <div className="bench-memory__row">
+      <dt>
+        <span className={cx('sc-swatch', kind === 'ours' ? 'sc-ours' : 'sc-base')} />
+        {name}
+      </dt>
+      <dd className="bench-memory__value">{value}</dd>
+      <dd className="bench-memory__method">{method}</dd>
+    </div>
+  );
+  return (
+    <section className="sc-card bench-metric" aria-labelledby={id}>
+      <div className="bench-metric__head">
+        <h2 className="sc-card__label" id={id}>
+          Memory after replay
+        </h2>
+      </div>
+      <dl className="bench-memory">
+        {row(
+          ENGINE_NAMES.mergeline,
+          'ours',
+          mergeline.memory ? `${mib(mergeline.memory.wasmBytes)} MiB` : '–',
+          mergeline.memory
+            ? `WASM linear memory growth, a high-water mark; plus ${mib(mergeline.memory.heapBytes)} MiB JS heap`
+            : 'not measured',
+        )}
+        {row(
+          ENGINE_NAMES.yjs,
+          'base',
+          yjs.memory ? `${mib(yjs.memory.heapBytes)} MiB` : '–',
+          yjs.memory ? 'JS heap growth after a forced garbage collection' : 'not measured',
+        )}
+      </dl>
+      <p className="sc-verdict">
+        Measured differently <span>no ratio between them; see the benchmark notes</span>
+      </p>
     </section>
   );
 }
@@ -387,12 +430,12 @@ function AllMeasurements({
     ['Encoded state, KiB', (result) => kib(result.stateBytes)],
     ['Sum of per-edit updates, KiB', (result) => kib(result.updateBytes)],
     [
-      'Memory after replay, MiB',
+      'Memory growth after replay, MiB (measured differently per engine)',
       (result) =>
         result.memory
           ? result.memory.wasmBytes > 0
-            ? `${mib(result.memory.wasmBytes)} linear + ${mib(result.memory.heapBytes)} JS`
-            : `${mib(result.memory.heapBytes)} JS`
+            ? `${mib(result.memory.wasmBytes)} WASM linear (high-water) + ${mib(result.memory.heapBytes)} JS heap`
+            : `${mib(result.memory.heapBytes)} JS heap (after GC)`
           : '–',
     ],
   ];

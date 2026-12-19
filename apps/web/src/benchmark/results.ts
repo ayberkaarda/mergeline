@@ -162,10 +162,6 @@ export function median(values: readonly number[]): number {
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
 }
 
-/** Bytes of memory an engine grew by, when measured. */
-export const memoryBytes = (result: EngineResult): number | undefined =>
-  result.memory ? result.memory.wasmBytes + result.memory.heapBytes : undefined;
-
 /** A median run that lasted fewer steps of its clock than this is not turned into a rate. */
 export const MIN_TIMER_STEPS = 20;
 
