@@ -9,11 +9,11 @@ English | [Türkçe](README.tr.md)
 [![CI](https://github.com/ayberkaarda/mergeline/actions/workflows/ci.yml/badge.svg)](https://github.com/ayberkaarda/mergeline/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<img src="docs/images/app/editor-dark.png" alt="Mergeline editor in the dark theme: the document list on the left with five documents stored in this browser, the open document 'Kitchen renovation plan' with headings, paragraphs and bulleted lists, a block toolbar for paragraph, H1 to H3 and lists, a 'Local' sync status pill and a 'Not encrypted' badge in the header, and a footer saying the document is saved in this browser" width="900">
+<img src="docs/images/app/editor-dark.png" alt="Mergeline editor in the dark theme: the document list on the left with five documents stored in this browser, the open document 'Kitchen renovation plan' with headings, paragraphs and bulleted lists, a block toolbar for paragraph, H1 to H3 and lists, a 'Synced' pill, an 'End-to-end encrypted' badge, two collaborators' faces and a Share button in the header, their carets and a selection in the text, and a footer saying the document is saved in this browser" width="900">
 
 </div>
 
-> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the Lab page, where two to four simulated clients edit behind their own network cables and a badge reports convergence (P3); a convergence fuzz test in CI and nightly, relay telemetry through OpenTelemetry and a Grafana dashboard (P5); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The app itself still runs on Yjs; the own CRDT is not wired into the editor yet. Also on `main`: a timeline scrubber that replays a recorded lab run edit by edit (module M2), and presence with names, colours, live carets and selections (module M3). The OT vs CRDT page runs that comparison in the browser (module M6b, in review); the Benchmark page in the navigation is a placeholder. See [Project status](#project-status).
+> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the Lab page, where two to four simulated clients edit behind their own network cables and a badge reports convergence (P3); a convergence fuzz test in CI and nightly, relay telemetry through OpenTelemetry and a Grafana dashboard (P5); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The app itself still runs on Yjs; the own CRDT is not wired into the editor yet. Also on `main`: a timeline scrubber that replays a recorded lab run edit by edit (module M2), and presence with names, colours, live carets and selections (module M3). The OT vs CRDT page runs that comparison in the browser (module M6b). Documents are end-to-end encrypted by default, with the key in the share link (module M4, in review); the Benchmark page in the navigation is a placeholder. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -165,6 +165,21 @@ The Lab records every update each client makes, exactly as Yjs emitted it and in
 
 Each browser picks a name and one of the four replica colours (stored locally, editable from its own face in the doc toolbar); collaborators appear as faces next to the lock badge and as carets with name flags and coloured selections in the text. Everything received over awareness is validated first: names are cleaned and cut to 32 characters, colours only choose a palette slot, and states that stop being renewed disappear after 30 s. Details: [docs/protocol.md](docs/protocol.md#presence-state).
 
+### End-to-end encryption (M4)
+
+New documents are end-to-end encrypted. Each one has a 256-bit secret that lives in this browser's IndexedDB and travels only inside the share link, after `#k=`: browsers never send the fragment to a server, and the app removes it from the address bar as soon as it has stored the key. HKDF derives an AES-GCM-256 key (non-extractable in WebCrypto), an access proof and a fingerprint from it. Every update, snapshot and presence state (names included) leaves the browser as an envelope with a random 96-bit nonce, authenticated together with the document id, the protocol version, the key epoch and, for presence, the client id and clock, so nothing can be moved to another document, epoch or client without failing to decrypt.
+
+The relay keeps an append-only log of ciphertext and only the SHA-256 of the access proof: it orders, stores and forwards updates and enforces every limit, but cannot read them, and a client without the key is refused before it receives a byte. Because the relay cannot merge what it cannot read, the handshake runs on sequence numbers instead of state vectors and clients upload encrypted snapshots to compact the log. **Rotate key** re-encrypts the document under a new key; old links stop working and connected collaborators are locked out until they get the new link. A link without its key, or with an old one, opens a locked page instead of the document. Documents created before encryption stay readable to the relay. Design and trade-offs: [ADR 0005](docs/adr/0005-end-to-end-encryption.md); wire format: [docs/protocol.md](docs/protocol.md#end-to-end-encrypted-rooms).
+
+<p>
+<img src="docs/images/app/share-dark.png" alt="Share dialog in the dark theme over the kitchen renovation plan: an 'End-to-end encrypted' explainer, the link with the base address dimmed and the '#k=' key in full contrast next to a lime 'Copy link' button, the AES-GCM 256 key fingerprint with a red 'Rotate key' button and what rotating does, and the footer 'Lost the key? Nobody, including the relay, can recover it.'" width="900">
+</p>
+
+<p>
+<img src="docs/images/app/locked-dark.png" alt="Locked page in the dark theme: a 'Key missing' badge, the heading 'This document is end-to-end encrypted', an explanation that the link has no key, and a field to paste the full link or key" width="440">
+<img src="docs/images/app/share-mobile-light.png" alt="Share dialog on a phone-sized screen in the light theme" width="200">
+</p>
+
 ## Tech stack
 
 | Component    | Path                                                           | Stack                                                                                                |
@@ -287,7 +302,7 @@ Mergeline is pre-release and meant for demos:
 - **Limits.** Frames, reassembled messages, chunk transfers, outbound buffers, queued inbound messages, buffered updates and resident rooms are all capped, and a malformed frame closes the connection ([Relay configuration](docs/protocol.md#relay-configuration)).
 - **Headers.** nginx sends `Content-Security-Policy: frame-ancestors 'none'` and `X-Content-Type-Options: nosniff` on every response.
 
-Documents are not encrypted: the relay stores and can read every update.
+Documents created in the app are end-to-end encrypted ([End-to-end encryption](#end-to-end-encryption-m4)): the relay stores ciphertext only, never receives the key, and refuses clients that cannot prove they hold it. It still sees metadata: document ids, the number, size and timing of updates, how many people are connected and when, their IP addresses and when a key was rotated. It can withhold updates or serve an older snapshot, which clients cannot detect. Keys are kept only in the browser that created or opened them; clearing site data deletes them, and nobody can recover a lost key. Documents created before encryption, and documents opened by id without a key that the relay does not know as encrypted, are not encrypted, and the relay can read them. The device is trusted: content, outbound queue and keys are stored unencrypted in the browser profile.
 
 ## Project status
 
@@ -308,8 +323,8 @@ Optional modules ([Modules](#modules)):
 | M6     | OT engine, scenario runner and OT vs CRDT comparison ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Done      |
 | M2     | Timeline scrubber: replay of a recorded lab run with per-client attribution                     | Done      |
 | M3     | Presence: names, colours, live carets and selections, faces in the doc toolbar                  | Done      |
-| M6b    | OT vs CRDT page: both runs step by step, in sync by virtual time, with a measurement table      | In review |
-| M4     | End-to-end encryption                                                                           | Planned   |
+| M6b    | OT vs CRDT page: both runs step by step, in sync by virtual time, with a measurement table      | Done      |
+| M4     | End-to-end encryption: per-document AES-GCM key in the link fragment, ciphertext-only relay     | In review |
 
 ### Known limitations
 
