@@ -67,6 +67,12 @@
 - Scenarios (same sentence with one client offline, flaky network with four clients, line
   deleted while edited offline, slow link), reset, and an in-page fuzzer (100 random edits,
   deletions and cable cuts, then every cable plugged back in).
-- Tests: hash and verdict units, lab session runs (cut and reconnect, latency and loss, late
-  joiners, every scenario, five fuzz seeds); Playwright: cut-edit-reconnect, latency with packet
-  drop, three seeded random runs through the UI, four clients after the flaky-network scenario.
+- Converged means every client is connected and synced, nothing is queued or on the wire, and
+  the full canonical states (state vector, delete set, content) are equal; the hash is only the
+  displayed fingerprint. Periodic re-handshakes neither resend acknowledged deletions nor make a
+  synced client look busy.
+- Tests: hash and verdict units, lab session runs on virtual time (cut and reconnect, latency and
+  loss, late joiners, every scenario, ten fuzz seeds, idle re-handshakes); Playwright:
+  cut-edit-reconnect, latency with packet drop, three seeded random runs through the UI, four
+  clients after the flaky-network scenario, each checking verdict, connections, queues and text
+  in one observation.
