@@ -3,7 +3,8 @@
 // Requires cargo with the wasm32-unknown-unknown target and a wasm-bindgen CLI whose
 // version matches the wasm-bindgen crate in Cargo.lock. With --optional, a missing
 // toolchain is reported and skipped (the tests then skip too) unless
-// MERGELINE_REQUIRE_WASM=1 is set, which CI does in the Rust job.
+// MERGELINE_REQUIRE_WASM=1 is set, which CI does in the Rust job. Compile errors
+// always fail the build.
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -24,13 +25,26 @@ function available(command, args) {
   return result.status === 0;
 }
 
+function hasWasmTarget() {
+  // Without rustup the target cannot be checked here; cargo reports it if it is missing.
+  if (!available('rustup', ['--version'])) return true;
+  const result = spawnSync('rustup', ['target', 'list', '--installed'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  return result.status === 0 && result.stdout.includes('wasm32-unknown-unknown');
+}
+
 const missing = [
   ['cargo', ['--version']],
   ['wasm-bindgen', ['--version']],
-].filter(([command, args]) => !available(command, args));
+]
+  .filter(([command, args]) => !available(command, args))
+  .map(([command]) => command);
+if (missing.length === 0 && !hasWasmTarget()) missing.push('the wasm32-unknown-unknown target');
 
 if (missing.length > 0) {
-  const names = missing.map(([command]) => command).join(', ');
+  const names = missing.join(', ');
   if (optional) {
     console.warn(`crdt-wasm: ${names} not found, skipping the WebAssembly build.`);
     process.exit(0);
@@ -39,6 +53,7 @@ if (missing.length > 0) {
   process.exit(1);
 }
 
+// The prerequisites are present, so a failing build is a real error even with --optional.
 const built = run('cargo', [
   'build',
   '--release',
@@ -48,13 +63,7 @@ const built = run('cargo', [
   '-p',
   'mergeline-crdt-wasm',
 ]);
-if (!built) {
-  if (optional) {
-    console.warn('crdt-wasm: cargo build failed, skipping the WebAssembly build.');
-    process.exit(0);
-  }
-  process.exit(1);
-}
+if (!built) process.exit(1);
 
 mkdirSync(outDir, { recursive: true });
 const wasm = join(
