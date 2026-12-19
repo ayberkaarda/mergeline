@@ -113,8 +113,12 @@ describe.each(backends)('sync over WebSocket (%s)', (_name, createStorage, enabl
       await a.provider.whenSynced();
     }
     await a.provider.destroyAsync();
-    await until(async () => (await storage.latestSnapshot(docId)) !== undefined);
-    expect((await storage.readUpdates(docId, 0)).updates).toEqual([]);
+    // Compaction stores the snapshot, then prunes the covered log: wait for both.
+    await until(
+      async () =>
+        (await storage.latestSnapshot(docId)) !== undefined &&
+        (await storage.readUpdates(docId, 0)).updates.length === 0,
+    );
 
     const late = client();
     await late.provider.whenSynced();
