@@ -10,7 +10,12 @@ import { backoffDelay, type BackoffOptions } from './backoff.js';
 import { ChunkAssembler, encodeFrames } from './chunking.js';
 import { decodeMessage, isEmptyUpdate, MessageType, ProtocolError } from './protocol.js';
 import type { Message } from './protocol.js';
-import { MemoryQueueStore, type OutboundQueueStore, type QueuedUpdate } from './queue.js';
+import {
+  MemoryQueueStore,
+  type OutboundQueueStore,
+  type QueuedUpdate,
+  type QueueKey,
+} from './queue.js';
 import type { CloseInfo, Transport, TransportFactory } from './transport.js';
 
 /**
@@ -54,6 +59,11 @@ export interface SyncProviderOptions {
   resyncIntervalMs?: number;
   /** Merge the outbound queue into one update once it holds more entries than this. */
   maxQueueEntries?: number;
+  /**
+   * Identifies this provider's entries in a shared queue store (one per tab). Defaults to a
+   * random id, so two tabs editing the same document never collide.
+   */
+  writerId?: string;
 }
 
 const CLOSE_NORMAL = 1000;
@@ -86,6 +96,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   readonly #resyncIntervalMs: number;
   readonly #maxQueueEntries: number;
   readonly #assembler: ChunkAssembler;
+  readonly #writer: string;
 
   #status: SyncStatus = 'offline';
   #shouldConnect = false;
@@ -102,8 +113,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
 
   #pending: QueuedUpdate[] = [];
   #nextId = 1;
-  #inflight = 0;
-  #acked = 0;
+  /** Update refs sent on this connection and not acknowledged yet, with the entries each covers. */
+  #outstanding = new Map<number, { keys: QueueKey[]; sentAt: number }>();
+  #nextRef = 1;
+  #queueFailed = false;
   /** Local updates seen but not yet through the work queue. */
   #unsent = 0;
   /** Serializes queue writes, flushes and acknowledgements. */
@@ -134,6 +147,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#resyncIntervalMs = options.resyncIntervalMs ?? 0;
     this.#maxQueueEntries = options.maxQueueEntries ?? 100;
     this.#assembler = new ChunkAssembler({ maxMessageBytes: options.maxMessageBytes ?? 64 << 20 });
+    this.#writer = options.writerId ?? randomId();
 
     this.#work = this.ready = this.#loadQueue();
     doc.on('update', this.#onDocUpdate);
@@ -153,6 +167,14 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   /** Local updates not yet acknowledged by the relay. */
   get pendingUpdates(): number {
     return this.#pending.length;
+  }
+
+  /**
+   * True when the last write to the outbound queue store failed: unacknowledged edits are then
+   * held in memory only and would not survive a reload.
+   */
+  get queueFailed(): boolean {
+    return this.#queueFailed;
   }
 
   /** Resolves the next time the provider reaches `synced` (immediately if it already is). */
@@ -213,8 +235,13 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     try {
       const entries = await this.#queue.load();
       if (entries.length === 0) return;
+      // Entries of other writers (e.g. a tab that closed before its edits were delivered) are
+      // adopted: they are applied here and covered by our next handshake, and removed by key
+      // only once the relay has acknowledged that handshake.
       this.#pending = entries;
-      this.#nextId = Math.max(this.#nextId, entries.at(-1)!.id + 1);
+      for (const entry of entries) {
+        if (entry.writer === this.#writer) this.#nextId = Math.max(this.#nextId, entry.id + 1);
+      }
       Y.transact(
         this.doc,
         () => {
@@ -311,15 +338,13 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
         if (!this.#awaitingDiff && this.#hasPendingStructs()) this.#sendHello();
         return;
       case MessageType.Ack: {
-        const ref = message.ref;
-        this.#acked = Math.max(this.#acked, ref);
-        this.#armAckTimer(true);
-        this.#enqueueWork(async () => {
-          const before = this.#pending.length;
-          this.#pending = this.#pending.filter((entry) => entry.id > ref);
-          if (this.#pending.length !== before) await this.#queue.removeThrough(ref);
-          this.#updateSyncStatus();
-        });
+        // Acks are per update, never cumulative: on a lossy link update 1 may be lost while
+        // update 2 is acknowledged, and update 1 must stay queued.
+        const sent = this.#outstanding.get(message.ref);
+        if (!sent) return;
+        this.#outstanding.delete(message.ref);
+        this.#armAckTimer();
+        this.#enqueueWork(() => this.#forget(sent.keys));
         return;
       }
       case MessageType.Awareness:
@@ -338,14 +363,13 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     if (generation !== this.#generation || !this.#transport) return;
     this.#handshaken = true;
     const missing = Y.encodeStateAsUpdate(this.doc, relayStateVector);
+    // Everything queued so far is in the document, so `missing` covers all of it.
+    const covered = this.#pending.map(keyOf);
     if (!isEmptyUpdate(missing)) {
-      const ref = this.#pending.at(-1)?.id ?? this.#nextId++;
-      this.#sendUpdate(ref, missing);
-    } else if (this.#pending.length > 0) {
+      this.#sendUpdate(missing, covered);
+    } else if (covered.length > 0) {
       // The relay already has everything we queued (e.g. the Ack was lost with the connection).
-      const last = this.#pending.at(-1)!.id;
-      this.#pending = [];
-      await this.#queue.removeThrough(last);
+      await this.#forget(covered);
     }
     if (firstSync && this.awareness.getLocalState() !== null) {
       // Re-announce with a bumped clock (sent by the awareness listener) so peers that saw us
@@ -361,16 +385,29 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#updateSyncStatus();
     this.#enqueueWork(async () => {
       this.#unsent--;
-      const entry = { id: this.#nextId++, update };
-      this.#pending.push(entry);
-      if (this.#pending.length > this.#maxQueueEntries) {
-        const merged = Y.mergeUpdates(this.#pending.map((queued) => queued.update));
-        this.#pending = [{ id: entry.id, update: merged }];
-        await this.#queue.replaceAll(this.#pending);
-      } else {
-        await this.#queue.append(entry);
+      const entry: QueuedUpdate = { writer: this.#writer, id: this.#nextId++, update };
+      try {
+        if (this.#pending.length >= this.#maxQueueEntries) {
+          // Merge everything (ours and adopted entries) into one entry under our writer id.
+          const merged: QueuedUpdate = {
+            ...entry,
+            update: Y.mergeUpdates([...this.#pending.map((queued) => queued.update), update]),
+          };
+          await this.#queue.replace(this.#pending.map(keyOf), merged);
+          this.#retarget(this.#pending.map(keyOf), merged);
+          this.#pending = [merged];
+        } else {
+          await this.#queue.append(entry);
+          this.#pending.push(entry);
+        }
+        this.#queueFailed = false;
+      } catch (error) {
+        // Keep the edit in memory and still send it; the relay's Ack makes it durable there.
+        this.#queueFailed = true;
+        this.#pending.push(entry);
+        this.#reportLocal('could not persist a local update', error);
       }
-      if (this.#handshaken && this.#transport) this.#sendUpdate(entry.id, update);
+      if (this.#handshaken && this.#transport) this.#sendUpdate(update, [keyOf(entry)]);
       this.#updateSyncStatus();
     });
   };
@@ -393,7 +430,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#handshaken = false;
     this.#awaitingDiff = false;
     // Unacknowledged updates stay queued and are covered by the next handshake.
-    this.#inflight = this.#acked;
+    this.#outstanding.clear();
     this.#assembler.reset();
     clearTimeout(this.#ackTimer);
     this.#ackTimer = undefined;
@@ -421,10 +458,31 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     }, delay);
   }
 
-  #sendUpdate(ref: number, update: Uint8Array): void {
+  #sendUpdate(update: Uint8Array, covered: QueueKey[]): void {
+    const ref = this.#nextRef++;
+    this.#outstanding.set(ref, { keys: covered, sentAt: Date.now() });
     this.#send({ type: MessageType.Update, ref, update });
-    this.#inflight = Math.max(this.#inflight, ref);
-    this.#armAckTimer(false);
+    this.#armAckTimer();
+  }
+
+  /** Drops acknowledged entries from memory and from the store. */
+  async #forget(keys: QueueKey[]): Promise<void> {
+    if (keys.length > 0) {
+      const gone = new Set(keys.map(keyString));
+      this.#pending = this.#pending.filter((entry) => !gone.has(keyString(entry)));
+      await this.#queue.remove(keys);
+    }
+    this.#updateSyncStatus();
+  }
+
+  /** After merging queue entries, outstanding refs that covered them now cover the merged one. */
+  #retarget(merged: QueueKey[], into: QueueKey): void {
+    const gone = new Set(merged.map(keyString));
+    for (const sent of this.#outstanding.values()) {
+      if (sent.keys.some((key) => gone.has(keyString(key)))) {
+        sent.keys = [...sent.keys.filter((key) => !gone.has(keyString(key))), into];
+      }
+    }
   }
 
   #send(message: Message): void {
@@ -435,23 +493,34 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     }
   }
 
-  /** Keeps a timer running while updates are unacknowledged; `progress` restarts it. */
-  #armAckTimer(progress: boolean): void {
-    if (progress || this.#inflight <= this.#acked) {
+  /**
+   * Watches the oldest unacknowledged update: if it waits longer than the timeout, the
+   * connection is assumed broken and replaced. Acks for newer updates do not reset the clock, so
+   * one lost update cannot hide behind a stream of acknowledged ones.
+   */
+  #armAckTimer(): void {
+    if (this.#outstanding.size === 0 || this.#ackTimeoutMs <= 0) {
       clearTimeout(this.#ackTimer);
       this.#ackTimer = undefined;
+      return;
     }
-    if (this.#inflight > this.#acked && this.#ackTimer === undefined && this.#ackTimeoutMs > 0) {
-      this.#ackTimer = setTimeout(() => {
-        this.#ackTimer = undefined;
-        this.#transport?.close(CLOSE_ACK_TIMEOUT, 'ack timeout');
-      }, this.#ackTimeoutMs);
-    }
+    if (this.#ackTimer !== undefined) return;
+    const oldest = Math.min(...[...this.#outstanding.values()].map((sent) => sent.sentAt));
+    const delay = Math.max(0, oldest + this.#ackTimeoutMs - Date.now());
+    this.#ackTimer = setTimeout(() => {
+      this.#ackTimer = undefined;
+      const now = Date.now();
+      const expired = [...this.#outstanding.values()].some(
+        (sent) => now - sent.sentAt >= this.#ackTimeoutMs,
+      );
+      if (expired) this.#transport?.close(CLOSE_ACK_TIMEOUT, 'ack timeout');
+      else this.#armAckTimer();
+    }, delay);
   }
 
   #updateSyncStatus(): void {
     if (!this.#handshaken || !this.#transport) return;
-    const busy = this.#inflight > this.#acked || this.#awaitingDiff || this.#unsent > 0;
+    const busy = this.#outstanding.size > 0 || this.#awaitingDiff || this.#unsent > 0;
     this.#setStatus(busy ? 'syncing' : 'synced');
   }
 
@@ -475,4 +544,12 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     const detail = error === undefined ? '' : `: ${String(error)}`;
     this.emit('error', [{ code: 0, message: `${message}${detail}` }]);
   }
+}
+
+const keyOf = ({ writer, id }: QueueKey): QueueKey => ({ writer, id });
+const keyString = ({ writer, id }: QueueKey) => `${writer}\u0000${id}`;
+
+function randomId(): string {
+  const crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  return crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36)}`;
 }

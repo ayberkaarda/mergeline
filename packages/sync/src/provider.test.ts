@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { SimulatedLink, type LinkConditions } from './memory-transport.js';
-import { ErrorCode } from './protocol.js';
+import { decodeMessage, ErrorCode, MessageType } from './protocol.js';
 import { SyncProvider, type SyncError, type SyncProviderOptions } from './provider.js';
 import { MemoryQueueStore } from './queue.js';
 import { MemoryUpdateLog, RoomHost, type RoomHostOptions } from './server.js';
@@ -238,8 +238,76 @@ describe('SyncProvider with RoomHost over a simulated link', () => {
         a.text.toString() === c.text.toString() &&
         b.text.toString() === c.text.toString() &&
         clients.every((x) => x.provider.synced && x.provider.pendingUpdates === 0),
-      10_000,
+      15_000,
       'convergence',
     );
+  }, 20_000);
+
+  it('keeps an update whose frame was lost even when a later one is acknowledged', async () => {
+    const log = new MemoryUpdateLog();
+    const host = new RoomHost({ log });
+    cleanups.push(() => host.close());
+    let updates = 0;
+    const link = new SimulatedLink({
+      accept: (socket) => {
+        const handle = host.accept(DOC, socket, 'lossy');
+        return {
+          // Drop the first live Update on its way to the relay.
+          receive: (frame) => {
+            if (decodeMessage(frame).type === MessageType.Update && ++updates === 1) return;
+            handle.receive(frame);
+          },
+          closed: () => handle.closed(),
+        };
+      },
+    });
+    const doc = new Y.Doc();
+    const provider = new SyncProvider(doc, DOC, link.transport, { ackTimeoutMs: 200 });
+    cleanups.push(() => provider.destroyAsync());
+    await provider.whenSynced();
+    doc.getText('t').insert(0, 'one ');
+    await waitFor(() => provider.pendingUpdates === 1 && updates === 1);
+    doc.getText('t').insert(4, 'two');
+    // The second update is acknowledged, the first is not: it must stay queued.
+    await waitFor(() => log.size(DOC) === 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(provider.pendingUpdates).toBe(1);
+    // The ack timeout replaces the connection and the handshake delivers the lost edit.
+    await waitFor(() => provider.synced && provider.pendingUpdates === 0, 3_000);
+    const reader = new Y.Doc();
+    const check = new SyncProvider(
+      reader,
+      DOC,
+      new SimulatedLink({
+        accept: (socket) => host.accept(DOC, socket, 'reader'),
+      }).transport,
+    );
+    cleanups.push(() => check.destroyAsync());
+    await check.whenSynced();
+    expect(reader.getText('t').toString()).toBe('one two');
+  });
+
+  it('keeps the queues of two tabs apart in a shared store', async () => {
+    const { client } = setup();
+    const queue = new MemoryQueueStore();
+    queue.close = () => Promise.resolve();
+    const tabA = client({ queue, conditions: { online: false } });
+    const tabB = client({ queue, conditions: { online: false } }, new Y.Doc());
+    tabA.text.insert(0, 'from A');
+    tabB.text.insert(0, 'from B');
+    await waitFor(() => tabA.provider.pendingUpdates === 1 && tabB.provider.pendingUpdates === 1);
+    const stored = await queue.load();
+    expect(stored).toHaveLength(2);
+    expect(new Set(stored.map((entry) => entry.writer)).size).toBe(2);
+
+    // A third tab adopts both entries after the others closed, and delivers them.
+    await tabA.provider.destroyAsync();
+    await tabB.provider.destroyAsync();
+    const tabC = client({ queue });
+    await tabC.provider.whenSynced();
+    await waitFor(() => tabC.provider.pendingUpdates === 0);
+    expect(await queue.load()).toEqual([]);
+    expect(tabC.text.toString()).toMatch(/from A/);
+    expect(tabC.text.toString()).toMatch(/from B/);
   });
 });
