@@ -71,23 +71,33 @@ export function webSocketTransport(
     };
     socket.onclose = (event) => finish({ code: event.code, reason: event.reason });
     // An error is always followed by close in browsers; Node's client may not, so close here.
+    // `finish` detaches the handlers first: closing a socket that is still connecting can
+    // dispatch another error synchronously.
     socket.onerror = () => {
-      socket.close();
       finish({ code: 1006, reason: 'error' });
+      closeQuietly(socket);
     };
     return {
       send(data) {
         if (socket.readyState === OPEN) socket.send(data);
       },
       close(code = 1000, reason = '') {
-        try {
-          socket.close(code, reason);
-        } catch {
-          // Browsers only accept 1000 and 3000-4999 from applications.
-          socket.close();
-        }
         finish({ code, reason });
+        closeQuietly(socket, code, reason);
       },
     };
   };
+}
+
+function closeQuietly(socket: WebSocketLike, code?: number, reason?: string): void {
+  try {
+    socket.close(code, reason);
+  } catch {
+    // Browsers only accept 1000 and 3000-4999 from applications; fall back to a plain close.
+    try {
+      socket.close();
+    } catch {
+      // Already closed.
+    }
+  }
 }
