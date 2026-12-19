@@ -4,7 +4,7 @@
 | -------------- | ------------------------ |
 | Current phase  | P3 — Lab page            |
 | Open PR        | P3 lab page (`feat/lab`) |
-| Last CI result | Pending                  |
+| Last CI result | Green on `main`          |
 | Next step      | P4 — Inspector           |
 
 ## Phases
@@ -17,6 +17,13 @@
 | P3    | Lab page                               | In review |
 | P4    | Inspector                              | Planned   |
 | P5    | Hardening and observability            | Planned   |
+
+## Modules
+
+| Module | Scope                                                | State |
+| ------ | ---------------------------------------------------- | ----- |
+| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done  |
+| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done  |
 
 ## P1 — Local-only editor
 
