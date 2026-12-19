@@ -94,16 +94,28 @@ interface (load, save state, flush, editor binding, destroy) and a `DocumentEngi
 removes documents. `YjsDocument` is the current engine; an own CRDT can replace it later by
 providing the same interface and its own TipTap binding.
 
-| Data             | Where                                        | Notes                                                          |
-| ---------------- | -------------------------------------------- | -------------------------------------------------------------- |
-| Document content | IndexedDB `mergeline-doc-<id>` (y-indexeddb) | Append-only Yjs updates, merged into one state every 500       |
-| Document list    | IndexedDB `mergeline`, store `documents`     | `{ id, title, createdAt, updatedAt }`; delete removes both DBs |
+| Data             | Where                                                  | Notes                                             |
+| ---------------- | ------------------------------------------------------ | ------------------------------------------------- |
+| Document content | IndexedDB `mergeline-doc-<replica>-<id>` (y-indexeddb) | Yjs updates, merged into one state every 500      |
+| Document list    | IndexedDB `mergeline`, store `documents`               | `{ id, title, createdAt, updatedAt, deletedAt? }` |
 
-**Saved means durable.** `y-indexeddb` writes each update in its own read-write transaction but
-does not say when it commits. Read-write transactions on the same store run in creation order, so
-after every update `YjsDocument` opens an empty read-write transaction on that store; when it
-completes, the update has committed. Only then does the save indicator switch from "Saving…" to
-"Saved".
+The replica id (`local` in the app) keeps several replicas of one document apart, as the lab page
+runs them side by side in one browser.
+
+**Saved means durable.** `y-indexeddb` loads and compacts stored updates, but its own writer does
+not report whether a write committed. `YjsDocument` replaces that writer and adds each update in a
+transaction whose outcome it tracks; "Saved" appears only after every write has committed. A
+failed write (for example a full quota) shows "Not saved" with a retry; the next write stores the
+complete document state, so its success really covers every change. A database that cannot be
+opened or read rejects `whenLoaded` (with a timeout) and the editor offers to try again.
+
+**Deletion.** Deleting writes a tombstone (`deletedAt`), removes the content database and then the
+tombstone. An interrupted deletion is finished the next time the store opens. Changes and
+deletions are announced to other tabs over a `BroadcastChannel`; an editor whose document was
+deleted elsewhere stops at once.
+
+**Joining by id.** Opening `/d/<id>` for a document this device does not know offers to start a
+local copy under that id, so a shared link works before sync has delivered anything.
 
 **Schema.** The editor allows paragraphs, headings (levels 1–3), bulleted and numbered lists,
 bold and italic. The trailing-paragraph helper is disabled because every replica would append its
@@ -113,7 +125,10 @@ own empty paragraph, which duplicates them after a merge.
 
 `vite-plugin-pwa` generates a Workbox service worker that precaches the built app shell (HTML,
 JS, CSS, icons, manifest) and answers navigations with the cached `index.html`, except for the
-relay paths `/rooms/` and `/healthz`. The worker activates immediately and claims open pages, so
-the first visit is enough to make the next load work offline. nginx serves `sw.js` and the
-manifest with `Cache-Control: no-cache` so installed clients pick up new versions. The icons are
+relay paths `/rooms/` and `/healthz`. The first worker claims open pages at once, so the first
+visit is enough to make the next load work offline. Later versions wait: the app shows an update
+prompt and reloads only after open documents and title drafts are stored. nginx serves `sw.js` and the
+manifest with `Cache-Control: no-cache` so installed clients pick up new versions, and sends
+`Content-Security-Policy: frame-ancestors 'none'` and `X-Content-Type-Options: nosniff` on every
+response. In development Vite proxies `/rooms/` (WebSocket) and `/healthz` to the relay on 8787. The icons are
 rendered by `scripts/generate-icons.mjs` from the same shape as `favicon.svg`.
