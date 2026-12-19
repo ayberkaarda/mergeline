@@ -185,24 +185,36 @@ export function slotForColor(color: unknown): PresenceSlot | null {
   return null;
 }
 
-// Control characters, bidirectional overrides and isolates, zero-width and line separators:
-// they could hide or reorder the text around a name, or break the one-line label.
-// eslint-disable-next-line no-control-regex
-const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
+// Characters a name may not contain: control and format characters (bidirectional marks and
+// overrides, the Arabic letter mark, zero-width and invisible operators, tags), line and paragraph
+// separators, lone surrogates, private use, every default-ignorable code point (what renders as
+// nothing: fillers, variation selectors, the combining grapheme joiner) and the braille blank.
+// They could hide or reorder the text around a name, make it look blank, or break the label.
+const UNSAFE_CHARS =
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Co}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+
+/** Something a reader can see: not a space, mark or variation selector. */
+const VISIBLE = /[^\s\p{M}\p{Z}]/u;
 
 /**
- * Cleans a display name: unsafe characters removed, whitespace collapsed, cut to
- * {@link MAX_PRESENCE_NAME} code points. Returns an empty string when nothing is left.
+ * Cleans a display name: unsafe characters removed, whitespace collapsed, runs of combining
+ * marks shortened, cut to {@link MAX_PRESENCE_NAME} code points. Returns an empty string when
+ * nothing visible is left.
  */
 export function cleanPresenceName(value: unknown): string {
   if (typeof value !== 'string') return '';
   const text = value
     .slice(0, MAX_PRESENCE_NAME * 8)
-    .replace(/\s+/g, ' ')
+    .replace(/\s+/gu, ' ')
     .replace(UNSAFE_CHARS, '')
+    // Stacked marks would spill over the lines around the label.
+    .replace(/(\p{M}{2})\p{M}+/gu, '$1')
     .replace(/ {2,}/g, ' ')
-    .trim();
-  return Array.from(text).slice(0, MAX_PRESENCE_NAME).join('').trim();
+    .trim()
+    // A name does not start with a mark that has nothing to sit on.
+    .replace(/^\p{M}+/u, '');
+  const name = Array.from(text).slice(0, MAX_PRESENCE_NAME).join('').trim();
+  return VISIBLE.test(name) ? name : '';
 }
 
 /** Name shown for a peer that sent none (or nothing usable). */

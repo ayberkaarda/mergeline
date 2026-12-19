@@ -57,6 +57,36 @@ describe('cleanPresenceName', () => {
     expect(cleanPresenceName('\u2066\u2069')).toBe('');
   });
 
+  it('removes the Arabic letter mark and other invisible format characters', () => {
+    expect(cleanPresenceName('Ad\u061Ca')).toBe('Ada');
+    expect(cleanPresenceName('A\u00ADd\u180Ea\u2064')).toBe('Ada');
+    // Tag characters can spell hidden text.
+    expect(cleanPresenceName('Ada\u{E0041}\u{E0042}')).toBe('Ada');
+  });
+
+  it('rejects names that would look blank', () => {
+    for (const blank of [
+      '\u3164',
+      '\u115F\u1160',
+      '\uFFA0',
+      '\u2800\u2800',
+      '\u034F',
+      '\uFE0F',
+      '\u0301\u0301',
+      '\u00A0\u2003\u3000',
+      '\u061C\u200E',
+    ]) {
+      expect(cleanPresenceName(blank)).toBe('');
+      expect(readPresence(9, { user: { name: blank } }).name).toBe('Guest 0009');
+    }
+  });
+
+  it('keeps accents but shortens stacked marks and drops a leading one', () => {
+    expect(cleanPresenceName('Zoe\u0308')).toBe('Zoe\u0308');
+    expect(cleanPresenceName('Z\u0301\u0302\u0303\u0304\u0305oe')).toBe('Z\u0301\u0302oe');
+    expect(cleanPresenceName('\u0301Ada')).toBe('Ada');
+  });
+
   it('rejects values that are not strings', () => {
     expect(cleanPresenceName(42)).toBe('');
     expect(cleanPresenceName({ toString: () => 'x' })).toBe('');
