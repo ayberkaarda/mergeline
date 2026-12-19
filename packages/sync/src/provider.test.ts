@@ -177,7 +177,14 @@ describe('SyncProvider with RoomHost over a simulated link', () => {
           ?.name === 'Ada',
     );
     b.provider.awareness.setLocalStateField('user', { name: 'Bob' });
-    await waitFor(() => a.provider.awareness.getStates().has(b.doc.clientID));
+    const clockOfB = (awareness: typeof a.provider.awareness) =>
+      awareness.meta.get(b.doc.clientID)?.clock;
+    // A holds B's latest state, so B has nothing newer to send while A is away.
+    await waitFor(
+      () =>
+        a.provider.awareness.getStates().has(b.doc.clientID) &&
+        clockOfB(a.provider.awareness) === clockOfB(b.provider.awareness),
+    );
 
     a.link.setOnline(false);
     await waitFor(() => !b.provider.awareness.getStates().has(a.doc.clientID));
@@ -186,6 +193,12 @@ describe('SyncProvider with RoomHost over a simulated link', () => {
 
     a.link.setOnline(true);
     await waitFor(() => b.provider.awareness.getStates().has(a.doc.clientID));
+    // Back online, A sees B again although B's state (and its clock) did not change meanwhile.
+    await waitFor(
+      () =>
+        (a.provider.awareness.getStates().get(b.doc.clientID) as { user?: { name: string } })?.user
+          ?.name === 'Bob',
+    );
   });
 
   it('reconnects with backoff while the network is down', async () => {

@@ -498,6 +498,9 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       (id) => id !== this.awareness.clientID,
     );
     if (remote.length > 0) removeAwarenessStates(this.awareness, remote, this);
+    // Forget their clocks too: after reconnecting, the relay sends the room's current states,
+    // whose clocks may be the ones seen before, and those must be accepted again.
+    for (const id of remote) this.awareness.meta.delete(id);
     this.#setStatus('offline');
     if (this.#shouldConnect && !this.#destroyed) {
       if (info.code === CLOSE_ACK_TIMEOUT) this.#reportLocal(`relay timed out (${info.reason})`);
