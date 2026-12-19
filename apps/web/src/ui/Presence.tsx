@@ -56,18 +56,36 @@ export function AttributionRun({
 
 /**
  * DOM version of the caret for editor decorations (ProseMirror widgets), which need a plain
- * element rather than React.
+ * element rather than React. The name sits in a `data-name` attribute that CSS draws, so it is
+ * never markup and never part of the document's text (copying, `innerText`, screen readers).
  */
 export function createCaretElement(options: {
   readonly slot: ClientSlot;
   readonly name: string;
+  readonly idle?: boolean | undefined;
 }): HTMLElement {
   const caret = document.createElement('span');
-  caret.className = `ml-caret ${clientClass(options.slot)}`;
   caret.setAttribute('aria-hidden', 'true');
   const flag = document.createElement('span');
   flag.className = 'ml-caret__flag';
-  flag.textContent = options.name;
   caret.append(flag);
+  updateCaretElement(caret, options);
   return caret;
+}
+
+/** Updates a caret drawn by {@link createCaretElement} in place. */
+export function updateCaretElement(
+  caret: HTMLElement,
+  options: {
+    readonly slot: ClientSlot;
+    readonly name: string;
+    readonly idle?: boolean | undefined;
+  },
+): void {
+  const className = cx('ml-caret', clientClass(options.slot), options.idle && 'ml-caret--idle');
+  if (caret.className !== className) caret.className = className;
+  const flag = caret.querySelector('.ml-caret__flag');
+  if (flag && flag.getAttribute('data-name') !== options.name) {
+    flag.setAttribute('data-name', options.name);
+  }
 }

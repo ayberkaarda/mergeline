@@ -677,6 +677,10 @@
   user-select: none;
   transition: opacity var(--dur-base) var(--ease-standard);
 }
+/* Editor carets draw the name from an attribute, so it never joins the document's text. */
+.ml-caret__flag[data-name]::before {
+  content: attr(data-name);
+}
 .ml-caret--idle .ml-caret__flag {
   opacity: 0;
 }
