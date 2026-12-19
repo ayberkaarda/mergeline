@@ -1,0 +1,283 @@
+/* Benchmark page: the parts the page layouts (sc-pagehead, sc-grid3, sc-bar) leave open. */
+
+.bench {
+  overflow-y: auto;
+}
+
+.bench__head {
+  justify-content: space-between;
+}
+
+.bench__intro {
+  min-width: 0;
+}
+
+.bench__title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.bench__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.bench__machine,
+.bench-runs__foot {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  font: 400 12px/16px var(--font-sans);
+  color: var(--ink-3);
+}
+
+.bench__machine .ml-icon,
+.bench-runs__foot .ml-icon {
+  flex: none;
+  margin-top: 1px;
+}
+
+.bench__machine code,
+.bench-runs__foot code {
+  font: 400 12px/16px var(--font-mono);
+  color: var(--ink-2);
+}
+
+.bench-metric__head,
+.bench-chartcard__head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px var(--space-3);
+}
+
+.bench-metric__head h2,
+.bench-chartcard__head h2,
+.bench-runs h2,
+.bench-all h2 {
+  margin: 0;
+}
+
+.bench-metric__better {
+  margin-left: auto;
+  font: 500 12px/16px var(--font-sans);
+  color: var(--ink-3);
+}
+
+.bench-chartcard__sub {
+  font: 500 12px/16px var(--font-sans);
+  color: var(--ink-3);
+}
+
+.bench-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bench-metric .sc-verdict {
+  margin: auto 0 0;
+}
+
+/* Chart */
+.bench-chart {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.bench-chart__plot {
+  width: 100%;
+  min-width: 0;
+}
+
+.bench-chart__plot svg {
+  display: block;
+  overflow: visible;
+}
+
+.bench-chart__grid line {
+  stroke: var(--line-1);
+  stroke-width: 1;
+}
+
+.bench-chart__grid text,
+.bench-chart__axis {
+  fill: var(--ink-3);
+  font: 400 11px/1 var(--font-mono);
+}
+
+.bench-chart__axis {
+  font-family: var(--font-sans);
+  font-weight: 500;
+}
+
+.bench-chart__line {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.bench-chart__line--ours {
+  stroke: var(--accent);
+}
+
+.bench-chart__line--base {
+  stroke: var(--ink-3);
+}
+
+.bench-chart__end {
+  font: 600 13px/1 var(--font-sans);
+}
+
+.bench-chart__end--ours {
+  fill: var(--accent);
+}
+
+.bench-chart__end--base {
+  fill: var(--ink-2);
+}
+
+.bench-data summary {
+  width: fit-content;
+  font: 500 12px/16px var(--font-sans);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.bench-data summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.bench-data .sc-table {
+  margin-top: var(--space-2);
+}
+
+/* Tables */
+.bench-num {
+  font: 400 12px/18px var(--font-mono);
+  color: var(--ink-1);
+  white-space: nowrap;
+}
+
+.sc-table td.bench-num:first-child {
+  font-weight: 400;
+}
+
+.bench-num--median {
+  text-decoration: underline;
+  text-decoration-color: var(--ink-3);
+  text-underline-offset: 3px;
+}
+
+.bench-runs__table td:first-child {
+  font: 500 12px/18px var(--font-mono);
+}
+
+.bench-runs__foot {
+  margin-top: auto;
+}
+
+/* Run in this browser */
+.bench-live {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--line-1);
+}
+
+.bench-live__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.bench-live__head h2 {
+  margin: 0;
+  font: var(--type-title);
+}
+
+.bench-live__intro {
+  margin: 0;
+  max-width: 720px;
+  font: 400 14px/20px var(--font-sans);
+  color: var(--ink-2);
+}
+
+.bench-live__empty {
+  display: block;
+  margin: 0;
+  font: 400 13px/18px var(--font-sans);
+  color: var(--ink-2);
+}
+
+.bench-live__empty b {
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.bench-live__progress label {
+  font: 500 13px/18px var(--font-sans);
+  color: var(--ink-2);
+}
+
+.bench-live__progress progress {
+  width: 100%;
+  height: 6px;
+  appearance: none;
+  border: 0;
+  border-radius: 3px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.bench-live__progress progress::-webkit-progress-bar {
+  background: var(--surface-2);
+}
+
+.bench-live__progress progress::-webkit-progress-value {
+  background: var(--ink-2);
+}
+
+.bench-live__progress progress::-moz-progress-bar {
+  background: var(--ink-2);
+}
+
+.bench-live__note {
+  margin: 0;
+  font: 400 13px/18px var(--font-sans);
+  color: var(--ink-2);
+}
+
+.bench-live__note--fail {
+  color: var(--fail);
+}
+
+@media (max-width: 900px) {
+  .sc-pageinner.bench__inner {
+    padding: var(--space-5) var(--space-4);
+  }
+
+  .bench__actions {
+    width: 100%;
+  }
+
+  .bench__actions .ml-seg {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .bench .sc-bar {
+    grid-template-columns: 112px minmax(0, 1fr) 64px;
+  }
+}
