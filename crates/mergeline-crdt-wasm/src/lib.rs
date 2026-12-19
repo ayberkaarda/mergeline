@@ -86,12 +86,39 @@ impl WasmDoc {
         Ok(self.doc.encode_update_since(&sv).encode())
     }
 
-    /// Applies an encoded update from any replica.
+    /// Applies an encoded update from any replica and returns the part that
+    /// was new to this replica (empty when the update was already known), ready
+    /// to forward. Throws, changing nothing, when the update is malformed or
+    /// conflicts with known items.
     #[wasm_bindgen(js_name = applyUpdate)]
-    pub fn apply_update(&mut self, update: &[u8]) -> Result<(), JsError> {
-        self.doc
+    pub fn apply_update(&mut self, update: &[u8]) -> Result<Vec<u8>, JsError> {
+        let applied = self
+            .doc
             .apply_update_bytes(update)
-            .map_err(|e| JsError::new(&e.to_string()))
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(encode_change(self.doc.accepted_update(&applied)))
+    }
+
+    /// Like `applyUpdate`, but only reports whether anything was new, without
+    /// encoding the accepted part.
+    #[wasm_bindgen(js_name = applyUpdateQuiet)]
+    pub fn apply_update_quiet(&mut self, update: &[u8]) -> Result<bool, JsError> {
+        let applied = self
+            .doc
+            .apply_update_bytes(update)
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(!applied.is_empty())
+    }
+
+    /// Inserts raw UTF-16 code units at `pos`, so unpaired surrogates survive.
+    #[wasm_bindgen(js_name = insertUnits)]
+    pub fn insert_units(&mut self, pos: u32, units: &[u16]) -> Vec<u8> {
+        encode_change(self.doc.insert_units(pos as usize, units))
+    }
+
+    /// The visible text as raw UTF-16 code units.
+    pub fn units(&self) -> Vec<u16> {
+        self.doc.units()
     }
 
     /// Items in document order, packed as [`ITEM_STRIDE`] numbers each:
