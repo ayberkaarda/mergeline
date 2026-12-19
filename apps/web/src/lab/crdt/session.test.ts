@@ -52,14 +52,24 @@ const textOf = (session: CrdtLabSession, letter: string): string => {
   return found.text;
 };
 
-/** Every client holds the same items, deletions and text as the relay's last word. */
+/**
+ * Every client holds exactly the relay's items (ids, content, origins, deletions) and text, and
+ * nothing waits in a buffer anywhere. Checked against the relay's copy directly, not through
+ * the verdict.
+ */
 function expectIdentical(session: CrdtLabSession) {
-  const { replicas } = session.getSnapshot();
-  const first = replicas[0];
+  const { replicas, relay } = session.getSnapshot();
+  const relayText = relay.items
+    .filter((item) => !item.deleted)
+    .map((item) => item.content)
+    .join('');
+  expect(relay.state).not.toBe('');
+  expect(relay.buffered).toBe(0);
   for (const replica of replicas) {
-    expect(replica.state).toBe(first?.state);
-    expect(replica.text).toBe(first?.text);
+    expect(replica.state).toBe(relay.state);
+    expect(replica.text).toBe(relayText);
     expect(replica.buffered).toBe(0);
+    expect(replica.pending).toBe(0);
   }
 }
 
@@ -175,6 +185,38 @@ describe.skipIf(!built)('CrdtLabSession', () => {
     expect(textOf(session, 'A').startsWith('abcdef')).toBe(true);
   }, 30_000);
 
+  it('is not converged while the relay holds a deletion that both broadcasts lost', async () => {
+    const session = lab();
+    session.setClientCount(3);
+    await waitFor(converged(session), 10_000, 'converged');
+    session.setNetwork('a', { dropPercent: 100 });
+    session.setNetwork('b', { dropPercent: 100 });
+    session.edit('c', 0, 1, '');
+    const relayHasIt = () => session.getSnapshot().relay.items[0]?.deleted === true;
+    await waitFor(
+      () => relayHasIt() && session.getSnapshot().replicas[2]?.pending === 0,
+      10_000,
+      'relay holding the deletion',
+    );
+    session.setClientCount(2);
+    session.setNetwork('a', { dropPercent: 0 });
+    session.setNetwork('b', { dropPercent: 0 });
+    const snapshot = session.getSnapshot();
+    expect(snapshot.replicas.map((replica) => replica.status)).toEqual(['synced', 'synced']);
+    expect(snapshot.replicas[0]?.state).toBe(snapshot.replicas[1]?.state);
+    expect(snapshot.replicas[0]?.state).not.toBe(snapshot.relay.state);
+    expect(snapshot.verdict.state).toBe('diverged');
+    // The repair is a Diff that only deletes; the relay lane lists it as a change.
+    await waitFor(converged(session), 10_000, 'repaired');
+    expectIdentical(session);
+    expect(textOf(session, 'A').startsWith('elease checklist')).toBe(true);
+    expect(
+      session
+        .getSnapshot()
+        .packets.some((packet) => packet.kind === 'Diff' && packet.carriesUpdate),
+    ).toBe(true);
+  }, 30_000);
+
   it('lists a diff in the relay lane only when it brings the client something new', async () => {
     const session = lab();
     await waitFor(converged(session), 5_000, 'converged');
@@ -204,6 +246,18 @@ describe.skipIf(!built)('canonicalCrdtState', () => {
     a.applyUpdate(b.encodeUpdateSince());
     b.applyUpdate(a.encodeUpdateSince());
     expect(canonicalCrdtState(a)).toBe(canonicalCrdtState(b));
+    a.destroy();
+    b.destroy();
+  });
+
+  it('tells apart replicas whose items share ids but not content', () => {
+    // Two documents that (wrongly) share a replica id: same ids and state vector, other text.
+    const a = new WasmTextDoc(1);
+    const b = new WasmTextDoc(1);
+    a.insert(0, 'a');
+    b.insert(0, 'b');
+    expect(a.encodeStateVector()).toEqual(b.encodeStateVector());
+    expect(canonicalCrdtState(a)).not.toBe(canonicalCrdtState(b));
     a.destroy();
     b.destroy();
   });

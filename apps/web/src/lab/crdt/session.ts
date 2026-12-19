@@ -7,7 +7,7 @@ import {
   SimulatedLink,
   type SyncStatus,
 } from '@mergeline/sync';
-import { hash64, verdict, type Verdict } from '../convergence';
+import { hash64, type ReplicaState, verdict, type Verdict } from '../convergence';
 import { type Packet, PacketLog } from '../packets';
 import { prng } from '../random';
 import {
@@ -33,7 +33,15 @@ import {
 import { CrdtSyncClient } from './client';
 import { CrdtRelay } from './relay';
 import { blocksToText, BULLET, lineOf, offsetAfter, sameId, visibleAt } from './text';
-import { type CrdtVector, decodeVector, hasMoreThan } from './wire';
+import {
+  type CrdtVector,
+  decodeUpdate,
+  decodeVector,
+  DeleteSet,
+  deletesNewTo,
+  insertsBeyond,
+  type UpdateSummary,
+} from './wire';
 
 /** Clients added later get ids counting up from here, as in the Yjs lab. */
 const FIRST_JOINER_ID = 8000;
@@ -87,10 +95,14 @@ export interface CrdtLabSnapshot {
   readonly fuzz: { readonly done: number; readonly total: number } | null;
   /** Items of the starting content; later text is attributed to its author. */
   readonly baseline: ReadonlyMap<number, number>;
-  /** The relay's copy, for the inspector. */
+  /** The relay's copy, for the inspector and the verdict. */
   readonly relay: {
     readonly vector: readonly VectorEntry[];
     readonly items: readonly CrdtItem[];
+    /** Canonical state, as for the clients. */
+    readonly state: string;
+    /** Update parts waiting for items they depend on. */
+    readonly buffered: number;
   };
 }
 
@@ -106,10 +118,14 @@ export interface CrdtLabSessionOptions {
   readonly notifyDelayMs?: number;
 }
 
+const idText = (id: ItemId | null): string => (id ? `${id.replica}.${id.seq}` : '-');
+
 /**
- * Canonical state of a CRDT replica: its state vector, every item id in document order with its
- * deleted flag, and the number of buffered update parts. Equal exactly when two replicas hold
- * the same items in the same order with the same deletions.
+ * Canonical state of a CRDT replica: its state vector, then every item in document order with
+ * its id, left and right origins, deleted flag and code unit. Equal exactly when two replicas
+ * hold the same items, with the same content and origins, in the same order with the same
+ * deletions. Buffered update parts are not part of it: a replica that still buffers some is
+ * not settled (see {@link crdtVerdict}).
  */
 export function canonicalCrdtState(doc: WasmTextDoc, items = doc.items()): string {
   const vector = [...decodeVector(doc.encodeStateVector())]
@@ -117,9 +133,83 @@ export function canonicalCrdtState(doc: WasmTextDoc, items = doc.items()): strin
     .map(([replica, count]) => `${replica}:${count}`)
     .join(',');
   const order = items
-    .map((item) => `${item.id.replica}.${item.id.seq}${item.deleted ? 'x' : ''}`)
+    .map(
+      (item) =>
+        `${idText(item.id)}${item.deleted ? 'x' : ''}<${idText(item.originLeft)}>` +
+        `${idText(item.originRight)}=${item.content.charCodeAt(0).toString(16)}`,
+    )
     .join(' ');
-  return `${vector}|${doc.pendingCount}|${order}`;
+  return `${vector}|${order}`;
+}
+
+/** What the verdict needs to know about one client of the Mergeline lab. */
+export interface CrdtVerdictClient {
+  readonly letter: string;
+  readonly doc: WasmTextDoc;
+  /** Whether its network cable is plugged in. */
+  readonly connected: boolean;
+  /** Whether its sync client has done the handshake and has every local update acknowledged. */
+  readonly synced: boolean;
+  /** Local updates the relay has not acknowledged. */
+  readonly pending: number;
+  /** Its {@link canonicalCrdtState}, when already computed. */
+  readonly state?: string;
+}
+
+/**
+ * The convergence verdict of the Mergeline lab. The relay's copy takes part like a client, so
+ * clients that agree with each other but not with the relay are not converged. Buffered update
+ * parts count as unsettled work on the replica that holds them: converged needs none anywhere,
+ * since equal counts can hide different parts.
+ */
+export function crdtVerdict(
+  clients: readonly CrdtVerdictClient[],
+  relay: WasmTextDoc | undefined,
+  updatesOnWire: number,
+): Verdict {
+  const replicas: ReplicaState[] = clients.map((client) => {
+    const state = client.state ?? canonicalCrdtState(client.doc);
+    const buffered = client.doc.pendingCount;
+    return {
+      letter: client.letter,
+      state,
+      hash: hash64(state),
+      connected: client.connected,
+      synced: client.synced && buffered === 0,
+      pending: client.pending + buffered,
+    };
+  });
+  if (relay) {
+    const state = canonicalCrdtState(relay);
+    replicas.push({
+      letter: 'Relay',
+      state,
+      hash: hash64(state),
+      connected: true,
+      synced: relay.pendingCount === 0,
+      pending: relay.pendingCount,
+    });
+  }
+  return verdict(replicas, updatesOnWire);
+}
+
+/**
+ * Whether a Diff or Update on its way to a client would change its document. The relay forwards
+ * only the new part of an update, so an Update always counts; a Diff counts when it inserts an
+ * item the client lacks or deletes one the client still shows.
+ */
+export function diffChangesDoc(doc: WasmTextDoc, update: Uint8Array): boolean {
+  let summary: UpdateSummary;
+  try {
+    summary = decodeUpdate(update);
+  } catch {
+    // The client cannot apply it either.
+    return false;
+  }
+  return (
+    insertsBeyond(summary, decodeVector(doc.encodeStateVector())) ||
+    (summary.deletes.length > 0 && deletesNewTo(doc.items(), new DeleteSet(summary.deletes)))
+  );
 }
 
 /**
@@ -135,11 +225,7 @@ export class CrdtLabSession {
   readonly #packets = new PacketLog((slot, message) => {
     const doc = this.#find(slot)?.doc;
     if (!doc) return false;
-    // The relay forwards only the new part of an update; a Diff matters when the relay holds
-    // items this client lacks.
-    return message.type === MessageType.Update
-      ? true
-      : hasMoreThan(decodeVector(message.stateVector), decodeVector(doc.encodeStateVector()));
+    return message.type === MessageType.Update || diffChangesDoc(doc, message.update);
   });
   #relay: CrdtRelay | undefined;
   #scenario: Scenario = DEFAULT_SCENARIO;
@@ -566,15 +652,16 @@ export class CrdtLabSession {
       room: this.room,
       replicas,
       packets: this.#packets.list(),
-      verdict: verdict(
+      verdict: crdtVerdict(
         replicas.map((replica) => ({
           letter: replica.replica.letter,
+          doc: replica.replica.doc,
           state: replica.state,
-          hash: replica.hash,
           connected: replica.cable !== 'offline',
           synced: replica.status === 'synced',
           pending: replica.pending,
         })),
+        relay?.doc,
         this.#packets.onWire(),
       ),
       logSize: relay?.logSize ?? 0,
@@ -584,6 +671,8 @@ export class CrdtLabSession {
       relay: {
         vector: relay ? this.#vectorEntries(decodeVector(relay.doc.encodeStateVector())) : [],
         items: relay ? relay.doc.items() : [],
+        state: relay ? canonicalCrdtState(relay.doc) : '',
+        buffered: relay ? relay.doc.pendingCount : 0,
       },
     };
   }
