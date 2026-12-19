@@ -1,83 +1,124 @@
-.documents__header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  margin-bottom: var(--space-6);
+/* Documents sidebar: new, search, rows with rename and delete. */
+
+.documents {
+  min-height: 0;
 }
 
-.documents__title {
+.documents__new {
+  width: 100%;
+}
+
+.documents__empty,
+.documents__error {
   margin: 0;
-  font-size: 1.5rem;
-}
-
-.documents__empty {
-  color: var(--color-text-muted);
+  padding: var(--space-2) var(--space-4);
+  font: var(--type-small);
+  color: var(--ink-3);
 }
 
 .documents__error {
-  color: var(--color-danger);
+  color: var(--fail);
 }
 
-.documents__list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
+.documents__foot {
+  margin-top: auto;
 }
 
 .document-row {
-  display: flex;
+  position: relative;
+  border-radius: var(--radius-sm);
+}
+
+.ml-docrow--single {
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
 }
 
-.document-row + .document-row {
-  border-top: 1px solid var(--color-border);
+.document-row__link:focus-visible {
+  outline-offset: -2px;
 }
 
-.document-row__link {
-  flex: 1;
-  min-width: 0;
+/* Rename and delete sit over the time; they appear on hover or keyboard focus. */
+.document-row__actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+.document-row__actions .ml-btn {
+  color: var(--ink-2);
+}
+
+.document-row__actions .ml-btn:hover {
+  background: var(--line-2);
+  color: var(--ink-1);
+}
+
+.document-row__actions .document-row__delete:hover {
+  background: var(--fail-soft);
+  color: var(--fail);
+}
+
+.document-row--view:hover .document-row__actions,
+.document-row--view:focus-within .document-row__actions {
+  opacity: 1;
+}
+
+.document-row--view:hover .ml-docrow__time,
+.document-row--view:focus-within .ml-docrow__time {
+  visibility: hidden;
+}
+
+.document-row--view:hover .ml-docrow:not([aria-current='page']) {
+  background: var(--surface-2);
+}
+
+/* Touch screens have no hover: keep the actions visible and move the time left of them. */
+@media (hover: none) {
+  .document-row__actions {
+    opacity: 1;
+  }
+
+  .document-row--view .ml-docrow {
+    padding-right: 76px;
+  }
+
+  .document-row--view:hover .ml-docrow__time,
+  .document-row--view:focus-within .ml-docrow__time {
+    visibility: visible;
+  }
+}
+
+.document-row__rename,
+.document-row__confirm {
   display: flex;
   flex-direction: column;
-  color: var(--color-text);
-  text-decoration: none;
-}
-
-.document-row__title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 500;
-}
-
-.document-row__time {
-  color: var(--color-text-muted);
-  font-size: 0.8125rem;
-}
-
-.document-row__actions,
-.document-row__confirm,
-.document-row__rename {
-  display: flex;
-  align-items: center;
   gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
 }
 
-.document-row__rename {
-  flex: 1;
+.document-row__confirm {
+  margin-top: 2px;
 }
 
 .document-row__input {
-  flex: 1;
-  min-width: 0;
+  width: 100%;
+}
+
+.document-row__buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
 }
 
 .document-row__confirm-text {
-  color: var(--color-text-muted);
-  font-size: 0.875rem;
+  font: var(--type-small);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
 }
