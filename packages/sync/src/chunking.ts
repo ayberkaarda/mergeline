@@ -34,12 +34,19 @@ export interface ChunkAssemblerOptions {
   maxMessageBytes: number;
   /** Transfers that may be in progress at the same time. */
   maxTransfers?: number;
+  /** Most slices one transfer may have; bounds per-slice bookkeeping. */
+  maxSlices?: number;
+  /** A transfer that sees no slice for this long is dropped. */
+  transferTimeoutMs?: number;
+  /** Clock, injectable for tests. */
+  now?: () => number;
 }
 
 interface Transfer {
   total: number;
   parts: Uint8Array[];
   bytes: number;
+  lastSeen: number;
 }
 
 /**
@@ -51,10 +58,29 @@ export class ChunkAssembler {
   readonly #transfers = new Map<number, Transfer>();
   readonly #maxMessageBytes: number;
   readonly #maxTransfers: number;
+  readonly #maxSlices: number;
+  readonly #timeoutMs: number;
+  readonly #now: () => number;
+  /** Bytes held by all partial transfers together; capped at the message limit. */
+  #buffered = 0;
 
-  constructor({ maxMessageBytes, maxTransfers = 4 }: ChunkAssemblerOptions) {
+  constructor({
+    maxMessageBytes,
+    maxTransfers = 4,
+    maxSlices = 4096,
+    transferTimeoutMs = 60_000,
+    now = Date.now,
+  }: ChunkAssemblerOptions) {
     this.#maxMessageBytes = maxMessageBytes;
     this.#maxTransfers = maxTransfers;
+    this.#maxSlices = maxSlices;
+    this.#timeoutMs = transferTimeoutMs;
+    this.#now = now;
+  }
+
+  /** Bytes currently held by unfinished transfers. */
+  get bufferedBytes(): number {
+    return this.#buffered;
   }
 
   /**
@@ -70,29 +96,33 @@ export class ChunkAssembler {
   #acceptChunk({ transferId, index, total, bytes }: ChunkMessage): Message | undefined {
     // Every slice carries at least one byte, which also bounds the number of slices.
     if (bytes.length === 0) throw new ProtocolError('empty chunk');
-    if (total > this.#maxMessageBytes) {
-      throw new ProtocolError('chunked message exceeds the size limit', ErrorCode.TooLarge);
+    if (total > this.#maxSlices || total > this.#maxMessageBytes) {
+      throw new ProtocolError('chunked message has too many slices', ErrorCode.TooLarge);
     }
+    const now = this.#now();
+    this.#expire(now);
     let transfer = this.#transfers.get(transferId);
     if (!transfer) {
       if (index !== 0) throw new ProtocolError('chunk transfer does not start at index 0');
       if (this.#transfers.size >= this.#maxTransfers) {
         throw new ProtocolError('too many concurrent chunk transfers', ErrorCode.Overloaded);
       }
-      transfer = { total, parts: [], bytes: 0 };
+      transfer = { total, parts: [], bytes: 0, lastSeen: now };
       this.#transfers.set(transferId, transfer);
     }
     if (transfer.total !== total || transfer.parts.length !== index) {
       throw new ProtocolError('chunk out of order');
     }
     transfer.bytes += bytes.length;
-    if (transfer.bytes > this.#maxMessageBytes) {
-      throw new ProtocolError('chunked message exceeds the size limit', ErrorCode.TooLarge);
+    this.#buffered += bytes.length;
+    transfer.lastSeen = now;
+    if (transfer.bytes > this.#maxMessageBytes || this.#buffered > this.#maxMessageBytes) {
+      throw new ProtocolError('chunked messages exceed the size limit', ErrorCode.TooLarge);
     }
     transfer.parts.push(bytes);
     if (transfer.parts.length < total) return undefined;
 
-    this.#transfers.delete(transferId);
+    this.#drop(transferId, transfer);
     const frame = new Uint8Array(transfer.bytes);
     let offset = 0;
     for (const part of transfer.parts) {
@@ -107,5 +137,17 @@ export class ChunkAssembler {
   /** Drops partial transfers, e.g. when the connection closes. */
   reset(): void {
     this.#transfers.clear();
+    this.#buffered = 0;
+  }
+
+  #drop(transferId: number, transfer: Transfer): void {
+    this.#transfers.delete(transferId);
+    this.#buffered -= transfer.bytes;
+  }
+
+  #expire(now: number): void {
+    for (const [transferId, transfer] of this.#transfers) {
+      if (now - transfer.lastSeen > this.#timeoutMs) this.#drop(transferId, transfer);
+    }
   }
 }

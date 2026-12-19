@@ -104,4 +104,45 @@ describe('chunking', () => {
       }),
     ).toThrow(/nested chunk/);
   });
+
+  it('caps slices per transfer and bytes across transfers', () => {
+    const chunk = (transferId: number, index: number, total: number, size = 1) => ({
+      type: MessageType.Chunk,
+      transferId,
+      index,
+      total,
+      bytes: new Uint8Array(size),
+    });
+    const slices = new ChunkAssembler({ maxMessageBytes: 1 << 20, maxSlices: 8 });
+    expect(() => slices.accept(chunk(1, 0, 9) as Message)).toThrow(/too many slices/);
+
+    const aggregate = new ChunkAssembler({ maxMessageBytes: 1_000 });
+    aggregate.accept(chunk(1, 0, 2, 600) as Message);
+    expect(aggregate.bufferedBytes).toBe(600);
+    expect(() => aggregate.accept(chunk(2, 0, 2, 600) as Message)).toThrow(
+      expect.objectContaining({ code: ErrorCode.TooLarge }),
+    );
+  });
+
+  it('expires transfers that stall', () => {
+    let now = 0;
+    const assembler = new ChunkAssembler({
+      maxMessageBytes: 1 << 20,
+      transferTimeoutMs: 100,
+      now: () => now,
+    });
+    const frames = encodeFrames(bigUpdate(3_000), 1_000, counter()).map(decodeMessage);
+    assembler.accept(frames[0]!);
+    expect(assembler.bufferedBytes).toBeGreaterThan(0);
+    now = 500;
+    assembler.accept({
+      type: MessageType.Chunk,
+      transferId: 99,
+      index: 0,
+      total: 2,
+      bytes: Uint8Array.of(1),
+    });
+    expect(assembler.bufferedBytes).toBe(1);
+    expect(() => assembler.accept(frames[1]!)).toThrow(/index 0/);
+  });
 });
