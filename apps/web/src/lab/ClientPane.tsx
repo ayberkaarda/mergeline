@@ -88,7 +88,8 @@ export function ClientPane({ session, snapshot, compact }: ClientPaneProps) {
         clientId={replica.clientId}
         cable={cable}
         cableMeta={cableMeta}
-        onCableChange={(connected) => session.setConnected(replica.slot, connected)}
+        // The switch follows the cable: a plugged cable that is still reconnecting gets cut.
+        onCableChange={() => session.setConnected(replica.slot, cable === 'offline')}
         network={conditions}
         onNetworkChange={(next) =>
           session.setNetwork(replica.slot, {
