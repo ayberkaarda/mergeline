@@ -4,9 +4,13 @@ import '@fontsource-variable/newsreader/opsz.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { captureKeyFromLocation, rememberCapturedKey } from './e2e/link';
 import { registerServiceWorker } from './pwa';
 import { initTheme } from './theme';
 import './styles/index.css';
+
+// A share link's key leaves the address bar (and the session history) before anything else.
+rememberCapturedKey(captureKeyFromLocation());
 
 // Before the first render, so the app never paints in the wrong theme.
 initTheme();
