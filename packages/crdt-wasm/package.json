@@ -21,7 +21,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node scripts/build-wasm.mjs --optional && vitest run",
     "bench": "node scripts/build-wasm.mjs && node --expose-gc bench/run.mjs",
-    "bench:publish": "node scripts/build-wasm.mjs && node --expose-gc bench/run.mjs --json bench/results.json"
+    "bench:publish": "node scripts/build-wasm.mjs && node --expose-gc bench/run.mjs --json bench/results.json && prettier --write bench/results.json"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

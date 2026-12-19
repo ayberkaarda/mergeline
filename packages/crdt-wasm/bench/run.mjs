@@ -242,7 +242,7 @@ async function results(rows) {
     date: new Date().toISOString().slice(0, 10),
     machine: {
       cpu: cpus[0]?.model.trim() ?? 'unknown',
-      cores: cpus.length,
+      threads: cpus.length,
       memoryGiB: Math.round(os.totalmem() / 2 ** 30),
       os: os.version(),
       node: process.version,
