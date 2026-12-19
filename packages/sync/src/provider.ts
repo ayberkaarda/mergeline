@@ -129,6 +129,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #work: Promise<void>;
 
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  #reconnectAt: number | undefined;
   #ackTimer: ReturnType<typeof setTimeout> | undefined;
   #resyncTimer: ReturnType<typeof setInterval> | undefined;
   #diffTimer: ReturnType<typeof setTimeout> | undefined;
@@ -181,6 +182,11 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
    */
   get queueFailed(): boolean {
     return this.#queueFailed;
+  }
+
+  /** When the next reconnect attempt is due (ms since the epoch), while one is scheduled. */
+  get reconnectAt(): number | undefined {
+    return this.#reconnectTimer === undefined ? undefined : this.#reconnectAt;
   }
 
   /** Resolves the next time the provider reaches `synced` (immediately if it already is). */
@@ -488,6 +494,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #scheduleReconnect(): void {
     if (!this.#shouldConnect || this.#reconnectTimer !== undefined) return;
     const delay = backoffDelay(Math.min(this.#attempt++, 30), this.#backoff);
+    this.#reconnectAt = Date.now() + delay;
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = undefined;
       if (this.#shouldConnect && !this.#transport && !this.#opening) void this.#open();
