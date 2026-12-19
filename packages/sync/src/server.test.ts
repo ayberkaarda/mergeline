@@ -290,6 +290,59 @@ describe('RoomHost', () => {
     expect(a.closeCode).toBe(4000 + ErrorCode.Overloaded);
     gate.resolve(1);
   });
+
+  it('rejects relay-only message types from clients before queueing them', async () => {
+    const host = makeHost();
+    const a = peer(host);
+    a.send({
+      type: MessageType.Diff,
+      update: new Uint8Array(1_000),
+      stateVector: Uint8Array.of(0),
+    });
+    expect(a.closeCode).toBe(4000 + ErrorCode.BadMessage);
+  });
+
+  it('stores an update with missing dependencies once and bounds such updates', async () => {
+    const log = new MemoryUpdateLog();
+    const host = makeHost({ log, maxPendingBytes: 300 });
+    const a = peer(host);
+    a.hello();
+    await waitFor(() => a.of(MessageType.Diff).length === 1);
+    // An update that depends on content the relay has never seen.
+    const source = new Y.Doc();
+    const text = source.getText('t');
+    text.insert(0, 'base');
+    const base = Y.encodeStateVector(source);
+    text.insert(4, ' more');
+    const dependent = Y.encodeStateAsUpdate(source, base);
+    a.send({ type: MessageType.Update, ref: 1, update: dependent });
+    a.send({ type: MessageType.Update, ref: 2, update: dependent });
+    await waitFor(() => a.of(MessageType.Ack).length === 2);
+    expect(log.size(DOC)).toBe(1);
+
+    text.insert(0, 'x'.repeat(400));
+    a.send({ type: MessageType.Update, ref: 3, update: Y.encodeStateAsUpdate(source, base) });
+    await waitFor(() => a.closeCode === 4000 + ErrorCode.TooLarge);
+    expect(log.size(DOC)).toBe(1);
+  });
+
+  it('ignores awareness updates that name one client id twice', async () => {
+    const host = makeHost();
+    const a = peer(host);
+    const b = peer(host);
+    a.hello();
+    b.hello();
+    await waitFor(() => b.of(MessageType.Diff).length === 1);
+    const states = new Awareness(new Y.Doc());
+    states.setLocalState({ name: 'Ada' });
+    const once = encodeAwarenessUpdate(states, [states.clientID]);
+    // Same entry twice in one message: [count=2, entry, entry].
+    const entry = once.subarray(1);
+    a.send({ type: MessageType.Awareness, update: Uint8Array.of(2, ...entry, ...entry) });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(b.of(MessageType.Awareness)).toEqual([]);
+    states.destroy();
+  });
 });
 
 /** Copies an update log's methods so single ones can be overridden in a spread. */

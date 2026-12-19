@@ -82,6 +82,11 @@ export interface RoomHostOptions {
   pauseQueuedBytes?: number;
   /** Awareness client ids one connection may own. */
   maxAwarenessClients?: number;
+  /**
+   * Bytes of updates a room may hold back while their dependencies are missing. An update that
+   * would push past it is refused instead of being stored.
+   */
+  maxPendingBytes?: number;
   /** Large Diffs are sent frame by frame while the socket buffers less than this. */
   paceBytes?: number;
   /** On eviction, compact the log into a snapshot once this many updates follow the last one. */
@@ -113,6 +118,11 @@ interface Room {
   awarenessOwners: Map<number, Peer>;
   lastSeq: number;
   sinceSnapshot: number;
+  /**
+   * Copy of `doc` that every incoming update is integrated into first. An update that fails to
+   * integrate there never reaches the log; one that changes nothing there is a duplicate.
+   */
+  staging: Y.Doc;
   /** Tail of the room's serialized mutations. */
   lock: Promise<void>;
   evictTimer: ReturnType<typeof setTimeout> | undefined;
@@ -144,6 +154,7 @@ export class RoomHost {
       maxQueuedBytes: 2 * maxMessageBytes,
       pauseQueuedBytes: 8 * 1024 * 1024,
       maxAwarenessClients: 4,
+      maxPendingBytes: 4 * 1024 * 1024,
       paceBytes: 1024 * 1024,
       compactAfterUpdates: 200,
       ...options,
@@ -232,6 +243,7 @@ export class RoomHost {
       awarenessOwners: new Map(),
       lastSeq: 0,
       sinceSnapshot: 0,
+      staging: new Y.Doc(),
       lock: Promise.resolve(),
       evictTimer: undefined,
       failed: false,
@@ -263,9 +275,11 @@ export class RoomHost {
       }
     } catch (error) {
       room.awareness.destroy();
+      room.staging.destroy();
       doc.destroy();
       throw error;
     }
+    restage(room);
     return room;
   }
 
@@ -365,6 +379,7 @@ export class RoomHost {
       member.fail(ErrorCode.Storage, 'storage failure');
     }
     room.awareness.destroy();
+    room.staging.destroy();
     room.doc.destroy();
   }
 
@@ -375,6 +390,7 @@ export class RoomHost {
     if (!this.#unregister(room) || this.#evictions.has(room.docId)) return;
     const eviction = this.#compact(room).finally(() => {
       room.awareness.destroy();
+      room.staging.destroy();
       room.doc.destroy();
       this.#evictions.delete(room.docId);
     });
@@ -454,6 +470,15 @@ class Peer {
       return;
     }
     if (!message) return;
+    if (
+      message.type !== MessageType.Hello &&
+      message.type !== MessageType.Update &&
+      message.type !== MessageType.Awareness
+    ) {
+      // Diff, Ack and Error only travel from the relay to clients.
+      this.fail(ErrorCode.BadMessage, `unexpected message type ${message.type} from a client`);
+      return;
+    }
     const { maxQueuedMessages, maxQueuedBytes, pauseQueuedBytes } = this.host.options;
     const size = messageSize(message);
     if (this.#queued >= maxQueuedMessages || this.#queuedBytes + size > maxQueuedBytes) {
@@ -577,21 +602,27 @@ class Peer {
       this.send({ type: MessageType.Ack, ref });
       return;
     }
-    // Reject malformed updates before they can reach the log and poison every later load:
-    // integrating into an empty document parses every struct and its content.
-    try {
-      const probe = new Y.Doc();
-      Y.applyUpdate(probe, update);
-      probe.destroy();
-    } catch {
-      this.fail(ErrorCode.BadMessage, 'malformed update');
-      return;
-    }
     await this.host.withLock(room, async () => {
       if (room.failed || this.#closed) return;
-      if (Y.snapshotContainsUpdate(Y.snapshot(room.doc), update)) {
-        // Nothing new (e.g. a resend after a lost Ack): acknowledge without growing the log.
+      // Integrate into the staging copy of the committed state first, so an update that cannot
+      // be integrated never reaches the log and poisons every later load.
+      let changed: boolean;
+      try {
+        changed = integrate(room.staging, update);
+      } catch {
+        restage(room);
+        this.fail(ErrorCode.BadMessage, 'update cannot be integrated');
+        return;
+      }
+      if (!changed) {
+        // Nothing new (e.g. a resend after a lost Ack, or a duplicate of an update still waiting
+        // for its dependencies): acknowledge without growing the log.
         this.send({ type: MessageType.Ack, ref });
+        return;
+      }
+      if (pendingBytes(room.staging) > this.host.options.maxPendingBytes) {
+        restage(room);
+        this.fail(ErrorCode.TooLarge, 'too many updates with missing dependencies');
         return;
       }
       let seq: number;
@@ -625,6 +656,8 @@ class Peer {
     }
     // A connection may only speak for client ids it owns (or newly claims, up to a limit), so
     // nobody can overwrite or remove someone else's presence.
+    // One message speaks for each client id at most once; anything else is ambiguous.
+    if (new Set(ids).size !== ids.length) return;
     let claims = 0;
     for (const id of ids) {
       const owner = room.awarenessOwners.get(id);
@@ -685,16 +718,62 @@ class Peer {
   }
 }
 
+/** Bytes a queued client message holds in memory (fields plus a fixed overhead). */
 function messageSize(message: Message): number {
+  const overhead = 64;
   switch (message.type) {
     case MessageType.Update:
     case MessageType.Awareness:
-      return message.update.length;
+      return overhead + message.update.length;
     case MessageType.Hello:
-      return message.stateVector.length + message.token.length;
+      return overhead + message.stateVector.length + message.token.length + message.docId.length;
     default:
-      return 16;
+      return overhead;
   }
+}
+
+/**
+ * Applies an update and reports whether it changed the document: newly integrated items or
+ * deletions, or a change to what is waiting for missing dependencies.
+ */
+function integrate(doc: Y.Doc, update: Uint8Array): boolean {
+  const before = pendingSignature(doc);
+  let changed = false;
+  const listener = () => (changed = true);
+  doc.on('update', listener);
+  try {
+    Y.applyUpdate(doc, update);
+  } finally {
+    doc.off('update', listener);
+  }
+  return changed || !sameBytes(before, pendingSignature(doc));
+}
+
+function pendingSignature(doc: Y.Doc): Uint8Array[] {
+  const { pendingStructs, pendingDs } = doc.store;
+  return [pendingStructs?.update ?? new Uint8Array(), pendingDs ?? new Uint8Array()];
+}
+
+function pendingBytes(doc: Y.Doc): number {
+  return pendingSignature(doc).reduce((sum, bytes) => sum + bytes.length, 0);
+}
+
+function sameBytes(a: Uint8Array[], b: Uint8Array[]): boolean {
+  return a.every((bytes, i) => {
+    const other = b[i]!;
+    return bytes.length === other.length && bytes.every((byte, j) => byte === other[j]);
+  });
+}
+
+/** Rebuilds the staging copy from the committed document, including its pending updates. */
+function restage(room: Room): void {
+  room.staging.destroy();
+  const staging = new Y.Doc({ gc: true });
+  Y.applyUpdate(staging, Y.encodeStateAsUpdate(room.doc));
+  const { pendingStructs, pendingDs } = room.doc.store;
+  if (pendingStructs) Y.applyUpdate(staging, pendingStructs.update);
+  if (pendingDs) Y.applyUpdate(staging, pendingDs);
+  room.staging = staging;
 }
 
 /** Reads the client ids an awareness update speaks for (y-protocols awareness encoding). */
