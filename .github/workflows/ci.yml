@@ -77,21 +77,33 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build and test the WebAssembly package
         run: pnpm --filter @mergeline/crdt-wasm test
+      - name: Test the lab engine and benchmark on the WebAssembly build
+        run: pnpm --filter @mergeline/web exec vitest run src/lab/crdt src/benchmark
 
   e2e:
     name: Playwright (headless)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # The lab's Mergeline engine and the benchmark page need the WebAssembly CRDT.
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: wasm-bindgen@0.2.130
+          fallback: none
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Build the WebAssembly CRDT
+        run: pnpm --filter @mergeline/crdt-wasm build:wasm
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm exec playwright test
       - uses: actions/upload-artifact@v7
