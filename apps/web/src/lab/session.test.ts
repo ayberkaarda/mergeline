@@ -3,7 +3,8 @@ import { contentToPlainText } from '@mergeline/editor';
 import { locate, textNodes } from './content';
 import { prng } from './random';
 import { scenarioById, SCENARIOS } from './scenarios';
-import { LabSession, type Replica } from './session';
+import * as Y from 'yjs';
+import { ackTimeoutFor, changesDocument, LabSession, type Replica } from './session';
 
 /** A started session, destroyed when the calling test finishes (also for concurrent tests). */
 function lab(seed = 1, onFinished: (cleanup: () => void) => void = onTestFinished) {
@@ -155,5 +156,78 @@ describe('LabSession', () => {
     typeAt(replica(session, 'A'), 'Friday', 'only A ');
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(contentToPlainText(replica(session, 'B').doc)).not.toContain('only A');
+  });
+
+  it('keeps playing safely when the text a script needs is edited away', async () => {
+    const session = lab();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const playing = session.play(scenarioById('same-sentence'));
+      await waitFor(() => session.getSnapshot().replicas[0]?.cable === 'offline', 5_000, 'cut');
+      // Remove the word both clients are about to type in front of.
+      for (const target of session.replicas) {
+        const spot = locate(target.doc, 'release');
+        spot.text.delete(spot.index, 'release'.length);
+      }
+      session.setClientCount(4);
+      expect(session.replicas).toHaveLength(2);
+      await playing;
+      expect(session.getSnapshot().playing).toBe(false);
+      await waitFor(converged(session), 15_000, 'converged after a failed script');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }, 30_000);
+
+  it('gives clients that join later ids that were never used in the room', () => {
+    const session = lab();
+    const seen = new Set(session.replicas.map((r) => r.clientId));
+    for (let round = 0; round < 50; round++) {
+      session.setClientCount(4);
+      session.setClientCount(2);
+    }
+    session.setClientCount(4);
+    for (const r of session.replicas.slice(2)) {
+      expect(seen.has(r.clientId)).toBe(false);
+      seen.add(r.clientId);
+    }
+    expect(session.replicas[3]?.clientId).toBeGreaterThan(session.replicas[2]?.clientId ?? 0);
+  });
+});
+
+describe('ackTimeoutFor', () => {
+  it('stays above the slowest round trip the sliders allow', () => {
+    const slowest = { latencyMs: 2000, jitterMs: 500, dropPercent: 50 };
+    expect(ackTimeoutFor(slowest)).toBeGreaterThan(2 * (2000 + 500) + 500);
+    expect(ackTimeoutFor({ latencyMs: 0, jitterMs: 0, dropPercent: 0 })).toBeGreaterThanOrEqual(
+      1000,
+    );
+  });
+});
+
+describe('changesDocument', () => {
+  it('tells new insertions and deletions from a repeat of known state', () => {
+    const a = new Y.Doc();
+    a.clientID = 1;
+    const text = a.getText('t');
+    text.insert(0, 'abc');
+    const b = new Y.Doc();
+    b.clientID = 2;
+    Y.applyUpdate(b, Y.encodeStateAsUpdate(a));
+    expect(changesDocument(b, Y.encodeStateAsUpdate(a))).toBe(false);
+
+    text.delete(1, 1);
+    const withDeletion = Y.encodeStateAsUpdate(a, Y.encodeStateVector(b));
+    expect(changesDocument(b, withDeletion)).toBe(true);
+    Y.applyUpdate(b, withDeletion);
+    // A periodic handshake resends the delete set: nothing new for b.
+    expect(changesDocument(b, Y.encodeStateAsUpdate(a, Y.encodeStateVector(b)))).toBe(false);
+
+    text.insert(0, 'x');
+    expect(changesDocument(b, Y.encodeStateAsUpdate(a, Y.encodeStateVector(b)))).toBe(true);
   });
 });

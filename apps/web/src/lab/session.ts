@@ -19,7 +19,7 @@ import {
   writeBlocks,
   type TextSpot,
 } from './content';
-import { stateHash, verdict, type Verdict } from './convergence';
+import { canonicalState, stateHash, verdict, type Verdict } from './convergence';
 import { prng } from './random';
 import {
   DEFAULT_NETWORK,
@@ -34,6 +34,8 @@ export const SLOTS: readonly Slot[] = ['a', 'b', 'c', 'd'];
 
 /** Small, fixed client ids keep the tie-break rule readable (`1873 < 4120 → A goes left`). */
 const DEFAULT_CLIENT_IDS: Record<Slot, number> = { a: 1873, b: 4120, c: 5096, d: 7731 };
+/** Clients added later get ids counting up from here. */
+const FIRST_JOINER_ID = 8000;
 
 /** Keystroke interval of scripted typing. */
 const TYPE_DELAY_MS = 55;
@@ -85,6 +87,8 @@ export interface ReplicaSnapshot {
   readonly pending: number;
   readonly reconnectAt: number | undefined;
   readonly network: NetworkSettings;
+  /** Canonical state, compared for convergence; {@link hash} is its short fingerprint. */
+  readonly state: string;
   readonly hash: string;
   /** State vector with replica letters, e.g. `A:34 · B:0`. */
   readonly vector: readonly { readonly label: string; readonly clock: number }[];
@@ -116,7 +120,43 @@ class Aborted extends Error {}
 
 const letterOf = (slot: Slot) => slot.toUpperCase();
 
-function describeFrame(frame: Uint8Array): Pick<Packet, 'kind' | 'ref' | 'carriesUpdate'> {
+/** The Yjs update a Diff or Update frame carries. */
+function updateOf(frame: Uint8Array): Uint8Array | undefined {
+  try {
+    const message = decodeMessage(frame);
+    return message.type === MessageType.Diff || message.type === MessageType.Update
+      ? message.update
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether applying `update` would add insertions or deletions that `doc` does not have yet. */
+export function changesDocument(doc: Y.Doc, update: Uint8Array): boolean {
+  const known = Y.decodeStateVector(Y.encodeStateVector(doc));
+  const { to } = Y.parseUpdateMeta(update);
+  for (const [client, clock] of to) {
+    if (clock > (known.get(client) ?? 0)) return true;
+  }
+  const deleted = Y.createDeleteSetFromStructStore(doc.store);
+  for (const [client, ranges] of Y.decodeUpdate(update).ds.clients) {
+    const have = known.get(client) ?? 0;
+    for (const { clock, len } of ranges) {
+      for (let at = clock; at < clock + len; at++) {
+        // Deletions of items this replica has never seen arrive with those items.
+        if (at < have && !Y.isDeleted(deleted, Y.createID(client, at))) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function describeFrame(frame: Uint8Array): {
+  kind: PacketKind;
+  ref: number | undefined;
+  carriesUpdate: boolean;
+} {
   try {
     const message = decodeMessage(frame);
     switch (message.type) {
@@ -163,6 +203,7 @@ export class LabSession {
   #scenario: Scenario = DEFAULT_SCENARIO;
   #baseline: ReadonlyMap<number, number> = new Map();
   #usedIds = new Set<number>();
+  #nextId = FIRST_JOINER_ID;
   /** Connection number on which each client's handshake was last listed. */
   #opened = new Map<string, number>();
   #generation = 0;
@@ -245,6 +286,7 @@ export class LabSession {
     this.#packets = [];
     this.#opened.clear();
     this.#usedIds.clear();
+    this.#nextId = FIRST_JOINER_ID;
 
     const docs = SLOTS.slice(0, scenario.clients).map((slot) => {
       const doc = new Y.Doc();
@@ -281,8 +323,11 @@ export class LabSession {
     this.#changed();
     try {
       await scenario.script(this.#scriptApi(generation));
-    } catch (error) {
-      if (!(error instanceof Aborted)) throw error;
+    } catch {
+      // The script lost its footing (text it wanted to edit was changed by hand) or was
+      // cancelled. Every step has stopped by now; if the lab was not reset meanwhile, leave it
+      // in a state that can converge.
+      if (generation === this.#generation) this.healAll();
     } finally {
       if (generation === this.#generation) {
         this.#playing = false;
@@ -293,6 +338,8 @@ export class LabSession {
 
   /** Adds or removes clients; new ones join late and catch up from the relay. */
   setClientCount(count: number): void {
+    // Scripts and the fuzzer address clients by slot; the line-up is fixed while they run.
+    if (this.#playing || this.#fuzz) return;
     const target = Math.min(Math.max(count, 2), SLOTS.length);
     while (this.#replicas.length > target) {
       const replica = this.#replicas.pop();
@@ -301,7 +348,7 @@ export class LabSession {
     while (this.#replicas.length < target) {
       const slot = SLOTS[this.#replicas.length] as Slot;
       const doc = new Y.Doc();
-      doc.clientID = this.#freshId(slot);
+      doc.clientID = this.#freshId();
       this.#replicas.push(
         this.#createReplica(slot, doc, { ...DEFAULT_NETWORK, ...this.#scenario.network[slot] }),
       );
@@ -391,9 +438,10 @@ export class LabSession {
     return new RoomHost({ log: this.#log, idleRoomMs: 60 * 60 * 1000 });
   }
 
-  #freshId(slot: Slot): number {
-    let id = DEFAULT_CLIENT_IDS[slot];
-    while (this.#usedIds.has(id)) id = 1000 + Math.floor(this.#random() * 9000);
+  /** A client id never used in this room: joiners after the first line-up count up from 8000. */
+  #freshId(): number {
+    while (this.#usedIds.has(this.#nextId)) this.#nextId++;
+    const id = this.#nextId++;
     this.#usedIds.add(id);
     return id;
   }
@@ -416,7 +464,9 @@ export class LabSession {
     const provider = new SyncProvider(doc, room, link.transport, {
       writerId: `lab-${slot}`,
       backoff: { baseMs: 300, maxMs: 2500 },
-      ackTimeoutMs: 2000,
+      // Above the link's current worst round trip, with headroom for timers, so a handshake on
+      // a slow link is never mistaken for a lost one while lost frames are still noticed fast.
+      ackTimeoutMs: () => ackTimeoutFor(this.#find(slot)?.network ?? network),
       // Lost frames are repaired by the next handshake.
       resyncIntervalMs: 1500,
     });
@@ -456,6 +506,13 @@ export class LabSession {
 
   #onFrame(slot: Slot, frame: LinkFrame): void {
     const description = describeFrame(frame.frame);
+    if (description.carriesUpdate && frame.direction === 'down') {
+      // Periodic handshakes resend what the client already has (a Diff of deletions it has
+      // applied); only frames that would change its document count as changes on the way.
+      const doc = this.#find(slot)?.doc;
+      const update = updateOf(frame.frame);
+      if (doc && update && !changesDocument(doc, update)) description.carriesUpdate = false;
+    }
     const connection = this.#find(slot)?.link.stats.connections ?? 0;
     const opensConnection =
       (description.kind === 'Hello' && frame.direction === 'up') ||
@@ -502,7 +559,7 @@ export class LabSession {
           update.outcome === 'delivered' &&
           update.ackedAfterMs === undefined &&
           update.ref !== undefined &&
-          update.ref <= packet.ref
+          update.ref === packet.ref
         ) {
           update.ackedAfterMs = now - update.sentAt;
         }
@@ -512,8 +569,18 @@ export class LabSession {
   }
 
   #scriptApi(generation: number): ScriptApi {
+    let failed = false;
     const guard = () => {
-      if (generation !== this.#generation) throw new Aborted();
+      if (failed || generation !== this.#generation) throw new Aborted();
+    };
+    /** Runs a step; a failure stops every other step of the script at its next action. */
+    const step = async <T>(run: () => Promise<T> | T): Promise<T> => {
+      try {
+        return await run();
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     };
     const replica = (slot: Slot) => {
       guard();
@@ -559,7 +626,11 @@ export class LabSession {
         await typeAt(slot, { text: created, index: 0 }, text);
       },
       together: async (...steps) => {
-        await Promise.all(steps);
+        // Wait for every step to stop before reporting a failure, so nothing keeps typing
+        // after the script has ended.
+        const results = await Promise.allSettled(steps.map((running) => step(() => running)));
+        const failure = results.find((result) => result.status === 'rejected');
+        if (failure) throw failure.reason;
       },
     };
   }
@@ -601,6 +672,7 @@ export class LabSession {
         pending: replica.provider.pendingUpdates,
         reconnectAt: online ? replica.provider.reconnectAt : undefined,
         network: replica.network,
+        state: canonicalState(replica.doc),
         hash: stateHash(replica.doc),
         vector,
         stats: { ...replica.link.stats },
@@ -617,6 +689,7 @@ export class LabSession {
       verdict: verdict(
         replicas.map((replica) => ({
           letter: replica.replica.letter,
+          state: replica.state,
           hash: replica.hash,
           connected: replica.cable !== 'offline',
           synced: replica.status === 'synced',
@@ -639,6 +712,10 @@ function linkConditions(network: NetworkSettings) {
     dropRate: network.dropPercent / 100,
   };
 }
+
+/** Worst round trip the link can take right now, doubled for timer slack, plus a second. */
+export const ackTimeoutFor = (network: NetworkSettings): number =>
+  2 * 2 * (network.latencyMs + network.jitterMs) + 1000;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
