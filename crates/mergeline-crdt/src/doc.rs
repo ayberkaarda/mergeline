@@ -17,7 +17,7 @@ const CHUNK_MAX: usize = 512;
 
 #[derive(Clone, Debug)]
 struct Item {
-    agent: u32,
+    client: u32,
     seq: u32,
     left: u32,
     right: u32,
@@ -52,9 +52,9 @@ pub struct ItemInfo {
 #[derive(Clone, Debug)]
 pub struct Doc {
     replica: ReplicaId,
-    agents: Vec<ReplicaId>,
-    agent_index: HashMap<ReplicaId, u32>,
-    by_agent: Vec<Vec<u32>>,
+    clients: Vec<ReplicaId>,
+    client_index: HashMap<ReplicaId, u32>,
+    by_client: Vec<Vec<u32>>,
     items: Vec<Item>,
     chunks: Vec<Chunk>,
     order: Vec<u32>,
@@ -69,9 +69,9 @@ impl Doc {
     pub fn new(replica: ReplicaId) -> Self {
         let mut doc = Self {
             replica,
-            agents: Vec::new(),
-            agent_index: HashMap::new(),
-            by_agent: Vec::new(),
+            clients: Vec::new(),
+            client_index: HashMap::new(),
+            by_client: Vec::new(),
             items: Vec::new(),
             chunks: Vec::new(),
             order: Vec::new(),
@@ -80,7 +80,7 @@ impl Doc {
             pending_inserts: Vec::new(),
             pending_deletes: Vec::new(),
         };
-        doc.agent_of(replica);
+        doc.client_of(replica);
         doc
     }
 
@@ -153,14 +153,14 @@ impl Doc {
             let (ro, rj) = self.normalize(o, j + 1);
             (left, self.item_at(ro, rj), o, j + 1)
         };
-        let agent = self.agent_of(self.replica);
-        let first_seq = self.next_seq(agent);
+        let client = self.client_of(self.replica);
+        let first_seq = self.next_seq(client);
         first_seq
             .checked_add(units.len() as u32)
             .expect("replica counter overflow");
         let mut prev = left;
         for &unit in units {
-            let idx = self.push_item(agent, prev, right, unit);
+            let idx = self.push_item(client, prev, right, unit);
             let (o, j) = self.insert_at(ord, i, idx);
             ord = o;
             i = j + 1;
@@ -205,9 +205,9 @@ impl Doc {
     /// For every replica, how many of its items this document holds.
     pub fn state_vector(&self) -> StateVector {
         let mut sv = StateVector::default();
-        for (a, items) in self.by_agent.iter().enumerate() {
+        for (a, items) in self.by_client.iter().enumerate() {
             if !items.is_empty() {
-                sv.0.insert(self.agents[a], items.len() as u32);
+                sv.0.insert(self.clients[a], items.len() as u32);
             }
         }
         sv
@@ -216,19 +216,19 @@ impl Doc {
     /// Everything a replica with state vector `sv` is missing: the inserts it has
     /// not seen, in causal order, and the full set of deletions.
     pub fn encode_update_since(&self, sv: &StateVector) -> Update {
-        let known: Vec<u32> = self.agents.iter().map(|&r| sv.get(r)).collect();
+        let known: Vec<u32> = self.clients.iter().map(|&r| sv.get(r)).collect();
         let mut inserts: Vec<InsertRun> = Vec::new();
         let mut prev = NONE;
         let mut run_right = NONE;
         for (idx, item) in self.items.iter().enumerate() {
             let idx = idx as u32;
-            if item.seq < known[item.agent as usize] {
+            if item.seq < known[item.client as usize] {
                 prev = NONE;
                 continue;
             }
             let extends = prev != NONE && {
                 let p = &self.items[prev as usize];
-                p.agent == item.agent
+                p.client == item.client
                     && p.seq + 1 == item.seq
                     && item.left == prev
                     && item.right == run_right
@@ -349,41 +349,41 @@ impl Doc {
         }
     }
 
-    fn agent_of(&mut self, replica: ReplicaId) -> u32 {
-        if let Some(&a) = self.agent_index.get(&replica) {
+    fn client_of(&mut self, replica: ReplicaId) -> u32 {
+        if let Some(&a) = self.client_index.get(&replica) {
             return a;
         }
-        let a = self.agents.len() as u32;
-        self.agents.push(replica);
-        self.agent_index.insert(replica, a);
-        self.by_agent.push(Vec::new());
+        let a = self.clients.len() as u32;
+        self.clients.push(replica);
+        self.client_index.insert(replica, a);
+        self.by_client.push(Vec::new());
         a
     }
 
-    fn next_seq(&self, agent: u32) -> u32 {
-        self.by_agent[agent as usize].len() as u32
+    fn next_seq(&self, client: u32) -> u32 {
+        self.by_client[client as usize].len() as u32
     }
 
     fn find(&self, id: Id) -> Option<u32> {
-        let a = *self.agent_index.get(&id.replica)?;
-        self.by_agent[a as usize].get(id.seq as usize).copied()
+        let a = *self.client_index.get(&id.replica)?;
+        self.by_client[a as usize].get(id.seq as usize).copied()
     }
 
     fn id_of(&self, idx: u32) -> Id {
         let item = &self.items[idx as usize];
-        Id::new(self.agents[item.agent as usize], item.seq)
+        Id::new(self.clients[item.client as usize], item.seq)
     }
 
     fn opt_id(&self, idx: u32) -> Option<Id> {
         (idx != NONE).then(|| self.id_of(idx))
     }
 
-    fn push_item(&mut self, agent: u32, left: u32, right: u32, unit: u16) -> u32 {
+    fn push_item(&mut self, client: u32, left: u32, right: u32, unit: u16) -> u32 {
         let idx = u32::try_from(self.items.len()).expect("item count fits in u32");
         assert!(idx != NONE, "item count fits in u32");
-        let seq = self.next_seq(agent);
+        let seq = self.next_seq(client);
         self.items.push(Item {
-            agent,
+            client,
             seq,
             left,
             right,
@@ -391,7 +391,7 @@ impl Doc {
             unit,
             deleted: false,
         });
-        self.by_agent[agent as usize].push(idx);
+        self.by_client[client as usize].push(idx);
         idx
     }
 
@@ -565,14 +565,14 @@ impl Doc {
     /// and its position.
     fn integrate(
         &mut self,
-        agent: u32,
+        client: u32,
         left: u32,
         left_at: Option<(usize, usize)>,
         right: u32,
         unit: u16,
     ) -> (u32, (usize, usize)) {
-        let idx = self.push_item(agent, left, right, unit);
-        let replica = self.agents[agent as usize];
+        let idx = self.push_item(client, left, right, unit);
+        let replica = self.clients[client as usize];
         let (mut ord, mut i) = if left == NONE {
             (0, 0)
         } else {
@@ -596,7 +596,7 @@ impl Doc {
                 break;
             }
             let o = &self.items[other as usize];
-            let (o_left, o_right, o_agent) = (o.left, o.right, o.agent);
+            let (o_left, o_right, o_client) = (o.left, o.right, o.client);
             if o_left != left {
                 let lk = *left_key.get_or_insert_with(|| self.left_key(left));
                 if self.left_key(o_left) < lk {
@@ -604,7 +604,7 @@ impl Doc {
                 }
                 // The sibling hangs off an item inside the range: skip it.
             } else if o_right == right {
-                if replica < self.agents[o_agent as usize] {
+                if replica < self.clients[o_client as usize] {
                     break;
                 }
                 scanning = false;
@@ -621,8 +621,8 @@ impl Doc {
     /// Applies a run if its dependencies are present. Returns false when it has
     /// to wait.
     fn try_integrate_run(&mut self, run: &InsertRun) -> bool {
-        let agent = self.agent_of(run.id.replica);
-        let next = self.next_seq(agent);
+        let client = self.client_of(run.id.replica);
+        let next = self.next_seq(client);
         let Some(end) = u32::try_from(run.content.len())
             .ok()
             .and_then(|n| run.id.seq.checked_add(n))
@@ -637,7 +637,7 @@ impl Doc {
         }
         let skip = (next - run.id.seq) as usize;
         let mut left = if skip > 0 {
-            self.by_agent[agent as usize][next as usize - 1]
+            self.by_client[client as usize][next as usize - 1]
         } else {
             match run.left {
                 None => NONE,
@@ -656,7 +656,7 @@ impl Doc {
         };
         let mut left_at = None;
         for &unit in &run.content[skip..] {
-            let (idx, at) = self.integrate(agent, left, left_at, right, unit);
+            let (idx, at) = self.integrate(client, left, left_at, right, unit);
             left = idx;
             left_at = Some(at);
         }
@@ -665,13 +665,13 @@ impl Doc {
 
     /// Deletes what is present of a range and returns the part still missing.
     fn try_delete(&mut self, range: DeleteRange) -> Option<DeleteRange> {
-        let Some(&agent) = self.agent_index.get(&range.replica) else {
+        let Some(&client) = self.client_index.get(&range.replica) else {
             return Some(range);
         };
-        let next = self.next_seq(agent);
+        let next = self.next_seq(client);
         let end = range.end();
         for seq in range.start..end.min(next) {
-            let idx = self.by_agent[agent as usize][seq as usize];
+            let idx = self.by_client[client as usize][seq as usize];
             if !self.items[idx as usize].deleted {
                 self.mark_deleted(idx);
             }
@@ -714,8 +714,8 @@ impl Doc {
 
     fn delete_set(&self) -> Vec<DeleteRange> {
         let mut out = Vec::new();
-        for (a, items) in self.by_agent.iter().enumerate() {
-            let replica = self.agents[a];
+        for (a, items) in self.by_client.iter().enumerate() {
+            let replica = self.clients[a];
             let mut open: Option<DeleteRange> = None;
             for (seq, &idx) in items.iter().enumerate() {
                 if self.items[idx as usize].deleted {
