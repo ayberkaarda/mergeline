@@ -136,10 +136,16 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
   });
 });
 
+function uniqueLockKey(): number {
+  return 100_000 + Math.floor(Math.random() * 1_000_000_000);
+}
+
 describe.skipIf(!postgresUrl)('postgres single writer', () => {
   it('lets only one relay claim a database at a time', async () => {
-    const first = new PostgresStorage(postgresUrl ?? '');
-    const second = new PostgresStorage(postgresUrl ?? '');
+    // A key of its own, so parallel test files never contend for the relay's lock.
+    const lockKey = uniqueLockKey();
+    const first = new PostgresStorage(postgresUrl ?? '', { lockKey });
+    const second = new PostgresStorage(postgresUrl ?? '', { lockKey });
     try {
       await first.claimSingleWriter();
       await expect(second.claimSingleWriter()).rejects.toThrow(/another relay/);
@@ -154,7 +160,8 @@ describe.skipIf(!postgresUrl)('postgres single writer', () => {
 
 describe.skipIf(!postgresUrl)('postgres lock loss', () => {
   it('reports losing the lock and refuses further writes', async () => {
-    const storage = new PostgresStorage(postgresUrl ?? '');
+    const lockKey = uniqueLockKey();
+    const storage = new PostgresStorage(postgresUrl ?? '', { lockKey });
     await storage.migrate();
     let lost: Error | undefined;
     await storage.claimSingleWriter((error) => (lost = error));
@@ -164,7 +171,8 @@ describe.skipIf(!postgresUrl)('postgres lock loss', () => {
       await client.connect();
       await client.query(
         `SELECT pg_terminate_backend(pid) FROM pg_locks
-         WHERE locktype = 'advisory' AND objid = 4242002 AND pid <> pg_backend_pid()`,
+         WHERE locktype = 'advisory' AND objid = $1 AND pid <> pg_backend_pid()`,
+        [lockKey],
       );
       await client.end();
       for (let i = 0; i < 100 && !lost; i++) await new Promise((done) => setTimeout(done, 20));

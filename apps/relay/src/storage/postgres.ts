@@ -16,14 +16,16 @@ import {
 // BIGINT columns hold sequence numbers and millisecond timestamps, both safe as JS numbers.
 const toNumber = (value: string | number): number => Number(value);
 
-/** Advisory lock key held by the relay that owns the database. */
-const SINGLE_WRITER_LOCK = 4242002;
+/** Default advisory lock key held by the relay that owns the database. */
+export const SINGLE_WRITER_LOCK = 4242002;
 
 const READ_PAGE = READ_PAGE_SQL({ doc: '$1', after: '$2', limit: '$3', bytes: '$4' });
 
 export interface PostgresStorageOptions {
   /** Called when an idle pooled connection fails (e.g. the server restarted). */
   onIdleError?: (error: Error) => void;
+  /** Advisory lock key for {@link PostgresStorage.claimSingleWriter}; tests use their own. */
+  lockKey?: number;
 }
 
 /** Postgres-backed storage, used when `DATABASE_URL` is set (e.g. in Docker Compose). */
@@ -31,11 +33,13 @@ export class PostgresStorage implements Storage {
   readonly kind = 'postgres';
   readonly #pool: pg.Pool;
   #writerLock: pg.PoolClient | undefined;
-  #releaseLock: (() => void) | undefined;
+  #releaseLock: (() => Promise<void>) | undefined;
   #ownershipLost: Error | undefined;
+  readonly #lockKey: number;
 
   constructor(connectionString: string, options: PostgresStorageOptions = {}) {
     this.#pool = new pg.Pool({ connectionString, max: 10 });
+    this.#lockKey = options.lockKey ?? SINGLE_WRITER_LOCK;
     // Without a listener an idle client error (database restart, network blip) is thrown as an
     // uncaught exception. The pool discards the broken client and opens a new one on demand.
     this.#pool.on('error', (error) => options.onIdleError?.(error));
@@ -157,7 +161,7 @@ export class PostgresStorage implements Storage {
     try {
       const { rows } = await client.query<{ locked: boolean }>(
         'SELECT pg_try_advisory_lock($1) AS locked',
-        [SINGLE_WRITER_LOCK],
+        [this.#lockKey],
       );
       if (!rows[0]?.locked) {
         throw new Error('another relay instance is already using this database');
@@ -169,10 +173,16 @@ export class PostgresStorage implements Storage {
       throw error;
     }
     this.#writerLock = client;
-    this.#releaseLock = () => {
+    this.#releaseLock = async () => {
       client.off('end', ended);
+      try {
+        await client.query('SELECT pg_advisory_unlock($1)', [this.#lockKey]);
+      } catch {
+        // The session is going away anyway; destroying it below releases the lock.
+      }
       client.off('error', lost);
-      client.release();
+      // Destroy rather than return the session to the pool, so the lock can never linger.
+      client.release(true);
     };
   }
 
@@ -186,8 +196,9 @@ export class PostgresStorage implements Storage {
   }
 
   async close(): Promise<void> {
-    if (this.#writerLock) this.#releaseLock?.();
+    const release = this.#writerLock ? this.#releaseLock : undefined;
     this.#writerLock = undefined;
+    await release?.();
     await this.#pool.end();
   }
 
