@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Captures README screenshots of the web app (documents list and editor, desktop and phone, dark
 // and light; the lab with two clients diverged and converged and with four clients, and the
-// inspector dock) into docs/images/app. Runs headless Chromium against a production build.
+// inspector dock) into docs/images/app. Runs headless Chromium against a production build and an
+// in-memory relay, so the editor shots show two collaborators' carets and faces.
 //
 //   node scripts/screenshots.mjs              build, serve on a free port, capture
 //   node scripts/screenshots.mjs --url URL    capture from a server that is already running
+//                                             (and proxies to a relay that accepts its origin)
 import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -14,6 +16,9 @@ import { chromium } from '@playwright/test';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = join(root, 'docs', 'images', 'app');
 const PORT = 4179;
+/** An own relay for the shots; the preview server proxies relay paths to it. */
+const RELAY_PORT = 8797;
+const RELAY_URL = `http://127.0.0.1:${RELAY_PORT}`;
 
 const urlFlag = process.argv.indexOf('--url');
 const externalUrl = urlFlag > -1 ? process.argv[urlFlag + 1] : undefined;
@@ -23,6 +28,13 @@ const THEMES = ['dark', 'light'];
 const DEVICES = [
   { name: '', viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
   { name: '-mobile', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true },
+];
+
+/** Identities stored before the app loads: the author of the shots and two collaborators. */
+const AUTHOR = { name: 'Ada', slot: 'c' };
+const COLLABORATORS = [
+  { name: 'Tomas', slot: 'a' },
+  { name: 'Mira', slot: 'b' },
 ];
 
 /** Sample documents, oldest first; the last one is opened in the editor shots. */
@@ -111,6 +123,56 @@ async function settle(page) {
   await page.waitForTimeout(250);
 }
 
+async function withIdentity(context, identity) {
+  await context.addInitScript((value) => {
+    localStorage.setItem('mergeline:identity', JSON.stringify(value));
+  }, identity);
+}
+
+/** Selects the first occurrence of `text` in a page's editor, as a mouse drag would. */
+async function selectText(page, text) {
+  await page.getByRole('textbox', { name: 'Document content' }).click();
+  await page.evaluate((needle) => {
+    const root = document.querySelector('.ml-editor__content');
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const index = node.data.indexOf(needle);
+      if (index < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, index);
+      range.setEnd(node, index + needle.length);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      return;
+    }
+  }, text);
+}
+
+/**
+ * Two collaborators open the document: Tomas with his caret at the end, Mira selecting a phrase.
+ * Their pages stay open (and focused in their own contexts) while the author's shots are taken.
+ */
+async function joinCollaborators(browser, editorPath) {
+  const contexts = [];
+  for (const identity of COLLABORATORS) {
+    const context = await browser.newContext({ baseURL, serviceWorkers: 'block' });
+    await withIdentity(context, identity);
+    const page = await context.newPage();
+    await page.goto(editorPath);
+    await page.getByRole('button', { name: 'Open document' }).click();
+    await page.locator('.sync-status__state', { hasText: /^Synced$/ }).waitFor();
+    await page.getByText('Do the cabinet doors').waitFor();
+    if (identity.name === 'Mira') {
+      await selectText(page, 'before the fitters arrive');
+    } else {
+      await page.getByRole('textbox', { name: 'Document content' }).click();
+      await page.keyboard.press('Control+End');
+    }
+    contexts.push(context);
+  }
+  return contexts;
+}
+
 async function capture(browser, device) {
   const context = await browser.newContext({
     baseURL,
@@ -121,10 +183,13 @@ async function capture(browser, device) {
     reducedMotion: 'reduce',
     serviceWorkers: 'block',
   });
+  await withIdentity(context, AUTHOR);
   const page = await context.newPage();
   for (const title of SAMPLE_TITLES) await createDocument(page, title);
   await writeKitchenPlan(page);
+  await page.locator('.sync-status__state', { hasText: /^Synced$/ }).waitFor();
   const editorPath = new URL(page.url()).pathname;
+  const collaborators = await joinCollaborators(browser, editorPath);
 
   const files = [];
   for (const theme of THEMES) {
@@ -141,11 +206,17 @@ async function capture(browser, device) {
     await page.evaluate(
       () => document.activeElement instanceof HTMLElement && document.activeElement.blur(),
     );
+    // Both carets with their name flags (shown for a few seconds after a caret appears).
+    await page
+      .locator('.ml-caret:not(.ml-caret--idle)')
+      .nth(COLLABORATORS.length - 1)
+      .waitFor();
     await settle(page);
     const editorFile = join(outDir, `editor${device.name}-${theme}.png`);
     await page.screenshot({ path: editorFile, fullPage: device.isMobile ?? false });
     files.push(editorFile);
   }
+  for (const other of collaborators) await other.close();
   await context.close();
   return files;
 }
@@ -205,20 +276,39 @@ async function captureLab(browser) {
   return files;
 }
 
+/** Starts an in-memory relay that accepts the preview origin. */
+async function startRelay() {
+  const relay = run('pnpm', ['--filter', '@mergeline/relay', 'exec', 'tsx', 'src/index.ts'], {
+    env: {
+      ...process.env,
+      PORT: String(RELAY_PORT),
+      HOST: '127.0.0.1',
+      SQLITE_PATH: ':memory:',
+      ALLOWED_ORIGINS: baseURL,
+    },
+  });
+  await waitForServer(`${RELAY_URL}/healthz`);
+  return relay;
+}
+
+function stop(child) {
+  if (!child) return;
+  if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/t', '/f']);
+  else child.kill();
+}
+
 async function main() {
   mkdirSync(outDir, { recursive: true });
   let server;
+  let relay;
   if (!externalUrl) {
+    relay = await startRelay();
     await build();
-    server = run('pnpm', [
-      '--filter',
-      '@mergeline/web',
-      'preview',
-      '--host',
-      '127.0.0.1',
-      '--port',
-      String(PORT),
-    ]);
+    server = run(
+      'pnpm',
+      ['--filter', '@mergeline/web', 'preview', '--host', '127.0.0.1', '--port', String(PORT)],
+      { env: { ...process.env, MERGELINE_RELAY_URL: RELAY_URL } },
+    );
     await waitForServer(baseURL);
   }
   const browser = await chromium.launch({ headless: true });
@@ -229,10 +319,8 @@ async function main() {
     for (const file of await captureLab(browser)) console.log(file);
   } finally {
     await browser.close();
-    if (server) {
-      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(server.pid), '/t', '/f']);
-      else server.kill();
-    }
+    stop(server);
+    stop(relay);
   }
 }
 

@@ -4,7 +4,8 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 /** --surface-0 of the default (dark) theme. */
 const BACKGROUND = '#0d0f11';
-const RELAY_URL = 'http://127.0.0.1:8787';
+/** The relay behind the dev and preview proxies; scripts may point it elsewhere. */
+const RELAY_URL = process.env.MERGELINE_RELAY_URL ?? 'http://127.0.0.1:8787';
 
 /** Same-origin relay paths, as nginx serves them in Compose. */
 const relayProxy = {
