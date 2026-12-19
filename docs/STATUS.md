@@ -1,11 +1,11 @@
 # Status
 
-| Field          | Value                            |
-| -------------- | -------------------------------- |
-| Current phase  | P4 — Inspector                   |
-| Open PR        | P4 inspector (`feat/inspector`)  |
-| Last CI result | Green on `main`                  |
-| Next step      | P5 — Hardening and observability |
+| Field          | Value                           |
+| -------------- | ------------------------------- |
+| Current phase  | P4 — Inspector                  |
+| Open PR        | P4 inspector (`feat/inspector`) |
+| Last CI result | Green on `main`                 |
+| Next step      | M3 — Presence                   |
 
 ## Phases
 
@@ -16,7 +16,7 @@
 | P2    | Sync protocol and relay                | Done      |
 | P3    | Lab page                               | Done      |
 | P4    | Inspector                              | In review |
-| P5    | Hardening and observability            | Planned   |
+| P5    | Hardening and observability            | Done      |
 
 ## Modules
 
@@ -113,3 +113,24 @@
   ties, inserts that had seen each other, split runs), op-log decoding and folding, ring buffer,
   clock deltas, recorder; Playwright: the decisive card and item after the same-sentence
   scenario, Follow changing the clock comparison, the four-client bar expanding.
+
+## P5 — Hardening and observability
+
+- Convergence fuzz test of the whole sync stack (`packages/sync/src/convergence.fuzz.test.ts`):
+  random text and rich-text edits on 2 to 4 replicas, partitions, latency, packet loss, room
+  eviction with compaction and relay restarts, on a simulated clock so every seed replays
+  exactly; converged means equal state vectors, delete sets and content with nothing pending,
+  also after a further round of edits, for a late joiner and for a replay from storage; 24 seeds
+  on every PR, 1,000 nightly (`.github/workflows/fuzz.yml`). It found and now guards a relay bug: pending updates were
+  decoded in the wrong Yjs encoding when the staging copy was rebuilt.
+- Relay telemetry through OpenTelemetry (OTLP; traces and metrics each off unless an endpoint
+  is set, 10 % trace sampling by default): rooms, clients,
+  update bytes and updates per second, handshake, storage append, room load and compaction
+  latency, bytes saved by compaction, rejections by reason; spans for handshakes, updates,
+  storage appends, room loads and compactions; JSON logs with `trace_id`.
+- Compose override `deploy/docker-compose.observability.yml` (OTLP export, collector,
+  Prometheus, Tempo, Grafana with a provisioned dashboard and a required admin password) and
+  `demo` profile (typing bots); relay and web ports bind to loopback by default; see
+  [observability.md](observability.md).
+- Published numbers in [benchmarks.md](benchmarks.md#sync-protocol): sync payload versus full
+  state, time to converge after reconnect, fuzz statistics.

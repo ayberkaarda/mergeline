@@ -28,7 +28,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:fuzz": "vitest run src/convergence.fuzz.test.ts"
   },
   "dependencies": {
     "lib0": "^0.2.121",

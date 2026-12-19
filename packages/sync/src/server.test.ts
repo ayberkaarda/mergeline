@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { decodeMessage, encodeMessage, ErrorCode, MessageType, type Message } from './protocol.js';
 import { MemoryUpdateLog, RoomHost, type RoomHostOptions, type UpdateLog } from './server.js';
-import { waitFor } from './test-utils.js';
+import { prng, waitFor } from './test-utils.js';
 
 const DOC = 'doc';
 
@@ -35,13 +35,18 @@ describe('RoomHost', () => {
   }
 
   /** A connection driven by hand: frames in, decoded messages out. */
-  function peer(host: RoomHost, docId = DOC) {
+  function peer(host: RoomHost, docId = DOC, options: { refuseUpdates?: boolean } = {}) {
     const received: Message[] = [];
     let closeCode: number | undefined;
     const handle = host.accept(
       docId,
       {
-        send: (frame) => received.push(decodeMessage(frame)),
+        send: (frame) => {
+          const message = decodeMessage(frame);
+          // A socket that refuses a frame, as the relay does for a consumer that is too slow.
+          if (options.refuseUpdates && message.type === MessageType.Update) return false;
+          received.push(message);
+        },
         close: (code) => (closeCode = code),
       },
       `peer-${Math.random()}`,
@@ -342,6 +347,183 @@ describe('RoomHost', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(b.of(MessageType.Awareness)).toEqual([]);
     states.destroy();
+  });
+
+  it('loads rooms whose log holds updates with missing dependencies', async () => {
+    // The log lacks a writer's first update, so later ones stay pending in the room. Yjs keeps
+    // pending structs and deletions in its V2 encoding; the staging copy must decode them so.
+    for (let seed = 1; seed <= 20; seed++) {
+      const random = prng(seed);
+      const int = (n: number) => Math.floor(random() * n);
+      const writer = new Y.Doc();
+      const updates: Uint8Array[] = [];
+      writer.on('update', (update: Uint8Array) => updates.push(update));
+      const text = writer.getText('t');
+      const fragment = writer.getXmlFragment('x');
+      for (let i = 0; i < 6; i++) {
+        const roll = random();
+        if (roll < 0.3 || text.length === 0) text.insert(int(text.length + 1), 'xy');
+        else if (roll < 0.45) text.delete(int(text.length), 1);
+        else if (roll < 0.7 || fragment.length === 0) {
+          const paragraph = new Y.XmlElement('paragraph');
+          paragraph.insert(0, [new Y.XmlText('ab')]);
+          fragment.insert(fragment.length, [paragraph]);
+        } else if (roll < 0.9) {
+          const inner = (fragment.get(int(fragment.length)) as Y.XmlElement).get(0) as Y.XmlText;
+          inner.insert(int(inner.length + 1), 'q', random() < 0.5 ? { bold: true } : {});
+        } else fragment.delete(int(fragment.length), 1);
+      }
+      const [first, ...rest] = updates;
+      const docId = `pending-${seed}`;
+      const log = new MemoryUpdateLog();
+      for (const update of rest) await log.appendUpdate(docId, update);
+      const host = makeHost({ log });
+
+      const a = peer(host, docId);
+      a.hello();
+      await waitFor(() => a.of(MessageType.Diff).length === 1 || a.closeCode !== undefined);
+      expect(a.closeCode, `seed ${seed}`).toBeUndefined();
+      // Resending the pending updates changes nothing: they are already part of the room.
+      rest.forEach((update, i) => a.send({ type: MessageType.Update, ref: 1 + i, update }));
+      a.send({ type: MessageType.Update, ref: 99, update: first! });
+      await waitFor(() => a.of(MessageType.Ack).length === 1 + rest.length);
+      expect(log.size(docId), `seed ${seed}`).toBe(1 + rest.length);
+
+      const late = peer(host, docId);
+      late.hello();
+      await waitFor(() => late.of(MessageType.Diff).length === 1);
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, (late.of(MessageType.Diff)[0] as { update: Uint8Array }).update);
+      expect(doc.getText('t').toString(), `seed ${seed}`).toBe(text.toString());
+      expect(doc.getXmlFragment('x').toString(), `seed ${seed}`).toBe(fragment.toString());
+    }
+  });
+
+  it('reports handshakes, commits, duplicates, compaction and rejections to the observer', async () => {
+    const events: Array<[string, Record<string, unknown>]> = [];
+    const spans: string[] = [];
+    const record = (name: string) => (event: object) =>
+      events.push([name, event as Record<string, unknown>]);
+    const host = makeHost({
+      compactAfterUpdates: 1,
+      observer: {
+        handshake: record('handshake'),
+        updateCommitted: record('commit'),
+        updateDuplicate: record('duplicate'),
+        append: record('append'),
+        roomLoaded: record('load'),
+        compaction: record('compaction'),
+        rejected: (reason) => events.push(['rejected', { reason }]),
+        span: (name, _attributes, work) => {
+          spans.push(name);
+          return work();
+        },
+      },
+    });
+    const a = peer(host);
+    const b = peer(host);
+    a.hello();
+    b.hello();
+    await waitFor(() => b.of(MessageType.Diff).length === 1);
+    const update = textUpdate('hello');
+    a.send({ type: MessageType.Update, ref: 1, update });
+    a.send({ type: MessageType.Update, ref: 2, update });
+    await waitFor(() => a.of(MessageType.Ack).length === 2);
+    b.send({ type: MessageType.Ack, ref: 1 });
+    a.handle.closed();
+    await waitFor(() => host.roomCount === 0);
+    await waitFor(() => events.some(([name]) => name === 'compaction'));
+
+    const of = (name: string) => events.filter(([n]) => n === name).map(([, event]) => event);
+    expect(of('load')).toEqual([expect.objectContaining({ docId: DOC, bytes: 0, updates: 0 })]);
+    expect(of('handshake')).toHaveLength(2);
+    expect(of('handshake')[0]).toMatchObject({ docId: DOC, rejoin: false });
+    expect(of('commit')).toEqual([{ docId: DOC, bytes: update.length, recipients: 1 }]);
+    expect(of('duplicate')).toEqual([{ docId: DOC, bytes: update.length }]);
+    expect(of('append')).toEqual([expect.objectContaining({ docId: DOC, ok: true })]);
+    expect(of('rejected')).toEqual([{ reason: 'bad_message' }]);
+    const [compaction] = of('compaction');
+    expect(compaction).toMatchObject({ ok: true, pruned: 1, bytesBefore: update.length });
+    expect(compaction!.bytesAfter).toBeGreaterThan(0);
+    expect(spans).toEqual(
+      expect.arrayContaining([
+        'room.load',
+        'sync.handshake',
+        'sync.update',
+        'storage.append',
+        'room.compact',
+      ]),
+    );
+  });
+
+  it('counts only recipients whose socket took the update', async () => {
+    const commits: number[] = [];
+    const host = makeHost({
+      observer: { updateCommitted: ({ recipients }) => commits.push(recipients) },
+    });
+    const a = peer(host);
+    const b = peer(host);
+    const slow = peer(host, DOC, { refuseUpdates: true });
+    for (const p of [a, b, slow]) p.hello();
+    await waitFor(() => slow.of(MessageType.Diff).length === 1);
+    a.send({ type: MessageType.Update, ref: 1, update: textUpdate('hello') });
+    await waitFor(() => a.of(MessageType.Ack).length === 1);
+    expect(b.of(MessageType.Update)).toHaveLength(1);
+    expect(commits).toEqual([1]);
+  });
+
+  it('traces only compactions that run, and marks failed ones', async () => {
+    const spans: Array<{ name: string; failed: boolean }> = [];
+    const compactions: boolean[] = [];
+    const log = new MemoryUpdateLog();
+    let failSnapshot = false;
+    const host = makeHost({
+      log: {
+        ...bind(log),
+        putSnapshot: (docId, uptoSeq, bytes) =>
+          failSnapshot
+            ? Promise.reject(new Error('disk full'))
+            : log.putSnapshot(docId, uptoSeq, bytes),
+      },
+      compactAfterUpdates: 2,
+      observer: {
+        compaction: ({ ok }) => compactions.push(ok),
+        span: async (name, _attributes, work) => {
+          try {
+            const result = await work();
+            spans.push({ name, failed: false });
+            return result;
+          } catch (error) {
+            spans.push({ name, failed: true });
+            throw error;
+          }
+        },
+      },
+    });
+    const visit = async (updates: number) => {
+      const a = peer(host);
+      a.hello();
+      await waitFor(() => a.of(MessageType.Diff).length === 1);
+      for (let i = 0; i < updates; i++) {
+        a.send({ type: MessageType.Update, ref: i + 1, update: textUpdate(`x${i}`) });
+      }
+      await waitFor(() => a.of(MessageType.Ack).length === updates);
+      a.handle.closed();
+      await waitFor(() => host.roomCount === 0);
+    };
+    const compacts = () => spans.filter((span) => span.name === 'room.compact');
+
+    // One update is below the threshold: the eviction skips compaction and traces nothing.
+    await visit(1);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(compacts()).toEqual([]);
+    expect(compactions).toEqual([]);
+
+    failSnapshot = true;
+    await visit(1);
+    await waitFor(() => compactions.length === 1);
+    expect(compactions).toEqual([false]);
+    expect(compacts()).toEqual([{ name: 'room.compact', failed: true }]);
   });
 });
 

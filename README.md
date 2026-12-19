@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The app itself still runs on Yjs; the own CRDT is not wired into the editor yet. The Lab, Timeline, Benchmark and OT vs CRDT pages in the navigation are placeholders. See [Project status](#project-status).
+> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the Lab page, where two to four simulated clients edit behind their own network cables and a badge reports convergence (P3); a convergence fuzz test in CI and nightly, relay telemetry through OpenTelemetry and a Grafana dashboard (P5); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The app itself still runs on Yjs; the own CRDT is not wired into the editor yet. The Timeline, Benchmark and OT vs CRDT pages in the navigation are placeholders. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -172,7 +172,7 @@ cd mergeline
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-This starts the web app on http://localhost:8080 and the relay on http://localhost:8787 (`/healthz` reports the storage backend and the number of rooms and clients). `scripts/smoke.sh` checks a running stack. Set `RELAY_TOKEN_SECRET` (32 or more characters) for a stable token secret; without it the relay picks a random one on every start.
+This starts the web app on http://localhost:8080 and the relay on http://localhost:8787 (`/healthz` reports the storage backend and the number of rooms and clients). Both ports are bound to 127.0.0.1; set `WEB_BIND=0.0.0.0` and `RELAY_BIND=0.0.0.0` to publish them on the network. `scripts/smoke.sh` checks a running stack. Set `RELAY_TOKEN_SECRET` (32 or more characters) for a stable token secret; without it the relay picks a random one on every start.
 
 Local development, with the relay on SQLite:
 
@@ -188,6 +188,20 @@ To see sync, open the same document in two browser profiles (or one normal and o
 | ------- | -------------------------- |
 | Web     | 8080 (Compose), 5173 (dev) |
 | Relay   | 8787                       |
+
+## Observability
+
+The relay records metrics and traces through OpenTelemetry and sends them over OTLP only when an endpoint is configured; the base stack exports nothing. An override adds an OpenTelemetry Collector, Prometheus, Tempo and Grafana with a provisioned relay dashboard:
+
+```sh
+GRAFANA_ADMIN_PASSWORD=<choose one> docker compose \
+  -f deploy/docker-compose.yml -f deploy/docker-compose.observability.yml \
+  --profile demo up --build
+```
+
+Grafana is on http://127.0.0.1:3000 and Prometheus on http://127.0.0.1:9090. The `demo` profile adds typing bot clients and, with `LOADGEN_INTRUDER=true` (set by the demo service only), a client with a forged token so rejections show up. Metrics are named `mergeline_relay_*` (active rooms, connected clients, committed updates and bytes, rejections, compaction savings, and handshake, storage, room-load and compaction durations); no document ids or tokens are used as labels. Logs are JSON with the trace id. Trace sampling defaults to 10 %. See [docs/observability.md](docs/observability.md).
+
+<img src="docs/images/grafana-relay.png" alt="Grafana dashboard of the Mergeline relay during the demo load: active rooms, connected clients, committed updates per second, update bytes, rejections and handshake and storage latency" width="900">
 
 ## Benchmarks
 
@@ -266,7 +280,7 @@ Documents are not encrypted: the relay stores and can read every update.
 | P2    | Sync protocol and relay: binary protocol, `SyncProvider`, rooms, update log and snapshots on SQLite or Postgres, tokens | Done      |
 | P3    | Lab page: several clients side by side with a simulated network                                                         | Done      |
 | P4    | Inspector: op log and CRDT internals                                                                                    | In review |
-| P5    | Hardening and observability                                                                                             | Planned   |
+| P5    | Hardening and observability                                                                                             | Done      |
 
 Optional modules ([Modules](#modules)):
 
@@ -312,14 +326,15 @@ mergeline/
 
 ## Documentation
 
-| Document                                     | Contents                                                                                                                                                                                                                                                                                                                                                                          |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, the offline-then-reconnect critical path, relay storage and endpoints, client documents and persistence, the offline shell                                                                                                                                                                                                                                            |
-| [docs/protocol.md](docs/protocol.md)         | Wire format, messages and error codes, session rules, recovery, chunking, awareness, room tokens and origins, relay configuration and limits, compaction                                                                                                                                                                                                                          |
-| [docs/benchmarks.md](docs/benchmarks.md)     | The own CRDT against Yjs: results, what is measured, traces, reading the numbers, how to reproduce                                                                                                                                                                                                                                                                                |
-| [docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)     | The OT implementation, the simulated network, measured scenario results, using the runner                                                                                                                                                                                                                                                                                         |
-| [docs/STATUS.md](docs/STATUS.md)             | Phase overview and what each finished phase contains                                                                                                                                                                                                                                                                                                                              |
-| [docs/adr/](docs/adr/)                       | Architecture decision records: [0001](docs/adr/0001-crdt-over-ot.md) a CRDT, not operational transformation, [0002](docs/adr/0002-custom-sync-provider.md) a custom sync provider and protocol, [0003](docs/adr/0003-single-relay-instance.md) one relay instance per database, [0004](docs/adr/0004-own-crdt-fugue.md) own sequence CRDT: Fugue in Rust, compiled to WebAssembly |
+| Document                                       | Contents                                                                                                                                                                                                                                                                                                                                                                          |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)   | Components, the offline-then-reconnect critical path, relay storage and endpoints, client documents and persistence, the offline shell                                                                                                                                                                                                                                            |
+| [docs/protocol.md](docs/protocol.md)           | Wire format, messages and error codes, session rules, recovery, chunking, awareness, room tokens and origins, relay configuration and limits, compaction                                                                                                                                                                                                                          |
+| [docs/benchmarks.md](docs/benchmarks.md)       | The own CRDT against Yjs: results, what is measured, traces, reading the numbers, how to reproduce                                                                                                                                                                                                                                                                                |
+| [docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)       | The OT implementation, the simulated network, measured scenario results, using the runner                                                                                                                                                                                                                                                                                         |
+| [docs/observability.md](docs/observability.md) | Relay metrics and traces, the observability stack, the demo load profile, the convergence fuzz test                                                                                                                                                                                                                                                                               |
+| [docs/STATUS.md](docs/STATUS.md)               | Phase overview and what each finished phase contains                                                                                                                                                                                                                                                                                                                              |
+| [docs/adr/](docs/adr/)                         | Architecture decision records: [0001](docs/adr/0001-crdt-over-ot.md) a CRDT, not operational transformation, [0002](docs/adr/0002-custom-sync-provider.md) a custom sync provider and protocol, [0003](docs/adr/0003-single-relay-instance.md) one relay instance per database, [0004](docs/adr/0004-own-crdt-fugue.md) own sequence CRDT: Fugue in Rust, compiled to WebAssembly |
 
 ## Contributing
 

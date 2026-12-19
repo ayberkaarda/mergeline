@@ -1,8 +1,11 @@
 import { loadConfig } from './config.js';
 import { createRelayServer } from './server.js';
 import { openStorage } from './storage/index.js';
+import { activeTraceId, startTelemetry, telemetryConfig } from './telemetry.js';
 
 const config = loadConfig();
+// Before anything else, so the relay's meter and tracer bind to the real providers.
+const telemetry = startTelemetry(telemetryConfig());
 // Losing the database lock means another relay may now own the data: stop serving at once and
 // let the supervisor (Compose `restart: on-failure`) start a fresh instance.
 const storage = await openStorage(config, (error) => {
@@ -28,6 +31,14 @@ log('info', 'relay listening', {
   storage: storage.kind,
   allowedOrigins: config.allowedOrigins,
   demoTokens: config.demoTokens,
+  telemetry: telemetry.config.enabled
+    ? {
+        serviceName: telemetry.config.serviceName,
+        traces: telemetry.config.traces,
+        metrics: telemetry.config.metrics,
+        sampleRatio: telemetry.config.sampleRatio,
+      }
+    : 'off',
 });
 
 let shuttingDown = false;
@@ -37,12 +48,23 @@ async function shutdown(signal: string): Promise<void> {
   log('info', 'relay shutting down', { signal });
   await server.close();
   await storage.close();
+  await telemetry.shutdown();
   process.exit(0);
 }
 
 process.on('SIGTERM', () => void shutdown('SIGTERM'));
 process.on('SIGINT', () => void shutdown('SIGINT'));
 
+/** One JSON object per line; `trace_id` links the entry to its trace in Tempo. */
 function log(level: 'info' | 'warn', msg: string, fields: Record<string, unknown>): void {
-  console.log(JSON.stringify({ time: new Date().toISOString(), level, msg, ...fields }));
+  const traceId = activeTraceId();
+  console.log(
+    JSON.stringify({
+      time: new Date().toISOString(),
+      level,
+      msg,
+      ...(traceId ? { trace_id: traceId } : {}),
+      ...fields,
+    }),
+  );
 }

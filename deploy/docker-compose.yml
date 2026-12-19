@@ -30,8 +30,11 @@ services:
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
       # Demo stack: hand out room tokens to the bundled web app. Turn off for real deployments.
       DEMO_TOKENS: ${DEMO_TOKENS:-true}
+      # No telemetry here: docker-compose.observability.yml adds the OTLP export and the
+      # collector, Prometheus, Tempo and Grafana. See docs/observability.md.
+    # Loopback only by default; RELAY_BIND=0.0.0.0 publishes on every interface.
     ports:
-      - '${RELAY_PORT:-8787}:8787'
+      - '${RELAY_BIND:-127.0.0.1}:${RELAY_PORT:-8787}:8787'
     depends_on:
       postgres:
         condition: service_healthy
@@ -41,8 +44,31 @@ services:
       context: ..
       dockerfile: apps/web/Dockerfile
     image: mergeline-web:local
+    # Loopback only by default; WEB_BIND=0.0.0.0 publishes on every interface.
     ports:
-      - '${WEB_PORT:-8080}:80'
+      - '${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8080}:80'
+    depends_on:
+      relay:
+        condition: service_healthy
+
+  # ---- Demo load (docker compose --profile demo up): bots typing into a few rooms ----
+
+  loadgen:
+    profiles: [demo]
+    image: mergeline-relay:local
+    restart: unless-stopped
+    command: ['node', '--conditions=mergeline-dist', 'dist/loadgen.js']
+    environment:
+      RELAY_URL: http://relay:8787
+      LOADGEN_ROOMS: ${LOADGEN_ROOMS:-3}
+      LOADGEN_BOTS_PER_ROOM: ${LOADGEN_BOTS_PER_ROOM:-2}
+      LOADGEN_TYPING_MS: ${LOADGEN_TYPING_MS:-250}
+      # Must be one of the relay's ALLOWED_ORIGINS to receive demo room tokens.
+      LOADGEN_ORIGIN: http://localhost:8080
+      # Now and then a client with a forged token, so the rejection panels have data.
+      LOADGEN_INTRUDER: 'true'
+    healthcheck:
+      disable: true
     depends_on:
       relay:
         condition: service_healthy
