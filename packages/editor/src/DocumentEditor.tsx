@@ -39,6 +39,16 @@ function baseExtensions() {
   ];
 }
 
+/** Whether the focus is in a text field, which an editor appearing later must not take. */
+function typingElsewhere(): boolean {
+  const active = globalThis.document?.activeElement;
+  return (
+    active instanceof HTMLInputElement ||
+    active instanceof HTMLTextAreaElement ||
+    (active instanceof HTMLElement && active.isContentEditable)
+  );
+}
+
 /** Rich-text-light editor bound to a {@link CollaborativeDocument}. */
 export function DocumentEditor({
   document,
@@ -55,7 +65,8 @@ export function DocumentEditor({
         ...document.editorBinding(),
         ...(presence ? [Presence.configure(presence)] : []),
       ],
-      autofocus: autoFocus ? 'end' : false,
+      // Never take the focus from a field the user is already typing in (such as the title).
+      autofocus: autoFocus && !typingElsewhere() ? 'end' : false,
       editorProps: {
         attributes: {
           class: 'ml-editor__content',
