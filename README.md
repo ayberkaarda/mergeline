@@ -26,6 +26,12 @@ English | [Türkçe](README.tr.md)
 - **OT measured, not argued.** `packages/ot` is a complete OT system for plain text (operations with `transform`, `compose` and `invert`, a central server, the three-state Jupiter client) that plays the same scripted edits, network cuts and outages as the CRDT on a deterministic virtual-time network. In the server-outage scenario OT shows three different documents during the outage, while two CRDT clients with a direct link already agree ([OT vs CRDT](docs/ot-vs-crdt.md), [ADR 0001](docs/adr/0001-crdt-over-ot.md)).
 - **Bounded at every layer.** 1 MiB WebSocket frames with chunking for larger messages, 32 MiB reassembled messages at the relay, 8 MiB of outbound buffer per peer before a slow reader is dropped, 4 MiB of updates waiting for missing dependencies per room, 1000 resident rooms and a 10 s handshake deadline ([Chunking](docs/protocol.md#chunking), [Relay configuration](docs/protocol.md#relay-configuration)).
 
+## Demo
+
+<img src="docs/images/app/demo.webp" alt="Recording of the Mergeline lab: client A goes offline while A and B edit the same sentence and the badge shows Diverged with two state hashes; A reconnects, updates cross the relay and both copies converge to 'Ship the signed tested release by Friday.' The inspector explains why 'signed' comes before 'tested' (1873 < 4120, A left of B), then the run is scrubbed in the timeline" width="900">
+
+The recording shows the real app: the lab's same-sentence scenario with one client offline, the reconnect and convergence, the inspector's explanation of the deciding rule, and the run replayed in the timeline. `node scripts/demo.mjs` records it again.
+
 ## Features
 
 - **Rich-text editor.** TipTap with paragraphs, headings (levels 1 to 3), bulleted and numbered lists, bold and italic, bound to a Yjs document behind a `CollaborativeDocument` interface (`packages/editor`) so another engine can replace Yjs.
