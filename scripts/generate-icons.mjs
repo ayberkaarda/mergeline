@@ -1,6 +1,5 @@
-#!/usr/bin/env node
-// Renders the Mergeline monogram (two lines merging into one) to the PNG icons the PWA manifest
-// needs. The shape matches apps/web/public/favicon.svg. Run: node scripts/generate-icons.mjs
+// Renders the Mergeline mark (two strands merging into one line) to the PNG icons the PWA
+// manifest needs. The shape matches apps/web/public/favicon.svg. Run: node scripts/generate-icons.mjs
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,12 +8,18 @@ import { deflateSync } from 'node:zlib';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = join(root, 'apps', 'web', 'public', 'icons');
 
-const BACKGROUND = [0x11, 0x14, 0x18];
-const STROKE = [0x7c, 0xc4, 0xff];
+// --surface-0 and --accent of the dark theme.
+const BACKGROUND = [0x0d, 0x0f, 0x11];
+const STROKE = [0xc5, 0xee, 0x5c];
 const VIEWBOX = 32;
-const STROKE_WIDTH = 2.5;
 const CORNER_RADIUS = 7;
 const SAMPLES = 4; // supersampling per axis
+
+// The mark is drawn on a 20-unit grid and placed in the 32-unit tile, as in favicon.svg.
+const MARK_SCALE = 1.2;
+const MARK_OFFSET = [3.6, 4];
+const MARK_STROKE = 2;
+const DOT_RADIUS = 2.25;
 
 function cubic(p0, p1, p2, p3, steps = 24) {
   const points = [];
@@ -29,16 +34,15 @@ function cubic(p0, p1, p2, p3, steps = 24) {
   return points;
 }
 
-// favicon.svg: M8 10h7c3 0 4 2 5 4s2 4 5 4 M8 22h7c3 0 4-2 5-4
+const toTile = ([x, y]) => [MARK_OFFSET[0] + x * MARK_SCALE, MARK_OFFSET[1] + y * MARK_SCALE];
+
+// favicon.svg: M4 4.5c4 0 5 5.5 8.5 5.5H18 M4 15.5c4 0 5-5.5 8.5-5.5
 const polylines = [
-  [
-    [8, 10],
-    [15, 10],
-    ...cubic([15, 10], [18, 10], [19, 12], [20, 14]),
-    ...cubic([20, 14], [21, 16], [22, 18], [25, 18]),
-  ],
-  [[8, 22], [15, 22], ...cubic([15, 22], [18, 22], [19, 20], [20, 18])],
-];
+  [[4, 4.5], ...cubic([4, 4.5], [8, 4.5], [9, 10], [12.5, 10]), [18, 10]],
+  [[4, 15.5], ...cubic([4, 15.5], [8, 15.5], [9, 10], [12.5, 10])],
+].map((line) => line.map(toTile));
+const dots = [toTile([3.5, 4.5]), toTile([3.5, 15.5])];
+const STROKE_WIDTH = MARK_STROKE * MARK_SCALE;
 
 const segments = polylines.flatMap((line) => line.slice(1).map((point, i) => [line[i], point]));
 
@@ -77,7 +81,10 @@ function render(size, { maskable = false } = {}) {
           bgCover++;
           const gx = (x - offset) / glyphScale;
           const gy = (y - offset) / glyphScale;
-          if (segments.some((segment) => distanceToSegment(gx, gy, segment) <= half)) {
+          if (
+            segments.some((segment) => distanceToSegment(gx, gy, segment) <= half) ||
+            dots.some(([dx, dy]) => Math.hypot(gx - dx, gy - dy) <= DOT_RADIUS * MARK_SCALE)
+          ) {
             strokeCover++;
           }
         }

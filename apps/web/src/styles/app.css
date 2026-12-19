@@ -1,0 +1,149 @@
+/* App shell pieces that the screen layouts leave open: nav states, notices, update banner. */
+
+.sc-brand:hover {
+  color: var(--ink-1);
+}
+
+.sc-nav__soon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  color: var(--ink-3);
+  font: 500 13px/18px var(--font-sans);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.sc-nav a {
+  white-space: nowrap;
+}
+
+.app-status {
+  margin: 0;
+  padding: var(--space-6);
+  font: var(--type-small);
+  color: var(--ink-3);
+}
+
+.app-status--error {
+  color: var(--fail);
+}
+
+/* Update offer, under the top bar. */
+.update-banner {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 40px;
+  padding: 4px var(--space-4);
+  border-bottom: 1px solid var(--line-1);
+  background: var(--surface-1);
+  font: var(--type-small);
+  color: var(--ink-1);
+}
+
+.update-banner > .ml-icon {
+  color: var(--accent);
+}
+
+.update-banner__error {
+  flex-basis: 100%;
+  color: var(--fail);
+}
+
+/* Centred notice in the main pane: nothing open, not found, deleted, not on this device. */
+.notice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  width: 100%;
+  max-width: 440px;
+  margin: auto;
+  padding: var(--space-12) var(--space-6);
+}
+
+.notice__icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin-bottom: var(--space-2);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  color: var(--ink-2);
+}
+
+.notice__title {
+  margin: 0;
+  font: var(--type-title);
+  letter-spacing: -0.005em;
+  color: var(--ink-1);
+}
+
+.notice--empty .notice__title {
+  font: var(--type-heading);
+}
+
+.notice__text {
+  margin: 0;
+  font: var(--type-body);
+  color: var(--ink-2);
+}
+
+.notice__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+@media (max-width: 900px) {
+  /* The page scrolls as a whole on phones; the body still fills the screen. */
+  .sc-app {
+    min-height: 100vh;
+    min-height: 100dvh;
+  }
+
+  .sc-body {
+    flex: 1 0 auto;
+  }
+
+  /* Phones show one pane: the list on the documents route, the page everywhere else. */
+  .sc-body[data-view='list'] > .sc-side {
+    display: flex;
+    flex: 1;
+    border-bottom: 0;
+  }
+
+  .sc-body[data-view='list'] > .sc-main {
+    display: none;
+  }
+
+  .sc-body[data-view='page'] > .sc-side {
+    display: none;
+  }
+
+  .sc-top {
+    gap: 4px var(--space-3);
+  }
+
+  .sc-brand {
+    margin-right: 0;
+  }
+
+  .sc-nav {
+    scrollbar-width: none;
+  }
+
+  .notice {
+    margin: 0;
+    padding: var(--space-10) var(--space-4);
+  }
+}

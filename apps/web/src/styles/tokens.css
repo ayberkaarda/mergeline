@@ -1,48 +1,261 @@
-/* Design tokens. Dark is the default; light applies when the system prefers it. */
+/*
+ * Mergeline design tokens. Dark is the default theme; light applies with data-theme="light" on
+ * <html>, which src/theme.ts sets from the stored choice or the system preference.
+ * Colour, shadow, spacing, radius, layout, z-index, font, motion and type-role properties live
+ * here; component and screen styles only reference them.
+ */
+:root,
+[data-theme='dark'] {
+  --surface-0: #0d0f11;
+  --surface-1: #131619;
+  --surface-2: #191d21;
+  --surface-3: #21262b;
+  --scrim: rgba(5, 6, 8, 0.64);
+  --line-1: #22272c;
+  --line-2: #2d3339;
+  --line-control: #68727c;
+  --ink-1: #e9ebee;
+  --ink-2: #a7aeb6;
+  --ink-3: #868e97;
+  --ink-disabled: #50575f;
+  --accent: #c5ee5c;
+  --accent-fill: #c5ee5c;
+  --on-accent: #0d0f11;
+  --accent-soft: rgba(197, 238, 92, 0.11);
+  --ok: #45c98a;
+  --ok-soft: rgba(69, 201, 138, 0.14);
+  --wait: #e3ac4a;
+  --wait-soft: rgba(227, 172, 74, 0.14);
+  --fail: #f07070;
+  --fail-soft: rgba(240, 112, 112, 0.14);
+  --client-a: #6ea8ff;
+  --client-a-soft: rgba(110, 168, 255, 0.2);
+  --client-b: #f283b4;
+  --client-b-soft: rgba(242, 131, 180, 0.2);
+  --client-c: #a993f5;
+  --client-c-soft: rgba(169, 147, 245, 0.2);
+  --client-d: #56cfe0;
+  --client-d-soft: rgba(86, 207, 224, 0.2);
+  --on-client: #0d0f11;
+  --shadow-pop: 0 0 0 1px #2d3339, 0 8px 24px rgba(0, 0, 0, 0.5);
+  --shadow-dialog: 0 0 0 1px #2d3339, 0 24px 64px rgba(0, 0, 0, 0.6);
+  --shadow-flag: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+[data-theme='light'] {
+  --surface-0: #f4f5f6;
+  --surface-1: #ffffff;
+  --surface-2: #eef0f2;
+  --surface-3: #e4e7ea;
+  --scrim: rgba(18, 22, 26, 0.32);
+  --line-1: #e3e6e9;
+  --line-2: #d3d8dd;
+  --line-control: #7a828b;
+  --ink-1: #12161a;
+  --ink-2: #47505a;
+  --ink-3: #5b646e;
+  --ink-disabled: #a3aab1;
+  --accent: #466a00;
+  --accent-fill: #c2ea55;
+  --on-accent: #12161a;
+  --accent-soft: rgba(120, 170, 0, 0.14);
+  --ok: #136e47;
+  --ok-soft: rgba(19, 110, 71, 0.1);
+  --wait: #875605;
+  --wait-soft: rgba(135, 86, 5, 0.1);
+  --fail: #bd2f2f;
+  --fail-soft: rgba(189, 47, 47, 0.09);
+  --client-a: #2160c4;
+  --client-a-soft: rgba(33, 96, 196, 0.14);
+  --client-b: #b13069;
+  --client-b-soft: rgba(177, 48, 105, 0.14);
+  --client-c: #6549cc;
+  --client-c-soft: rgba(101, 73, 204, 0.14);
+  --client-d: #07707e;
+  --client-d-soft: rgba(7, 112, 126, 0.14);
+  --on-client: #ffffff;
+  --shadow-pop: 0 0 0 1px #d3d8dd, 0 8px 24px rgba(18, 22, 26, 0.12);
+  --shadow-dialog: 0 0 0 1px #d3d8dd, 0 24px 64px rgba(18, 22, 26, 0.18);
+  --shadow-flag: 0 1px 2px rgba(18, 22, 26, 0.2);
+}
 :root {
-  color-scheme: dark;
-
-  --font-sans: system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --font-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
-
-  --color-bg: #0f1114;
-  --color-surface: #161a1f;
-  --color-surface-raised: #1d2229;
-  --color-border: #2a3038;
-  --color-text: #e6e8eb;
-  --color-text-muted: #9aa3ad;
-  --color-accent: #7cc4ff;
-  --color-accent-contrast: #0b1520;
-  --color-danger: #ff7a7a;
-  --color-success: #7ee0a1;
-  --color-warning: #f2c46d;
-  --color-focus: #7cc4ff;
-
-  --radius-sm: 4px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --radius-xs: 3px;
+  --radius-sm: 6px;
   --radius-md: 8px;
-  --space-1: 0.25rem;
-  --space-2: 0.5rem;
-  --space-3: 0.75rem;
-  --space-4: 1rem;
-  --space-6: 1.5rem;
-  --space-8: 2rem;
-  --content-width: 46rem;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+  --size-control-sm: 28px;
+  --size-control-md: 32px;
+  --size-topbar: 48px;
+  --size-statusbar: 28px;
+  --size-sidebar: 280px;
+  --size-relay-lane: 176px;
+  --size-inspector: 360px;
+  --measure-doc: 680px;
+  --z-cursor: 10;
+  --z-sticky: 20;
+  --z-popover: 40;
+  --z-dialog: 60;
+  --font-sans: 'Instrument Sans Variable', 'Instrument Sans', 'Segoe UI', system-ui, sans-serif;
+  --font-mono:
+    'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Mono', ui-monospace, monospace;
+  --font-serif: 'Newsreader Variable', Newsreader, Georgia, 'Times New Roman', serif;
+  /* Motion: only where it explains a state change */
+  --dur-instant: 80ms; /* presence cursor glide, hover */
+  --dur-fast: 120ms; /* button press, toggle thumb, tab underline */
+  --dur-base: 180ms; /* cable cut/plug, badge state change, hash crossfade */
+  --dur-slow: 320ms; /* packet travelling through the relay lane, dialog enter */
+  --dur-trace: 900ms; /* new op-log row highlight decay, merged-run flash */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-linear: linear;
+  /* Type roles as font shorthands (one scale: 11 12 13 14 17 22 30) */
+  --type-title-lg: 600 30px/36px var(--font-sans);
+  --type-title: 600 22px/28px var(--font-sans);
+  --type-heading: 600 17px/24px var(--font-sans);
+  --type-body: 400 14px/20px var(--font-sans);
+  --type-body-strong: 600 14px/20px var(--font-sans);
+  --type-small: 400 13px/18px var(--font-sans);
+  --type-caption: 500 12px/16px var(--font-sans);
+  --type-label: 600 11px/14px var(--font-sans);
+  --type-mono: 400 13px/20px var(--font-mono);
+  --type-mono-sm: 400 12px/16px var(--font-mono);
+  --type-mono-xs: 500 11px/14px var(--font-mono);
+  --type-doc-title: 600 30px/38px var(--font-serif);
+  --type-doc-h2: 600 22px/30px var(--font-serif);
+  --type-doc-body: 400 17px/28px var(--font-serif);
 }
 
+:root {
+  color-scheme: dark;
+}
+[data-theme='light'] {
+  color-scheme: light;
+}
+
+/* Before the theme script runs, keep the page ground close to the system preference. */
 @media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-    --color-bg: #f7f8fa;
-    --color-surface: #ffffff;
-    --color-surface-raised: #eef1f4;
-    --color-border: #d5dae0;
-    --color-text: #14181d;
-    --color-text-muted: #5b6570;
-    --color-accent: #0b6bcb;
-    --color-accent-contrast: #ffffff;
-    --color-danger: #c62828;
-    --color-success: #1f7a45;
-    --color-warning: #8a5a00;
-    --color-focus: #0b6bcb;
+  html:not([data-theme]) {
+    background: #f4f5f6;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-instant: 0ms;
+    --dur-fast: 0ms;
+    --dur-base: 0ms;
+    --dur-slow: 0ms;
+    --dur-trace: 0ms;
+  }
+}
+
+/* Type role utility classes */
+.title-lg {
+  font-family: var(--font-sans);
+  font-size: 30px;
+  line-height: 36px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.title {
+  font-family: var(--font-sans);
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+.heading {
+  font-family: var(--font-sans);
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.body-strong {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.small {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.caption {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.label {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.mono {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.mono-sm {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.mono-xs {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.doc-title {
+  font-family: var(--font-serif);
+  font-size: 30px;
+  line-height: 38px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.doc-h2 {
+  font-family: var(--font-serif);
+  font-size: 22px;
+  line-height: 30px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.doc-body {
+  font-family: var(--font-serif);
+  font-size: 17px;
+  line-height: 28px;
+  font-weight: 400;
+  letter-spacing: 0;
 }

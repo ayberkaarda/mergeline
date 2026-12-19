@@ -11,7 +11,7 @@ test('creates, renames and deletes documents', async ({ page }) => {
   await title.fill('Trip notes');
   await title.press('Enter');
 
-  await page.getByRole('link', { name: '← Documents' }).click();
+  await page.getByRole('link', { name: 'Back to documents' }).click();
   const list = page.getByRole('list', { name: 'Documents' });
   await expect(list.getByRole('link', { name: /Trip notes/ })).toHaveAttribute('href', path);
 
@@ -60,7 +60,7 @@ test('opens a document id this device does not know yet', async ({ page }) => {
   await page.keyboard.type('Joined');
   await expect(saveStatus(page)).toHaveText('Saved');
 
-  await page.getByRole('link', { name: '← Documents' }).click();
+  await page.getByRole('link', { name: 'Back to documents' }).click();
   await expect(page.getByRole('link', { name: /Untitled/ })).toHaveAttribute(
     'href',
     '/d/shared-from-a-friend',

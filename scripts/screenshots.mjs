@@ -1,0 +1,185 @@
+#!/usr/bin/env node
+// Captures README screenshots of the web app (documents list and editor, desktop and phone, dark
+// and light) into docs/images/app. Runs headless Chromium against a production build.
+//
+//   node scripts/screenshots.mjs              build, serve on a free port, capture
+//   node scripts/screenshots.mjs --url URL    capture from a server that is already running
+import { spawn } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from '@playwright/test';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const outDir = join(root, 'docs', 'images', 'app');
+const PORT = 4179;
+
+const urlFlag = process.argv.indexOf('--url');
+const externalUrl = urlFlag > -1 ? process.argv[urlFlag + 1] : undefined;
+const baseURL = externalUrl ?? `http://127.0.0.1:${PORT}`;
+
+const THEMES = ['dark', 'light'];
+const DEVICES = [
+  { name: '', viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
+  { name: '-mobile', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true },
+];
+
+/** Sample documents, oldest first; the last one is opened in the editor shots. */
+const SAMPLE_TITLES = [
+  'Reading list',
+  'Garden layout',
+  'Reading group, week 6',
+  'Release checklist',
+  'Kitchen renovation plan',
+];
+
+function run(command, args, options = {}) {
+  return spawn(command, args, { cwd: root, shell: process.platform === 'win32', ...options });
+}
+
+async function waitForServer(url, timeoutMs = 60_000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      if ((await fetch(url)).ok) return;
+    } catch {
+      // Not up yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  throw new Error(`Server at ${url} did not start`);
+}
+
+async function build() {
+  await new Promise((resolve, reject) => {
+    const child = run('pnpm', ['--filter', '@mergeline/web', 'build'], { stdio: 'inherit' });
+    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`build: ${code}`))));
+  });
+}
+
+async function createDocument(page, title) {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'New document' }).click();
+  await page.waitForURL(/\/d\//);
+  const field = page.getByRole('textbox', { name: 'Document title' });
+  await field.fill(title);
+  await field.press('Enter');
+  await page.locator('.save-indicator', { hasText: /^Saved$/ }).waitFor();
+}
+
+async function writeKitchenPlan(page) {
+  const content = page.getByRole('textbox', { name: 'Document content' });
+  await content.click();
+  const type = (text) => page.keyboard.type(text);
+  const enter = () => page.keyboard.press('Enter');
+  await type(
+    'Fitters arrive on Monday the 14th. Everything below has to be decided before then; ' +
+      'anything still open on Friday gets the default.',
+  );
+  await enter();
+  await page.getByRole('button', { name: 'Heading 2' }).click();
+  await type('Decisions');
+  await enter();
+  await page.getByRole('button', { name: 'Bulleted list' }).click();
+  await type('Worktop: oak, oiled. Order it before the fitters arrive on the 14th.');
+  await enter();
+  await type('Tiles: matte, large format, grout in warm grey.');
+  await enter();
+  await type('Sink: single bowl, undermount.');
+  await enter();
+  await enter();
+  await page.getByRole('button', { name: 'Heading 2' }).click();
+  await type('Budget');
+  await enter();
+  await type(
+    'Labour is fixed at the quote. Materials carry a ten percent margin; the worktop is the ' +
+      'largest line, so it gets ordered first.',
+  );
+  await enter();
+  await page.getByRole('button', { name: 'Heading 2' }).click();
+  await type('Open questions');
+  await enter();
+  await page.getByRole('button', { name: 'Bulleted list' }).click();
+  await type('Do the cabinet doors come pre-drilled for the handles?');
+  await page.locator('.save-indicator', { hasText: /^Saved$/ }).waitFor();
+}
+
+async function settle(page) {
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForTimeout(250);
+}
+
+async function capture(browser, device) {
+  const context = await browser.newContext({
+    baseURL,
+    viewport: device.viewport,
+    deviceScaleFactor: device.deviceScaleFactor,
+    isMobile: device.isMobile ?? false,
+    hasTouch: device.isMobile ?? false,
+    reducedMotion: 'reduce',
+    serviceWorkers: 'block',
+  });
+  const page = await context.newPage();
+  for (const title of SAMPLE_TITLES) await createDocument(page, title);
+  await writeKitchenPlan(page);
+  const editorPath = new URL(page.url()).pathname;
+
+  const files = [];
+  for (const theme of THEMES) {
+    await page.evaluate((value) => localStorage.setItem('mergeline:theme', value), theme);
+
+    await page.goto('/');
+    await settle(page);
+    const listFile = join(outDir, `documents${device.name}-${theme}.png`);
+    await page.screenshot({ path: listFile });
+    files.push(listFile);
+
+    await page.goto(editorPath);
+    await page.getByRole('textbox', { name: 'Document content' }).waitFor();
+    await page.evaluate(
+      () => document.activeElement instanceof HTMLElement && document.activeElement.blur(),
+    );
+    await settle(page);
+    const editorFile = join(outDir, `editor${device.name}-${theme}.png`);
+    await page.screenshot({ path: editorFile, fullPage: device.isMobile ?? false });
+    files.push(editorFile);
+  }
+  await context.close();
+  return files;
+}
+
+async function main() {
+  mkdirSync(outDir, { recursive: true });
+  let server;
+  if (!externalUrl) {
+    await build();
+    server = run('pnpm', [
+      '--filter',
+      '@mergeline/web',
+      'preview',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      String(PORT),
+    ]);
+    await waitForServer(baseURL);
+  }
+  const browser = await chromium.launch({ headless: true });
+  try {
+    for (const device of DEVICES) {
+      for (const file of await capture(browser, device)) console.log(file);
+    }
+  } finally {
+    await browser.close();
+    if (server) {
+      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(server.pid), '/t', '/f']);
+      else server.kill();
+    }
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

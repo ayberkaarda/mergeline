@@ -8,11 +8,12 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { Link } from '../components/Link';
 import { SaveIndicator } from '../components/SaveIndicator';
-import { SyncIndicator } from '../components/SyncIndicator';
+import { SyncStatus } from '../components/SyncStatus';
 import { useDocumentMeta, useOpenDocument, useSaveState } from '../hooks';
 import { registerPendingWork } from '../pendingWork';
 import { describeError, useStore } from '../storeContext';
 import { useSync } from '../sync/useSync';
+import { Icon, LockBadge } from '../ui';
 
 /** Delay before content edits bump the document's "updated" time in the list. */
 const TOUCH_DELAY_MS = 1000;
@@ -35,12 +36,16 @@ export function EditorPage({ id }: { readonly id: string }) {
 
   if (deleted) {
     return (
-      <section className="editor-page editor-page--deleted" role="alert">
-        <h1 className="editor-page__notice-title">Document deleted</h1>
-        <p>This document was deleted, possibly in another tab. Editing has stopped.</p>
-        <Link to="/" className="button">
-          Back to documents
-        </Link>
+      <section className="notice editor-page editor-page--deleted" role="alert">
+        <h1 className="notice__title editor-page__notice-title">Document deleted</h1>
+        <p className="notice__text">
+          This document was deleted, possibly in another tab. Editing has stopped.
+        </p>
+        <div className="notice__actions">
+          <Link to="/" className="button">
+            Back to documents
+          </Link>
+        </div>
       </section>
     );
   }
@@ -80,10 +85,12 @@ function JoinDocument({ id }: { readonly id: string }) {
   };
 
   return (
-    <section className="editor-page editor-page--join">
-      <h1 className="editor-page__notice-title">Not on this device yet</h1>
-      <p>This document is not stored here. Open it to start a local copy.</p>
-      <div className="editor-page__notice-actions">
+    <section className="notice editor-page editor-page--join">
+      <h1 className="notice__title editor-page__notice-title">Not on this device yet</h1>
+      <p className="notice__text">
+        This document is not stored here. Open it to start a local copy.
+      </p>
+      <div className="notice__actions editor-page__notice-actions">
         <button type="button" className="button button--primary" disabled={busy} onClick={join}>
           Open document
         </button>
@@ -111,7 +118,7 @@ function OpenDocument({
   const opened = useOpenDocument(store, meta.id);
   const doc = opened.status === 'ready' ? opened.value : undefined;
   const contentState = useSaveState(doc);
-  const sync = useSync(doc);
+  const sync = useSync(doc, store);
   const [titleDirty, setTitleDirty] = useState(false);
 
   useTouchOnSave(doc, meta.id);
@@ -126,28 +133,44 @@ function OpenDocument({
 
   return (
     <article className="editor-page">
-      <header className="editor-page__header">
-        <Link to="/" className="editor-page__back">
-          ← Documents
-        </Link>
-        <TitleField meta={meta} onDirtyChange={setTitleDirty} />
+      <header className="sc-doctools editor-page__header">
+        <nav className="sc-crumb editor-page__crumb" aria-label="Breadcrumb">
+          <Link to="/" className="editor-page__back" aria-label="Back to documents">
+            Documents
+          </Link>
+          <Icon name="chevronRight" size="sm" />
+          <b aria-current="page">{meta.title}</b>
+        </nav>
+        <span className="sc-spacer" />
         <div className="editor-page__status">
-          <SaveIndicator state={saveState} onRetry={doc ? () => doc.retrySave() : undefined} />
-          <SyncIndicator status={sync.status} peers={sync.peers} />
+          <SyncStatus state={sync.state} queued={sync.queued} peers={sync.peers} />
+          <LockBadge state="off" />
         </div>
       </header>
-      {opened.status === 'loading' && <p className="app-status">Opening document…</p>}
-      {opened.status === 'error' && (
-        <div className="editor-page__load-error" role="alert">
-          <p className="app-status app-status--error">
-            Cannot read this document from local storage: {opened.message}
-          </p>
-          <button type="button" className="button" onClick={onRetry}>
-            Try again
-          </button>
+      <div className="sc-editor editor-page__scroll">
+        <div className="sc-page editor-page__page">
+          <TitleField meta={meta} onDirtyChange={setTitleDirty} />
+          {opened.status === 'loading' && <p className="app-status">Opening document…</p>}
+          {opened.status === 'error' && (
+            <div className="editor-page__load-error" role="alert">
+              <p className="app-status app-status--error">
+                Cannot read this document from local storage: {opened.message}
+              </p>
+              <button type="button" className="button" onClick={onRetry}>
+                Try again
+              </button>
+            </div>
+          )}
+          {doc && <DocumentEditor document={doc} className="editor-page__editor" autoFocus />}
         </div>
-      )}
-      {doc && <DocumentEditor document={doc} className="editor-page__editor" autoFocus />}
+      </div>
+      <footer className="sc-statusbar editor-page__statusbar">
+        <SaveIndicator state={saveState} onRetry={doc ? () => doc.retrySave() : undefined} />
+        <span className="sc-spacer" />
+        <span className="ml-mono" title={`Document id ${meta.id}`}>
+          doc {meta.id.slice(0, 8)}
+        </span>
+      </footer>
     </article>
   );
 }
@@ -242,8 +265,9 @@ function TitleField({
   return (
     <div className="editor-page__title">
       <input
-        className="input editor-page__title-input"
+        className="editor-page__title-input"
         aria-label="Document title"
+        placeholder="Untitled"
         value={draft}
         maxLength={MAX_TITLE_LENGTH}
         onChange={(event) => change(event.target.value)}
