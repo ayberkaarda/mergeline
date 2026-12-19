@@ -2,7 +2,23 @@ import { useLayoutEffect, useRef } from 'react';
 import { ClientChip, cx, Icon, StatusPill } from '../ui';
 import { useReducedMotion } from './hooks';
 import type { Slot } from './scenarios';
-import type { CableState, LabSnapshot, Packet, ReplicaSnapshot } from './session';
+import type { Packet } from './packets';
+import type { CableState } from './session';
+
+/** What the relay lane reads about a client, on either engine. */
+interface ReplicaSnapshot {
+  readonly replica: { readonly slot: Slot; readonly name: string; readonly letter: string };
+  readonly cable: CableState;
+  readonly pending: number;
+}
+
+/** What the relay lane reads about the lab, on either engine. */
+interface LabSnapshot {
+  readonly room: string;
+  readonly replicas: readonly ReplicaSnapshot[];
+  readonly packets: readonly Packet[];
+  readonly logSize: number;
+}
 
 /** Frames shorter than this are not drawn travelling: there is nothing to see. */
 const MIN_VISIBLE_TRAVEL_MS = 40;

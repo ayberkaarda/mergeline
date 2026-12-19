@@ -1,10 +1,11 @@
 import { DocumentEditor, MemoryDocument } from '@mergeline/editor';
-import { useEffect, useId, useMemo, useState } from 'react';
+import type { LinkStats, SyncStatus } from '@mergeline/sync';
+import { type ReactNode, useEffect, useId, useMemo, useState } from 'react';
 import { CaretRenderer } from '../presence/carets';
-import { ClientPaneHeader, cx, Icon, type NetworkConditions } from '../ui';
+import { ClientPaneHeader, type ClientSlot, cx, Icon, type NetworkConditions } from '../ui';
 import { useNow } from './hooks';
 import type { NetworkSettings } from './scenarios';
-import type { LabSession, ReplicaSnapshot } from './session';
+import type { CableState, LabSession, ReplicaSnapshot } from './session';
 
 export interface ClientPaneProps {
   readonly session: LabSession;
@@ -26,10 +27,7 @@ const plural = (count: number, word: string) => `${count} ${word}${count === 1 ?
 
 /** One simulated client: its identity and network, its own editor and its sync state. */
 export function ClientPane({ session, snapshot, compact }: ClientPaneProps) {
-  const { replica, cable, network, pending, reconnectAt, vector, stats, status } = snapshot;
-  const [networkOpen, setNetworkOpen] = useState(false);
-  const networkId = useId();
-  const now = useNow(cable === 'reconnecting' && reconnectAt !== undefined);
+  const { replica } = snapshot;
 
   // The same carets as the app's editor, in the lab clients' colours and names.
   const carets = useMemo(() => new CaretRenderer(replica.provider.awareness), [replica]);
@@ -49,6 +47,56 @@ export function ClientPane({ session, snapshot, compact }: ClientPaneProps) {
       }),
     [replica, session, carets],
   );
+
+  return (
+    <PaneShell
+      snapshot={snapshot}
+      compact={compact}
+      onCableChange={(connected) => session.setConnected(replica.slot, connected)}
+      onNetworkChange={(change) => session.setNetwork(replica.slot, change)}
+    >
+      <DocumentEditor document={document} toolbar={false} label={`${replica.name} document`} />
+    </PaneShell>
+  );
+}
+
+/** What a pane shows about its client, on either engine. */
+export interface PaneSnapshot {
+  readonly replica: {
+    readonly slot: ClientSlot;
+    readonly name: string;
+    readonly clientId: number;
+  };
+  readonly cable: CableState;
+  readonly status: SyncStatus;
+  readonly pending: number;
+  readonly reconnectAt: number | undefined;
+  readonly network: NetworkSettings;
+  readonly vector: readonly { readonly label: string; readonly clock: number }[];
+  readonly stats: Readonly<LinkStats>;
+}
+
+export interface PaneShellProps {
+  readonly snapshot: PaneSnapshot;
+  readonly compact: boolean;
+  readonly onCableChange: (connected: boolean) => void;
+  readonly onNetworkChange: (change: Partial<NetworkSettings>) => void;
+  /** The client's document. */
+  readonly children: ReactNode;
+}
+
+/** A client pane around its document: header with cable and network, footer with sync state. */
+export function PaneShell({
+  snapshot,
+  compact,
+  onCableChange,
+  onNetworkChange,
+  children,
+}: PaneShellProps) {
+  const { replica, cable, network, pending, reconnectAt, vector, stats, status } = snapshot;
+  const [networkOpen, setNetworkOpen] = useState(false);
+  const networkId = useId();
+  const now = useNow(cable === 'reconnecting' && reconnectAt !== undefined);
 
   const cableMeta =
     cable === 'online'
@@ -89,9 +137,9 @@ export function ClientPane({ session, snapshot, compact }: ClientPaneProps) {
         cable={cable}
         cableMeta={cableMeta}
         plugged={cable !== 'offline'}
-        onCableChange={(connected) => session.setConnected(replica.slot, connected)}
+        onCableChange={onCableChange}
         network={conditions}
-        onNetworkChange={(change) => session.setNetwork(replica.slot, definedFields(change))}
+        onNetworkChange={(change) => onNetworkChange(definedFields(change))}
         compact={compact}
         networkOpen={networkOpen}
         networkId={networkId}
@@ -111,9 +159,7 @@ export function ClientPane({ session, snapshot, compact }: ClientPaneProps) {
           ) : undefined
         }
       />
-      <div className="ml-pane__body lab-pane__body">
-        <DocumentEditor document={document} toolbar={false} label={`${replica.name} document`} />
-      </div>
+      <div className="ml-pane__body lab-pane__body">{children}</div>
       <footer className="ml-pane__foot lab-pane__foot">
         <span className="lab-pane__sv" title="State vector: operations seen from each client">
           SV {'{'}
