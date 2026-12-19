@@ -1,11 +1,11 @@
 # Status
 
-| Field          | Value                           |
-| -------------- | ------------------------------- |
-| Current phase  | P4 — Inspector                  |
-| Open PR        | P4 inspector (`feat/inspector`) |
-| Last CI result | Green on `main`                 |
-| Next step      | M3 — Presence                   |
+| Field          | Value                                                                    |
+| -------------- | ------------------------------------------------------------------------ |
+| Current phase  | Optional modules                                                         |
+| Open PR        | M3 presence (`feat/presence`)                                            |
+| Last CI result | Green on `main`                                                          |
+| Next step      | OT vs CRDT page, engine toggle and benchmark page, end-to-end encryption |
 
 ## Phases
 
