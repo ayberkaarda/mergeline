@@ -18,7 +18,11 @@ export interface EngineResult {
   readonly stateBytes: number;
   /** Sum of the per-edit updates. */
   readonly updateBytes: number;
-  /** Growth after one replay: WebAssembly linear memory and JavaScript heap. Absent in browsers. */
+  /**
+   * Growth after one replay, absent in browsers. The two parts are measured differently:
+   * `wasmBytes` is the growth of WebAssembly linear memory, which only grows (a high-water mark);
+   * `heapBytes` is the JavaScript heap after a forced garbage collection.
+   */
   readonly memory?: { readonly wasmBytes: number; readonly heapBytes: number } | undefined;
   /** Cumulative local replay time of the median run. */
   readonly curve: readonly CurvePoint[];
@@ -158,15 +162,27 @@ export function median(values: readonly number[]): number {
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
 }
 
-/** Operations per second of the median run. */
-export const opsPerSecond = (ops: number, times: readonly number[]): number => {
-  const ms = median(times);
-  return ms > 0 ? ops / (ms / 1000) : 0;
-};
-
 /** Bytes of memory an engine grew by, when measured. */
 export const memoryBytes = (result: EngineResult): number | undefined =>
   result.memory ? result.memory.wasmBytes + result.memory.heapBytes : undefined;
+
+/** A median run that lasted fewer steps of its clock than this is not turned into a rate. */
+export const MIN_TIMER_STEPS = 20;
+
+/**
+ * Operations per second of the median run, or undefined when that run was too short to time:
+ * it took no measurable time, or fewer than {@link MIN_TIMER_STEPS} steps of a clock whose
+ * smallest step is `resolutionMs`.
+ */
+export function opsPerSecond(
+  ops: number,
+  times: readonly number[],
+  resolutionMs = 0,
+): number | undefined {
+  const ms = median(times);
+  if (!(ms > 0) || ms < MIN_TIMER_STEPS * resolutionMs) return undefined;
+  return ops / (ms / 1000);
+}
 
 /** How Mergeline compares with Yjs on one measure, in words: `8.1× faster`, `34 % less`. */
 export function comparison(

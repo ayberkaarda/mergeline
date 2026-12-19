@@ -10,6 +10,7 @@ import {
   kib,
   median,
   memoryBytes,
+  MIN_TIMER_STEPS,
   mib,
   ms,
   opsPerSecond,
@@ -184,14 +185,16 @@ interface MetricCardProps {
   readonly better: 'higher' | 'lower';
   readonly unit: string;
   readonly format: (value: number) => string;
-  readonly mergeline: number;
-  readonly yjs: number;
+  /** Undefined when the value could not be measured; the card then says so instead. */
+  readonly mergeline: number | undefined;
+  readonly yjs: number | undefined;
   readonly words: { readonly more: string; readonly less: string };
   readonly note: string;
 }
 
 function MetricCard({ title, better, unit, format, mergeline, yjs, words, note }: MetricCardProps) {
   const id = useId();
+  const measured = mergeline !== undefined && yjs !== undefined;
   return (
     <section className="sc-card bench-metric" aria-labelledby={id}>
       <div className="bench-metric__head">
@@ -201,13 +204,25 @@ function MetricCard({ title, better, unit, format, mergeline, yjs, words, note }
         <span className="bench-metric__better">{better} is better</span>
       </div>
       <div className="sc-metric__val">
-        <span className="sc-metric__num">{format(mergeline)}</span>
+        <span className="sc-metric__num">{mergeline === undefined ? '–' : format(mergeline)}</span>
         <span className="sc-metric__unit">{unit} · Mergeline</span>
       </div>
-      <Bars mergeline={mergeline} yjs={yjs} format={format} />
-      <p className="sc-verdict">
-        {comparison(mergeline, yjs, better, words)} <span>{note}</span>
-      </p>
+      {measured ? (
+        <>
+          <Bars mergeline={mergeline} yjs={yjs} format={format} />
+          <p className="sc-verdict">
+            {comparison(mergeline, yjs, better, words)} <span>{note}</span>
+          </p>
+        </>
+      ) : (
+        <p className="sc-verdict">
+          Too short to time{' '}
+          <span>
+            the median run took fewer than {MIN_TIMER_STEPS} steps of this browser’s clock, so no
+            rate is shown
+          </span>
+        </p>
+      )}
     </section>
   );
 }
@@ -217,12 +232,15 @@ function ThroughputCard({
   ops,
   mergeline,
   yjs,
+  resolutionMs = 0,
   note,
 }: {
   readonly title: string;
   readonly ops: number;
   readonly mergeline: readonly number[];
   readonly yjs: readonly number[];
+  /** Smallest step of the clock that timed the runs. */
+  readonly resolutionMs?: number;
   readonly note: string;
 }) {
   return (
@@ -231,8 +249,8 @@ function ThroughputCard({
       better="higher"
       unit="ops/s"
       format={compact}
-      mergeline={opsPerSecond(ops, mergeline)}
-      yjs={opsPerSecond(ops, yjs)}
+      mergeline={opsPerSecond(ops, mergeline, resolutionMs)}
+      yjs={opsPerSecond(ops, yjs, resolutionMs)}
       words={{ more: 'faster', less: 'slower' }}
       note={note}
     />
@@ -358,15 +376,13 @@ function AllMeasurements({
   readonly yjs: EngineResult;
 }) {
   const id = useId();
+  const rate = (times: readonly number[]) => {
+    const value = opsPerSecond(ops, times);
+    return value === undefined ? 'too short to time' : count(Math.round(value));
+  };
   const rows: [string, (result: EngineResult) => string][] = [
-    [
-      'Local edits, ops/s (median)',
-      (result) => count(Math.round(opsPerSecond(ops, result.localMs))),
-    ],
-    [
-      'Remote updates applied, ops/s (median)',
-      (result) => count(Math.round(opsPerSecond(ops, result.remoteMs))),
-    ],
+    ['Local edits, ops/s (median)', (result) => rate(result.localMs)],
+    ['Remote updates applied, ops/s (median)', (result) => rate(result.remoteMs)],
     ['Load whole state, ms (median)', (result) => ms(median(result.loadMs))],
     ['Encoded state, KiB', (result) => kib(result.stateBytes)],
     ['Sum of per-edit updates, KiB', (result) => kib(result.updateBytes)],
@@ -416,6 +432,8 @@ type LiveState =
       readonly engine: 'mergeline' | 'yjs' | undefined;
       readonly run: number;
       readonly runs: number;
+      readonly done: number;
+      readonly total: number;
     }
   | { readonly kind: 'done'; readonly result: LiveRun }
   | { readonly kind: 'error'; readonly message: string };
@@ -434,7 +452,14 @@ function useLiveRun() {
       name: 'benchmark',
     });
     worker.current = next;
-    setState({ kind: 'running', engine: undefined, run: 0, runs: LIVE_RUNS });
+    setState({
+      kind: 'running',
+      engine: undefined,
+      run: 0,
+      runs: LIVE_RUNS,
+      done: 0,
+      total: 2 * LIVE_RUNS,
+    });
     const finish = (final: LiveState) => {
       setState(final);
       next.terminate();
@@ -443,13 +468,18 @@ function useLiveRun() {
     next.onmessage = (event: MessageEvent<BenchResponse>) => {
       const message = event.data;
       if (message.type === 'progress') {
-        setState({ kind: 'running', engine: message.engine, run: message.run, runs: message.runs });
+        const { engine, run, runs, done, total } = message;
+        setState({ kind: 'running', engine, run, runs, done, total });
       } else if (message.type === 'done') {
         try {
           // The page reads the worker's numbers with the same checks as the published ones.
           const { result } = message;
           parseEngine(result.mergeline, 'mergeline');
           parseEngine(result.yjs, 'yjs');
+          const resolution = result.timerResolutionMs;
+          if (!Number.isFinite(resolution) || resolution < 0) {
+            throw new Error('Benchmark results: timerResolutionMs should be a non-negative number');
+          }
           finish({ kind: 'done', result });
         } catch (error) {
           finish({ kind: 'error', message: String(error) });
@@ -495,10 +525,7 @@ function LiveSection({
   );
   const engineLabel = (engine: 'mergeline' | 'yjs' | undefined) =>
     engine ? ENGINE_NAMES[engine] : 'Loading';
-  const progress =
-    state.kind === 'running'
-      ? ((state.engine === 'yjs' ? state.runs : 0) + state.run) / (2 * state.runs)
-      : 0;
+  const progress = state.kind === 'running' ? state.done / state.total : 0;
   return (
     <section
       className="bench-live"
@@ -516,9 +543,9 @@ function LiveSection({
       </div>
       <p className="bench-live__intro">
         A smaller synthetic trace ({count(LIVE_OPS)} edits, {LIVE_RUNS} runs per engine after one
-        warm-up run) replayed in a Web Worker against both engines, here and now. These numbers
-        belong to this browser and are kept apart from the published run. Memory is not measured
-        here: browsers do not report a comparable heap figure.
+        warm-up run, the engines taking turns in alternating order) replayed in a Web Worker against
+        both engines, here and now. These numbers belong to this browser and are kept apart from the
+        published run. Memory is not measured here: browsers do not report a comparable heap figure.
       </p>
       {state.kind === 'idle' &&
         (crdtIncluded ? (
@@ -554,6 +581,7 @@ function LiveSection({
               ops={done.ops}
               mergeline={done.mergeline.localMs}
               yjs={done.yjs.localMs}
+              resolutionMs={done.timerResolutionMs}
               note={`median of ${done.runs} runs in this browser`}
             />
             <ThroughputCard
@@ -561,6 +589,7 @@ function LiveSection({
               ops={done.ops}
               mergeline={done.mergeline.remoteMs}
               yjs={done.yjs.remoteMs}
+              resolutionMs={done.timerResolutionMs}
               note="per-edit updates applied to a second replica"
             />
             <SizeCard mergeline={done.mergeline} yjs={done.yjs} />

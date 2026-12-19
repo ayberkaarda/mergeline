@@ -88,6 +88,13 @@ describe('derived numbers', () => {
     expect(opsPerSecond(1000, [500, 250, 1000])).toBe(2000);
   });
 
+  it('gives no rate for a run too short for the clock that timed it', () => {
+    expect(opsPerSecond(1000, [0, 0, 0])).toBeUndefined();
+    // 1 ms runs on a clock with 0.1 ms steps: ten steps, too few.
+    expect(opsPerSecond(1000, [1, 1, 1], 0.1)).toBeUndefined();
+    expect(opsPerSecond(1000, [2, 2, 2], 0.1)).toBe(500_000);
+  });
+
   it('says how Mergeline compares in words', () => {
     const speed = { more: 'faster', less: 'slower' };
     const memory = { more: 'more memory', less: 'less memory' };
