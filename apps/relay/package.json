@@ -12,8 +12,10 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@mergeline/sync": "workspace:*",
     "pg": "^8.23.1",
-    "ws": "^8.23.3"
+    "ws": "^8.23.3",
+    "yjs": "^13.6.33"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

@@ -1,9 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { RoomHost, type HostLogger, type RoomHostOptions } from '@mergeline/sync/server';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
+import { DOC_ID_PATTERN, isOriginAllowed, issueRoomToken, verifyRoomToken } from './auth.js';
 import type { Storage } from './storage/index.js';
 
-const ROOM_PATH = /^\/rooms\/([A-Za-z0-9_-]{1,128})$/;
+const ROOM_PATH = /^\/rooms\/([^/]+)$/;
+const MAX_TOKEN_REQUEST_BYTES = 4 * 1024;
 
 export interface RelayServer {
   /** Starts listening and resolves with the bound port. */
@@ -11,27 +15,59 @@ export interface RelayServer {
   close(): Promise<void>;
 }
 
+export type RoomTuning = Partial<
+  Pick<RoomHostOptions, 'helloTimeoutMs' | 'idleRoomMs' | 'compactAfterUpdates'>
+>;
+
 export interface RelayServerOptions {
   storage: Storage;
-  /** Largest accepted WebSocket message, in bytes. */
+  /** HMAC secret for room tokens. */
+  tokenSecret: string;
+  tokenTtlSeconds?: number;
+  /** Browser origins allowed to open rooms and request tokens; `*` allows any. */
+  allowedOrigins?: readonly string[];
+  /** Largest accepted WebSocket frame, in bytes. Larger messages arrive as protocol chunks. */
   maxPayloadBytes?: number;
+  /** Largest protocol message after reassembling chunks, in bytes. */
+  maxMessageBytes?: number;
   /**
    * Outbound bytes a peer may have queued before it is considered too slow and disconnected.
    * Bounds relay memory when a receiver stops reading.
    */
   maxBufferedBytes?: number;
+  rooms?: RoomTuning;
+  logger?: HostLogger;
 }
 
 /**
- * HTTP + WebSocket relay. Clients connect to `/rooms/:roomId`; every frame a client sends is
- * forwarded to the other members of the same room. The sync protocol replaces this echo later.
+ * HTTP + WebSocket relay.
+ *
+ * - `GET /healthz` reports liveness and storage health.
+ * - `POST /token` issues a room token for `{ "docId": "..." }` (demo-grade: anyone on an allowed
+ *   origin gets one).
+ * - `WS /rooms/:docId` speaks the binary sync protocol (docs/protocol.md) through a
+ *   {@link RoomHost}; the room token travels in the Hello message, not in the URL.
  */
 export function createRelayServer({
   storage,
+  tokenSecret,
+  tokenTtlSeconds = 3600,
+  allowedOrigins = [],
   maxPayloadBytes = 1024 * 1024,
+  maxMessageBytes = 32 * 1024 * 1024,
   maxBufferedBytes = 8 * 1024 * 1024,
+  rooms = {},
+  logger = () => undefined,
 }: RelayServerOptions): RelayServer {
-  const rooms = new Map<string, Set<WebSocket>>();
+  const host = new RoomHost({
+    log: storage,
+    authorize: (docId, token) => verifyRoomToken(tokenSecret, token, docId),
+    // Leave room for the chunk header so every frame we send fits the client's limit too.
+    maxFrameBytes: Math.min(256 * 1024, maxPayloadBytes),
+    maxMessageBytes,
+    logger,
+    ...rooms,
+  });
   const http = createServer((req, res) => void handleHttp(req, res));
   const wss = new WebSocketServer({ noServer: true, maxPayload: maxPayloadBytes });
 
@@ -47,7 +83,7 @@ export function createRelayServer({
         sendJson(res, 200, {
           status: 'ok',
           storage: storage.kind,
-          rooms: rooms.size,
+          rooms: host.roomCount,
           clients: wss.clients.size,
         });
       } catch {
@@ -55,7 +91,56 @@ export function createRelayServer({
       }
       return;
     }
+    if (path === '/token') {
+      await handleToken(req, res);
+      return;
+    }
     sendJson(res, 404, { error: 'not_found' });
+  }
+
+  async function handleToken(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const origin = req.headers.origin;
+    if (!isOriginAllowed(origin, allowedOrigins)) {
+      sendJson(res, 403, { error: 'origin_not_allowed' });
+      return;
+    }
+    const cors: Record<string, string> = origin
+      ? { 'access-control-allow-origin': origin, vary: 'Origin' }
+      : {};
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        ...cors,
+        'access-control-allow-methods': 'POST',
+        'access-control-allow-headers': 'content-type',
+        'access-control-max-age': '600',
+      });
+      res.end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'method_not_allowed' }, cors);
+      return;
+    }
+    const raw = await readBody(req, MAX_TOKEN_REQUEST_BYTES);
+    if (raw === undefined) {
+      // Stop reading an oversized body: answer and drop the connection.
+      res.shouldKeepAlive = false;
+      sendJson(res, 413, { error: 'too_large' }, cors);
+      return;
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      sendJson(res, 400, { error: 'bad_request' }, cors);
+      return;
+    }
+    const docId = (body as { docId?: unknown } | null)?.docId;
+    if (typeof docId !== 'string' || !DOC_ID_PATTERN.test(docId)) {
+      sendJson(res, 400, { error: 'invalid_doc_id' }, cors);
+      return;
+    }
+    sendJson(res, 200, issueRoomToken(tokenSecret, docId, tokenTtlSeconds), cors);
   }
 
   http.on('upgrade', (req, socket, head) => {
@@ -65,62 +150,98 @@ export function createRelayServer({
       socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       return;
     }
-    const roomId = ROOM_PATH.exec(path)?.[1];
-    if (!roomId) {
+    const docId = ROOM_PATH.exec(path)?.[1];
+    if (!docId || !DOC_ID_PATTERN.test(docId)) {
       socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => joinRoom(roomId, ws));
+    if (!isOriginAllowed(req.headers.origin, allowedOrigins)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => attach(docId, ws));
   });
 
-  function joinRoom(roomId: string, ws: WebSocket): void {
-    let members = rooms.get(roomId);
-    if (!members) {
-      members = new Set();
-      rooms.set(roomId, members);
-    }
-    members.add(ws);
-    ws.send(JSON.stringify({ type: 'joined', room: roomId, peers: members.size - 1 }));
+  function attach(docId: string, ws: WebSocket): void {
+    const peer = host.accept(
+      docId,
+      {
+        send(frame) {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          if (ws.bufferedAmount > maxBufferedBytes) {
+            ws.terminate();
+            return;
+          }
+          ws.send(frame);
+        },
+        close(code, reason) {
+          ws.close(code, reason);
+        },
+      },
+      randomUUID(),
+    );
 
     // Protocol violations (oversized or malformed frames) and socket failures surface here. ws
     // already closes the connection itself (with 1009, 1007, ...); the listener only keeps the
     // error from becoming an uncaught exception that would take the whole relay down.
     ws.on('error', () => undefined);
-
     ws.on('message', (data: RawData, isBinary: boolean) => {
-      for (const peer of members) {
-        if (peer === ws || peer.readyState !== WebSocket.OPEN) continue;
-        if (peer.bufferedAmount > maxBufferedBytes) {
-          peer.terminate();
-          continue;
-        }
-        peer.send(data, { binary: isBinary });
+      if (!isBinary) {
+        ws.close(1003, 'binary frames only');
+        return;
       }
+      peer.receive(toBytes(data));
     });
-    ws.on('close', () => {
-      members.delete(ws);
-      if (members.size === 0) rooms.delete(roomId);
-    });
+    ws.on('close', () => peer.closed());
   }
 
   return {
-    listen(port, host) {
+    listen(port, hostname) {
       return new Promise((resolve, reject) => {
         http.once('error', reject);
-        http.listen(port, host, () => {
+        http.listen(port, hostname, () => {
           http.off('error', reject);
           resolve((http.address() as AddressInfo).port);
         });
       });
     },
-    close() {
+    async close() {
+      await host.close();
       for (const client of wss.clients) client.terminate();
-      return new Promise((resolve, reject) => {
+      await new Promise<void>((resolve, reject) => {
         wss.close();
         http.close((error) => (error ? reject(error) : resolve()));
+        http.closeAllConnections();
       });
     },
   };
+}
+
+function toBytes(data: RawData): Uint8Array {
+  if (Array.isArray(data)) return Buffer.concat(data);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  return data;
+}
+
+/** Reads a request body as text, or resolves `undefined` once it exceeds `limit` bytes. */
+function readBody(req: IncomingMessage, limit: number): Promise<string | undefined> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    const onData = (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        req.off('data', onData);
+        req.pause();
+        resolve(undefined);
+        return;
+      }
+      chunks.push(chunk);
+    };
+    req.on('data', onData);
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
 }
 
 /** Returns the request's path, or `undefined` when the request target is not a valid URL. */
@@ -132,7 +253,16 @@ function requestPath(req: IncomingMessage): string | undefined {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): void {
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'cache-control': 'no-store',
+    ...headers,
+  });
   res.end(JSON.stringify(body));
 }
