@@ -10,17 +10,21 @@ rustc 1.99.1 (release profile, LTO); wasm-bindgen 0.2.130; Yjs 13.6.33.
 
 | Trace           | Implementation        |     Ops | Local ops/s | Remote ops/s | Load state | Encoded state | Sum of per-op updates |                       Memory |
 | --------------- | --------------------- | ------: | ----------: | -----------: | ---------: | ------------: | --------------------: | ---------------------------: |
-| synthetic       | mergeline-crdt (Wasm) | 100,000 |   1,288,115 |    2,406,889 |     9.0 ms |     371.5 KiB |           1,541.7 KiB |  6.4 MiB linear + 0.1 MiB JS |
-| synthetic       | Yjs                   | 100,000 |     153,285 |      169,687 |    12.7 ms |     242.7 KiB |           1,540.7 KiB |                   5.7 MiB JS |
-| automerge-paper | mergeline-crdt (Wasm) | 259,778 |   1,446,282 |    2,507,807 |     7.4 ms |     266.6 KiB |           3,655.6 KiB | 12.4 MiB linear + 0.1 MiB JS |
-| automerge-paper | Yjs                   | 259,778 |     154,170 |      164,517 |     9.8 ms |     218.2 KiB |           3,739.1 KiB |                   3.7 MiB JS |
+| synthetic       | mergeline-crdt (Wasm) | 100,000 |   1,419,499 |    1,886,365 |    12.2 ms |     371.5 KiB |           1,541.7 KiB |  6.4 MiB linear + 0.1 MiB JS |
+| synthetic       | Yjs                   | 100,000 |     175,890 |      266,513 |    10.7 ms |     242.7 KiB |           1,540.7 KiB |                   5.7 MiB JS |
+| automerge-paper | mergeline-crdt (Wasm) | 259,778 |   1,514,775 |    1,969,671 |     9.5 ms |     266.6 KiB |           3,655.6 KiB | 12.4 MiB linear + 0.1 MiB JS |
+| automerge-paper | Yjs                   | 259,778 |     159,226 |      231,748 |     4.9 ms |     218.2 KiB |           3,739.1 KiB |                   3.7 MiB JS |
 
 ## What is measured
 
 - **Local ops/s**: replaying every patch of the trace into one replica. Each edit produces an
-  encoded update, as it would in a synced editor (Yjs has an `update` listener attached, which
-  makes it encode one update per transaction).
-- **Remote ops/s**: applying every per-edit update, in order, to a second replica.
+  encoded update, as it would in a synced editor: the Wasm document returns one from every edit,
+  and the Yjs document has an `update` listener attached, which makes it encode one update per
+  transaction.
+- **Remote ops/s**: applying every per-edit update, in order, to a second replica. Receivers only
+  integrate: the Yjs receiver has no listener and the Wasm receiver uses `applyUpdateQuiet`, so
+  neither re-encodes what it accepted. The Wasm receiver still validates every update (origins,
+  conflicting payloads) before changing anything.
 - **Load state**: applying the whole document, encoded as one update, to an empty replica.
 - **Encoded state**: size of that whole-document update.
 - **Sum of per-op updates**: total bytes a peer receives when it gets every edit live.
@@ -47,8 +51,12 @@ editing replica, on the remote replica and on the loaded replica, which the harn
 
 ## Reading the numbers
 
-- Throughput is where the WebAssembly CRDT wins (about 9x locally and 14 to 15x remotely): an edit is a
-  chunk lookup and a short array insert in linear memory, with no per-item JavaScript objects.
+- Throughput is where the WebAssembly CRDT wins: about 9x on local edits and 7 to 8.5x when
+  applying remote updates. An edit is a chunk lookup and a short array insert in linear memory,
+  with no per-item JavaScript objects.
+- Loading a whole document in one update is not faster: Yjs integrates a run of characters as one
+  item, while this CRDT integrates and validates each code unit, so Yjs loads the paper trace in
+  about half the time.
 - Yjs stores runs of consecutive characters as one item; this CRDT stores one item per UTF-16
   code unit (24 bytes each, plus the per-replica index). On the long paper trace that costs
   memory. Run-length items are the obvious next step.
