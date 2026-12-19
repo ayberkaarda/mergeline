@@ -1,12 +1,13 @@
-import { SyncProvider, webSocketTransport } from '@mergeline/sync';
+import { encodeMessage, MessageType, SyncProvider, webSocketTransport } from '@mergeline/sync';
 import * as Y from 'yjs';
 
 /**
  * Demo load generator: bot clients typing into a few rooms so the observability dashboard has
  * something to show. Each bot is a real SyncProvider over a WebSocket. Bots type into the same
  * XML fragment the web editor uses, so opening `/d/<room>` in the app shows them typing, and they
- * go offline now and then, keep editing, and reconnect, which exercises the handshake. When every
- * bot of a room is away long enough the relay evicts and compacts the room.
+ * go offline now and then, keep editing, and reconnect, which exercises the handshake. A solo
+ * room has one visitor who comes and goes, so the relay regularly evicts and compacts it, and
+ * now and then a client with a forged token is turned away.
  *
  * Environment: RELAY_URL (http://localhost:8787), LOADGEN_ROOMS (3), LOADGEN_BOTS_PER_ROOM (2),
  * LOADGEN_TYPING_MS (mean delay between keystrokes, 250), LOADGEN_ORIGIN (an origin the relay
@@ -87,7 +88,25 @@ function keystroke(doc: Y.Doc, bot: { sentence: string; at: number }): void {
   });
 }
 
-async function runBot(opts: Options, docId: string, name: string): Promise<never> {
+interface Schedule {
+  /** Online session length in ms: [min, max]. */
+  online: [number, number];
+  /** Time away in ms: [min, max]. */
+  away: [number, number];
+  /** Probability of typing while away. */
+  offlineTyping: number;
+}
+
+const GROUP: Schedule = { online: [20_000, 60_000], away: [5_000, 45_000], offlineTyping: 0.5 };
+/** Away longer than the relay's idle timeout (30 s), so the room is evicted and compacted. */
+const SOLO: Schedule = { online: [30_000, 90_000], away: [40_000, 70_000], offlineTyping: 0 };
+
+async function runBot(
+  opts: Options,
+  docId: string,
+  name: string,
+  schedule: Schedule,
+): Promise<never> {
   const doc = new Y.Doc();
   const wsUrl = `${opts.relayUrl.replace(/^http/, 'ws')}/rooms/${docId}`;
   const provider = new SyncProvider(doc, docId, webSocketTransport(wsUrl), {
@@ -99,19 +118,45 @@ async function runBot(opts: Options, docId: string, name: string): Promise<never
   const bot = { sentence: '', at: 0 };
   for (;;) {
     provider.connect();
-    const online = Date.now() + between(20_000, 60_000);
+    const online = Date.now() + between(...schedule.online);
     while (Date.now() < online) {
       keystroke(doc, bot);
       await sleep(between(0.2, 1.8) * opts.typingMs);
     }
     provider.disconnect();
     // Away for a while: sometimes still typing offline, which the next handshake catches up.
-    const away = Date.now() + between(5_000, 45_000);
-    const typesOffline = Math.random() < 0.5;
+    const away = Date.now() + between(...schedule.away);
+    const typesOffline = Math.random() < schedule.offlineTyping;
     while (Date.now() < away) {
       if (typesOffline) keystroke(doc, bot);
       await sleep(typesOffline ? 4 * opts.typingMs : 1_000);
     }
+  }
+}
+
+/** Every 30 to 90 s a client presents a forged room token and is refused (`unauthorized`). */
+async function runIntruder(opts: Options): Promise<never> {
+  const docId = 'demo-room-1';
+  const wsUrl = `${opts.relayUrl.replace(/^http/, 'ws')}/rooms/${docId}`;
+  for (;;) {
+    await sleep(between(30_000, 90_000));
+    const socket = new WebSocket(wsUrl);
+    socket.binaryType = 'arraybuffer';
+    socket.onopen = () =>
+      socket.send(
+        encodeMessage({
+          type: MessageType.Hello,
+          docId,
+          token: 'forged.token',
+          stateVector: Y.encodeStateVector(new Y.Doc()),
+        }),
+      );
+    socket.onerror = () => undefined;
+    await new Promise((resolve) => {
+      socket.onclose = resolve;
+      setTimeout(resolve, 5_000);
+    });
+    socket.close();
   }
 }
 
@@ -124,8 +169,10 @@ log('info', 'load generator starting', { ...opts });
 const bots: Array<Promise<never>> = [];
 for (let room = 1; room <= opts.rooms; room++) {
   for (let i = 1; i <= opts.botsPerRoom; i++) {
-    bots.push(runBot(opts, `demo-room-${room}`, `bot-${room}-${i}`));
+    bots.push(runBot(opts, `demo-room-${room}`, `bot-${room}-${i}`, GROUP));
     await sleep(200);
   }
 }
+bots.push(runBot(opts, 'demo-solo', 'visitor', SOLO));
+bots.push(runIntruder(opts));
 await Promise.race(bots);
