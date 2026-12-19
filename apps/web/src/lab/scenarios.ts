@@ -54,7 +54,7 @@ export const SCENARIOS: readonly Scenario[] = [
     room: 'release-checklist',
     clients: 2,
     content: RELEASE,
-    network: { a: { latencyMs: 120 }, b: { latencyMs: 40, dropPercent: 5 } },
+    network: { a: { latencyMs: 120 }, b: { latencyMs: 40 } },
     script: async (lab) => {
       await lab.wait(400);
       lab.cut('a');
