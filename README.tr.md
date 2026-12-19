@@ -180,7 +180,7 @@ Her tarayıcı bir ad ve dört replika renginden birini seçer (yerelde saklanı
 | relay       | [`apps/relay`](apps/relay)                                     | Node 22, `ws`, `node:sqlite` veya Postgres (`pg`); sürümlü migration'lar                                |
 | editor      | [`packages/editor`](packages/editor)                           | TipTap 3, Yjs, `y-indexeddb`                                                                            |
 | sync        | [`packages/sync`](packages/sync)                               | İkili protokol (lib0 kodlamaları), `SyncProvider`, `RoomHost`, IndexedDB kuyruğu, y-protocols awareness |
-| kendi CRDT  | [`crates`](crates), [`packages/crdt-wasm`](packages/crdt-wasm) | Rust 2024 edition (araç zinciri 1.99), `wasm-bindgen`, proptest                                         |
+| kendi CRDT  | [`crates`](crates), [`packages/crdt-wasm`](packages/crdt-wasm) | Rust 2024 edition (araç zinciri 1.99.1), `wasm-bindgen`, proptest                                       |
 | OT          | [`packages/ot`](packages/ot)                                   | TypeScript, fast-check                                                                                  |
 | testler     |                                                                | Vitest, Playwright (headless Chromium), `fake-indexeddb`, `cargo test`                                  |
 | build ve CI | [`deploy`](deploy), [`.github/workflows`](.github/workflows)   | pnpm workspaces, Postgres 17 ile Docker Compose, GitHub Actions                                         |

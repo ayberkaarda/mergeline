@@ -180,7 +180,7 @@ Each browser picks a name and one of the four replica colours (stored locally, e
 | relay        | [`apps/relay`](apps/relay)                                     | Node 22, `ws`, `node:sqlite` or Postgres (`pg`); versioned migrations                                |
 | editor       | [`packages/editor`](packages/editor)                           | TipTap 3, Yjs, `y-indexeddb`                                                                         |
 | sync         | [`packages/sync`](packages/sync)                               | Binary protocol (lib0 encodings), `SyncProvider`, `RoomHost`, IndexedDB queue, y-protocols awareness |
-| own CRDT     | [`crates`](crates), [`packages/crdt-wasm`](packages/crdt-wasm) | Rust 2024 edition (toolchain 1.99), `wasm-bindgen`, proptest                                         |
+| own CRDT     | [`crates`](crates), [`packages/crdt-wasm`](packages/crdt-wasm) | Rust 2024 edition (toolchain 1.99.1), `wasm-bindgen`, proptest                                       |
 | OT           | [`packages/ot`](packages/ot)                                   | TypeScript, fast-check                                                                               |
 | tests        |                                                                | Vitest, Playwright (headless Chromium), `fake-indexeddb`, `cargo test`                               |
 | build and CI | [`deploy`](deploy), [`.github/workflows`](.github/workflows)   | pnpm workspaces, Docker Compose with Postgres 17, GitHub Actions                                     |

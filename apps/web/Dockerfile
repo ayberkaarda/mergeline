@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 # Build context: repository root.
 ARG NODE_VERSION=22
+# Must equal the channel in rust-toolchain.toml (checked below), so rustup uses the image's
+# compiler instead of resolving another patch release.
 ARG RUST_VERSION=1.99.1
 
 # The Mergeline CRDT, compiled from Rust to WebAssembly for the lab's second engine and the
@@ -27,6 +29,8 @@ RUN set -eu; \
   rm -rf /tmp/wasm-bindgen.tar.gz "/tmp/${name}"
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+RUN grep -qx "channel = \"${RUST_VERSION}\"" rust-toolchain.toml \
+  || { echo "rust-toolchain.toml does not pin Rust ${RUST_VERSION}" >&2; exit 1; }
 COPY crates crates
 RUN cargo build --release --locked --target wasm32-unknown-unknown -p mergeline-crdt-wasm \
   && wasm-bindgen --target web --out-dir /out --out-name mergeline_crdt \
