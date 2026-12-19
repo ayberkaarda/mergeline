@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { WasmTextDoc, initCrdt, isCrdtReady } from './index';
+import { WasmTextDoc, crdtMemoryBytes, initCrdt, isCrdtReady } from './index';
 
 const built = existsSync(new URL('../dist/wasm/mergeline_crdt_bg.wasm', import.meta.url));
 const required = process.env.MERGELINE_REQUIRE_WASM === '1';
@@ -38,6 +38,14 @@ describe.skipIf(!built)('WasmTextDoc', () => {
 
   afterEach(() => {
     for (const doc of live.splice(0)) doc.destroy();
+  });
+
+  it('reports the size of linear memory, which only grows', () => {
+    const before = crdtMemoryBytes();
+    expect(before).toBeGreaterThan(0);
+    const doc = make(77);
+    doc.insert(0, 'x'.repeat(200_000));
+    expect(crdtMemoryBytes()).toBeGreaterThanOrEqual(before);
   });
 
   it('loads once and edits like a string', () => {
