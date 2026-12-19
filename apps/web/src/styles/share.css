@@ -1,0 +1,165 @@
+/* Share dialog and the locked state of an end-to-end encrypted document. */
+
+/* The dialog is a native modal <dialog>: undo the user-agent box, keep the design's. */
+dialog.sc-dialog {
+  max-height: calc(100dvh - 48px);
+  margin: auto;
+  padding: 0;
+  border: 0;
+  color: var(--ink-1);
+  overflow: auto;
+}
+
+dialog.sc-dialog::backdrop {
+  background: var(--scrim);
+}
+
+dialog.sc-dialog[open] {
+  animation: share-dialog-in var(--dur-slow) var(--ease-standard);
+}
+
+@keyframes share-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+.share-dialog .sc-dialog__head {
+  padding-bottom: var(--space-3);
+}
+
+.share-dialog__intro {
+  padding: 0 var(--space-6) var(--space-5);
+}
+
+.share-dialog__explain {
+  margin: 0;
+  font: var(--type-body);
+  color: var(--ink-2);
+}
+
+.share-dialog__explain > b:first-child {
+  display: block;
+  margin-bottom: 2px;
+  font: var(--type-body-strong);
+  color: var(--ink-1);
+}
+
+.share-dialog__explain b {
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.sc-e2e--plain .sc-e2e__icon {
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+.share-dialog__label {
+  font: var(--type-small);
+  color: var(--ink-1);
+}
+
+/* Base URL and key share one line; the key keeps at least a readable stub. */
+.share-dialog__url {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.sc-anno {
+  margin: 0;
+}
+
+.sc-anno > .ml-icon {
+  flex: none;
+  margin-top: 1px;
+}
+
+.share-dialog .sc-keyrow__meta {
+  margin: 0;
+}
+
+.share-dialog__fingerprint {
+  font: inherit;
+  color: inherit;
+}
+
+.share-dialog__confirm {
+  display: inline-flex;
+  gap: var(--space-2);
+}
+
+.share-dialog__error {
+  margin: 0;
+  padding: 0 var(--space-6) var(--space-4);
+  font: var(--type-small);
+  color: var(--fail);
+}
+
+.share-dialog__foot-note {
+  flex: 1;
+  margin: 0;
+  font: var(--type-small);
+  color: var(--ink-2);
+}
+
+@media (max-width: 900px) {
+  dialog.sc-dialog {
+    margin: 96px auto auto;
+    max-height: calc(100dvh - 112px);
+  }
+
+  .share-dialog .sc-keyrow {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+@media (max-width: 600px) {
+  .share-dialog .sc-dialog__head,
+  .share-dialog .sc-dialog__sec,
+  .share-dialog .sc-dialog__foot {
+    padding-inline: var(--space-4);
+  }
+
+  .share-dialog__intro {
+    padding-inline: var(--space-4);
+  }
+
+  .share-dialog .sc-dialog__foot {
+    flex-wrap: wrap;
+  }
+}
+
+/* Locked: an encrypted document this browser cannot open. */
+.editor-page__scroll--locked {
+  display: flex;
+}
+
+.locked-document__icon {
+  background: var(--fail-soft);
+  box-shadow: inset 0 0 0 1px var(--fail);
+  color: var(--fail);
+}
+
+.locked-document__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+  margin-top: var(--space-3);
+}
+
+.locked-document__row {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.locked-document__row .ml-input {
+  flex: 1;
+  min-width: 0;
+}
