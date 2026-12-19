@@ -1,0 +1,287 @@
+import {
+  type CollaborativeDocument,
+  type DocumentMeta,
+  type SaveState,
+  DocumentEditor,
+  MAX_TITLE_LENGTH,
+} from '@mergeline/editor';
+import { useEffect, useRef, useState } from 'react';
+import { Link } from '../components/Link';
+import { SaveIndicator } from '../components/SaveIndicator';
+import { useDocumentMeta, useOpenDocument, useSaveState } from '../hooks';
+import { registerPendingWork } from '../pendingWork';
+import { describeError, useStore } from '../storeContext';
+
+/** Delay before content edits bump the document's "updated" time in the list. */
+const TOUCH_DELAY_MS = 1000;
+/** Delay before a title being typed is stored. */
+const TITLE_SAVE_DELAY_MS = 400;
+
+export function EditorPage({ id }: { readonly id: string }) {
+  const store = useStore();
+  const meta = useDocumentMeta(store, id);
+  const [deleted, setDeleted] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(
+    () =>
+      store.onDeleted((deletedId) => {
+        if (deletedId === id) setDeleted(true);
+      }),
+    [store, id],
+  );
+
+  if (deleted) {
+    return (
+      <section className="editor-page editor-page--deleted" role="alert">
+        <h1 className="editor-page__notice-title">Document deleted</h1>
+        <p>This document was deleted, possibly in another tab. Editing has stopped.</p>
+        <Link to="/" className="button">
+          Back to documents
+        </Link>
+      </section>
+    );
+  }
+  if (meta.status === 'loading') return <p className="app-status">Loading…</p>;
+  if (meta.status === 'error') {
+    return (
+      <p className="app-status app-status--error" role="alert">
+        {meta.message}
+      </p>
+    );
+  }
+  if (!meta.value) return <JoinDocument id={id} />;
+  return (
+    <OpenDocument
+      key={`${id}:${attempt}`}
+      meta={meta.value}
+      onRetry={() => setAttempt((n) => n + 1)}
+    />
+  );
+}
+
+/** Offered for ids this device does not know yet, such as a link shared by a collaborator. */
+function JoinDocument({ id }: { readonly id: string }) {
+  const store = useStore();
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const join = () => {
+    setBusy(true);
+    store.ensure(id).then(
+      () => setBusy(false),
+      (e: unknown) => {
+        setError(describeError(e));
+        setBusy(false);
+      },
+    );
+  };
+
+  return (
+    <section className="editor-page editor-page--join">
+      <h1 className="editor-page__notice-title">Not on this device yet</h1>
+      <p>This document is not stored here. Open it to start a local copy.</p>
+      <div className="editor-page__notice-actions">
+        <button type="button" className="button button--primary" disabled={busy} onClick={join}>
+          Open document
+        </button>
+        <Link to="/" className="button">
+          Back to documents
+        </Link>
+      </div>
+      {error && (
+        <p className="app-status app-status--error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function OpenDocument({
+  meta,
+  onRetry,
+}: {
+  readonly meta: DocumentMeta;
+  readonly onRetry: () => void;
+}) {
+  const store = useStore();
+  const opened = useOpenDocument(store, meta.id);
+  const doc = opened.status === 'ready' ? opened.value : undefined;
+  const contentState = useSaveState(doc);
+  const [titleDirty, setTitleDirty] = useState(false);
+
+  useTouchOnSave(doc, meta.id);
+  useEffect(() => (doc ? registerPendingWork(() => doc.flush()) : undefined), [doc]);
+
+  const saveState: SaveState =
+    contentState === 'saved' && titleDirty
+      ? 'saving'
+      : opened.status === 'error'
+        ? 'error'
+        : contentState;
+
+  return (
+    <article className="editor-page">
+      <header className="editor-page__header">
+        <Link to="/" className="editor-page__back">
+          ← Documents
+        </Link>
+        <TitleField meta={meta} onDirtyChange={setTitleDirty} />
+        <SaveIndicator state={saveState} onRetry={doc ? () => doc.retrySave() : undefined} />
+      </header>
+      {opened.status === 'loading' && <p className="app-status">Opening document…</p>}
+      {opened.status === 'error' && (
+        <div className="editor-page__load-error" role="alert">
+          <p className="app-status app-status--error">
+            Cannot read this document from local storage: {opened.message}
+          </p>
+          <button type="button" className="button" onClick={onRetry}>
+            Try again
+          </button>
+        </div>
+      )}
+      {doc && <DocumentEditor document={doc} className="editor-page__editor" autoFocus />}
+    </article>
+  );
+}
+
+/**
+ * Document title input. Typing is stored after a short pause, on blur, before an app update and
+ * when the page is hidden. A store result only clears the pending state if no newer keystroke
+ * happened meanwhile, so a slow write never overwrites what is being typed.
+ */
+function TitleField({
+  meta,
+  onDirtyChange,
+}: {
+  readonly meta: DocumentMeta;
+  readonly onDirtyChange: (dirty: boolean) => void;
+}) {
+  const store = useStore();
+  const [draft, setDraft] = useState(meta.title);
+  const [dirty, setDirty] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [lastTitle, setLastTitle] = useState(meta.title);
+
+  const revision = useRef(0);
+  const latest = useRef(meta.title);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const save = useRef<() => Promise<void>>(() => Promise.resolve());
+
+  // Follow renames made elsewhere (the list, another tab) while nothing local is pending.
+  if (meta.title !== lastTitle) {
+    setLastTitle(meta.title);
+    if (!dirty && !focused) setDraft(meta.title);
+  }
+
+  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    save.current = async () => {
+      if (timer.current) {
+        clearTimeout(timer.current);
+        timer.current = null;
+      }
+      const rev = revision.current;
+      if (rev === 0) return;
+      try {
+        await store.rename(meta.id, latest.current);
+        if (revision.current === rev) {
+          revision.current = 0;
+          setDirty(false);
+          setError(null);
+        }
+      } catch (e) {
+        setError(describeError(e));
+        throw e;
+      }
+    };
+  }, [store, meta.id]);
+
+  useEffect(() => {
+    const flush = () => save.current();
+    const onHide = () => void flush().catch(() => undefined);
+    const unregister = registerPendingWork(flush);
+    window.addEventListener('pagehide', onHide);
+    return () => {
+      unregister();
+      window.removeEventListener('pagehide', onHide);
+      onHide();
+    };
+  }, []);
+
+  const change = (value: string) => {
+    setDraft(value);
+    setDirty(true);
+    latest.current = value;
+    revision.current += 1;
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(
+      () => void save.current().catch(() => undefined),
+      TITLE_SAVE_DELAY_MS,
+    );
+  };
+
+  const blur = () => {
+    setFocused(false);
+    void save.current().then(
+      () => store.get(meta.id).then((stored) => stored && !dirtyAfter() && setDraft(stored.title)),
+      () => undefined,
+    );
+  };
+  const dirtyAfter = () => revision.current !== 0;
+
+  return (
+    <div className="editor-page__title">
+      <input
+        className="input editor-page__title-input"
+        aria-label="Document title"
+        value={draft}
+        maxLength={MAX_TITLE_LENGTH}
+        onChange={(event) => change(event.target.value)}
+        onFocus={() => setFocused(true)}
+        onBlur={blur}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') event.currentTarget.blur();
+          if (event.key === 'Escape') change(meta.title);
+        }}
+      />
+      {error && (
+        <span className="editor-page__title-error" role="alert">
+          {error}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** Bumps the document's update time after local changes have been saved. */
+function useTouchOnSave(doc: CollaborativeDocument | undefined, id: string): void {
+  const store = useStore();
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!doc) return;
+    let dirty = false;
+    const unsubscribe = doc.onSaveStateChange((state) => {
+      if (state === 'saving') dirty = true;
+      if (state !== 'saved' || !dirty) return;
+      dirty = false;
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        void store.touch(id).catch(() => undefined);
+      }, TOUCH_DELAY_MS);
+    });
+    return () => {
+      unsubscribe();
+      if (timer.current) {
+        clearTimeout(timer.current);
+        timer.current = null;
+        void store.touch(id).catch(() => undefined);
+      }
+    };
+  }, [doc, id, store]);
+}

@@ -1,0 +1,48 @@
+/* Design tokens. Dark is the default; light applies when the system prefers it. */
+:root {
+  color-scheme: dark;
+
+  --font-sans: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
+
+  --color-bg: #0f1114;
+  --color-surface: #161a1f;
+  --color-surface-raised: #1d2229;
+  --color-border: #2a3038;
+  --color-text: #e6e8eb;
+  --color-text-muted: #9aa3ad;
+  --color-accent: #7cc4ff;
+  --color-accent-contrast: #0b1520;
+  --color-danger: #ff7a7a;
+  --color-success: #7ee0a1;
+  --color-warning: #f2c46d;
+  --color-focus: #7cc4ff;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --content-width: 46rem;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --color-bg: #f7f8fa;
+    --color-surface: #ffffff;
+    --color-surface-raised: #eef1f4;
+    --color-border: #d5dae0;
+    --color-text: #14181d;
+    --color-text-muted: #5b6570;
+    --color-accent: #0b6bcb;
+    --color-accent-contrast: #ffffff;
+    --color-danger: #c62828;
+    --color-success: #1f7a45;
+    --color-warning: #8a5a00;
+    --color-focus: #0b6bcb;
+  }
+}
