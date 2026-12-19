@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { metrics, trace, type Meter, type Tracer } from '@opentelemetry/api';
 import { RoomHost, type HostLogger, type RoomHostOptions } from '@mergeline/sync/server';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { DOC_ID_PATTERN, isOriginAllowed, issueRoomToken, verifyRoomToken } from './auth.js';
+import { createRelayInstrumentation } from './instrumentation.js';
 import type { Storage } from './storage/index.js';
 
 const ROOM_PATH = /^\/rooms\/([^/]+)$/;
@@ -42,6 +44,10 @@ export interface RelayServerOptions {
   maxBufferedBytes?: number;
   rooms?: RoomTuning;
   logger?: HostLogger;
+  /** Meter for the relay metrics; defaults to the global OpenTelemetry meter (a no-op if unset). */
+  meter?: Meter;
+  /** Tracer for the relay spans; defaults to the global OpenTelemetry tracer. */
+  tracer?: Tracer;
 }
 
 /**
@@ -64,7 +70,15 @@ export function createRelayServer({
   maxBufferedBytes = 8 * 1024 * 1024,
   rooms = {},
   logger = () => undefined,
+  meter = metrics.getMeter('mergeline-relay'),
+  tracer = trace.getTracer('mergeline-relay'),
 }: RelayServerOptions): RelayServer {
+  const instrumentation = createRelayInstrumentation({
+    meter,
+    tracer,
+    rooms: () => host.roomCount,
+    clients: () => wss.clients.size,
+  });
   const host = new RoomHost({
     log: storage,
     authorize: (docId, token) => {
@@ -75,6 +89,7 @@ export function createRelayServer({
     maxFrameBytes: Math.min(256 * 1024, maxPayloadBytes),
     maxMessageBytes,
     logger,
+    observer: instrumentation.observer,
     ...rooms,
   });
   const http = createServer((req, res) => {
@@ -165,15 +180,18 @@ export function createRelayServer({
     socket.on('error', () => socket.destroy());
     const path = requestPath(req);
     if (path === undefined) {
+      instrumentation.rejected('bad_request');
       socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       return;
     }
     const docId = ROOM_PATH.exec(path)?.[1];
     if (!docId || !DOC_ID_PATTERN.test(docId)) {
+      instrumentation.rejected('unknown_room_path');
       socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       return;
     }
     if (!isOriginAllowed(req.headers.origin, allowedOrigins)) {
+      instrumentation.rejected('origin_not_allowed');
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
@@ -187,9 +205,11 @@ export function createRelayServer({
         send(frame) {
           if (ws.readyState !== WebSocket.OPEN) return;
           if (ws.bufferedAmount > maxBufferedBytes) {
+            instrumentation.rejected('slow_consumer');
             ws.terminate();
             return;
           }
+          instrumentation.frameOut(frame.length);
           ws.send(frame);
         },
         close(code, reason) {
@@ -205,13 +225,16 @@ export function createRelayServer({
     // Protocol violations (oversized or malformed frames) and socket failures surface here. ws
     // already closes the connection itself (with 1009, 1007, ...); the listener only keeps the
     // error from becoming an uncaught exception that would take the whole relay down.
-    ws.on('error', () => undefined);
+    ws.on('error', () => instrumentation.rejected('socket_error'));
     ws.on('message', (data: RawData, isBinary: boolean) => {
       if (!isBinary) {
+        instrumentation.rejected('text_frame');
         ws.close(1003, 'binary frames only');
         return;
       }
-      peer.receive(toBytes(data));
+      const bytes = toBytes(data);
+      instrumentation.frameIn(bytes.length);
+      peer.receive(bytes);
     });
     ws.on('close', () => peer.closed());
   }
