@@ -156,35 +156,82 @@ handshake; that is a documented limit, far beyond what a text document produces.
 
 ## Awareness
 
-The provider syncs a y-protocols `Awareness` instance (its own, or one passed in as `awareness`, as the web app does so the editor can use it from the start). Local changes are sent as Awareness messages;
-the relay keeps a room-level awareness, forwards changes to the other members and sends the full
-set to new members after their Diff. A connection owns the client ids it announced first (at
-most 4); awareness updates that speak for an id owned by another connection are ignored, so nobody
-can overwrite or remove someone else's presence. When a connection closes the relay announces the removal of
-every client id that connection controlled, without bumping their clocks, and forgets them. On
-reconnect the client re-announces its state with a bumped clock, so the other members accept it
-again. While offline, a client drops every remote state, so the UI shows other users as offline,
-and forgets their clocks, so the states the relay sends after the next handshake are accepted
-even when they have not changed meanwhile.
+The provider syncs a y-protocols `Awareness` instance (its own, or one passed in as `awareness`,
+as the web app does so the editor can use it from the start). Local changes are sent as Awareness
+messages; the relay keeps a room-level awareness, forwards changes to the other members and sends
+the full set to new members after their Diff.
+
+### Relay checks and limits
+
+The relay reads a whole Awareness message before applying any of it, so a message is applied
+completely or not at all:
+
+| Check                                                         | Default           | On failure                                   |
+| ------------------------------------------------------------- | ----------------- | -------------------------------------------- |
+| Message size (entries at their largest plus framing)          | about 16 KiB      | `TooLarge`, connection closed before queuing |
+| Entries per message (`maxAwarenessClients`)                   | 4                 | `TooLarge`                                   |
+| State size, bytes of JSON (`maxAwarenessStateBytes`)          | 4 KiB             | `TooLarge`                                   |
+| State is JSON (UTF-8) for an object or `null`, no extra bytes | -                 | `BadMessage`                                 |
+| The same client id twice in one message                       | -                 | message ignored                              |
+| Rate (`awarenessBurst`, `awarenessPerSecond`)                 | 30, then 15 per s | held back and coalesced (see below)          |
+
+Each connection has a token bucket. Past its budget, messages are not dropped but held back: the
+relay keeps the latest state per client id (never more ids than one message may carry) and
+applies them in one go as soon as the bucket refills, so the final state always arrives while a
+fast sender costs every member at most the sustained rate. Forwarding is bounded by the same
+numbers: one forwarded message per accepted message, each at most the state limit per id.
+
+**Ownership.** A connection owns the client ids it announced first (at most 4) and may only speak
+for those, so nobody can overwrite or remove someone else's presence. An announcement for an id
+another connection owns is parked rather than applied: typically a client that reconnected while
+the relay still holds its previous, half-open connection. The relay applies the parked claim as
+soon as the id is released (the old connection closes, withdraws the state, or its state reaches
+the 30 s awareness timeout), so the client needs no retry of its own; it is dropped if its
+connection leaves first. A withdrawal (`null` state) for an id the connection does not own is
+ignored and leaves nothing behind.
+
+**Departures.** When a connection closes the relay announces the removal of every client id that
+connection controlled, without bumping their clocks, and forgets them. The clocks of clients that
+withdrew or timed out are remembered for 60 s (`awarenessRetentionMs`), so a replay of an older
+state is refused, and for at most 256 removed clients per room (`maxRetainedAwareness`, oldest
+forgotten first), so client id churn cannot grow a room forever.
+
+**Reconnects.** On reconnect the client re-announces its state with a bumped clock, so the other
+members accept it again. While offline, a client drops every remote state, so the UI shows other
+users as offline, and forgets every remote clock, including those of clients that left earlier,
+so the states the relay sends after the next handshake are accepted even when their clocks are
+the ones seen before or lower.
 
 ### Presence state
 
-The relay forwards awareness without reading it; what a state contains is a convention between
-clients. The web app (and the lab) write:
+The relay checks the size and shape of a state but not its fields; what a state contains is a
+convention between clients. The web app (and the lab) write:
 
-| Field           | Written by    | Content                                                                   |
-| --------------- | ------------- | ------------------------------------------------------------------------- |
-| `user`          | the app       | `{ name, color }`: display name and a palette colour (`#rrggbb`)          |
-| `cursor`        | cursor plugin | `{ anchor, head }` as Yjs relative positions while the editor has focus   |
-| `lastSelection` | cursor plugin | the latest selection per root field, with a time and whether it had focus |
+| Field    | Written by    | Content                                                                 |
+| -------- | ------------- | ----------------------------------------------------------------------- |
+| `user`   | the app       | `{ name, color }`: display name and a palette colour (`#rrggbb`)        |
+| `cursor` | cursor plugin | `{ anchor, head }` as Yjs relative positions while the editor has focus |
 
-Receivers treat every field as untrusted. A name is a string with control, bidirectional and
-zero-width characters removed and whitespace collapsed, cut to 32 code points; an empty or
-missing name becomes `Guest NNNN` from the client id. A colour is only used to pick one of the
+The cursor plugin is given a view of the awareness through which it can only set the `cursor`
+field, which it clears on blur; it does not publish its `lastSelection` record, so nothing about
+earlier selections, focus or timing outlives the cursor.
+
+Receivers treat every field as untrusted. A name is a string with control, format and
+default-ignorable characters (bidirectional controls, the Arabic letter mark, zero-width and
+invisible characters, fillers, variation selectors, tags), the braille blank, private use
+characters and lone surrogates removed, whitespace collapsed, runs of combining marks shortened
+and a leading mark dropped, cut to 32 code points; a name with nothing visible left, or a
+missing one, becomes `Guest NNNN` from the client id. A colour is only used to pick one of the
 four replica slots (the palette value of either theme); anything else gets a slot derived from
 the client id. Names reach the page as text or an attribute drawn by CSS, never as markup, and
-colours only as one of four fixed class names. A state whose last renewal is 30 s old is hidden
-before the awareness timeout removes it, which a background tab's throttled timer can delay.
+colours only as one of four fixed class names; the editor's default caret and selection follow
+the same rule (a `data-presence-slot` attribute, no inline style). A cursor is drawn only when
+both ends are relative positions that resolve without error and name no root type the document
+lacks; anything else is skipped.
+
+A state whose last renewal is 30 s old is hidden: carets and faces go at that moment (a timer
+set for it, not the awareness timeout, which a background tab can delay) and come back with the
+next renewal, even when that renewal changes nothing but the clock.
 
 A client withdraws its state (sets it to `null`, sent as a removal) on `pagehide` and when the
 document closes, and announces it again when the page is restored from the back-forward cache.
