@@ -344,24 +344,27 @@ function describe(error: unknown): string {
 /**
  * Mirrors the document title between the local document list and the shared `meta` map, so a
  * rename reaches collaborators like any other edit. An untouched "Untitled" never overwrites a
- * title that is already shared.
+ * title that is already shared; a rename to "Untitled" (or a cleared title) does.
  */
 export function syncTitle(
   doc: Pick<YjsDocument, 'id' | 'ydoc'>,
   store: Pick<DocumentStore, 'get' | 'rename' | 'subscribe'>,
 ): () => void {
   const meta = doc.ydoc.getMap<unknown>(META_MAP);
+  // The local title last seen, so a change to it can be told apart from an untouched title.
+  let seen: string | undefined;
 
   const pushLocal = () => {
     void store.get(doc.id).then(
       (local) => {
         if (!local) return;
+        const renamed = seen !== undefined && local.title !== seen;
+        seen = local.title;
         const shared = meta.get('title');
         if (shared === local.title) return;
-        if (shared === undefined && local.title === UNTITLED) return;
-        if (typeof shared === 'string' && local.title === UNTITLED) {
+        if (!renamed && local.title === UNTITLED) {
           // A fresh local copy of a shared document: adopt the shared title.
-          void store.rename(doc.id, shared).catch(() => undefined);
+          if (typeof shared === 'string') void store.rename(doc.id, shared).catch(() => undefined);
           return;
         }
         meta.set('title', local.title);
