@@ -1,0 +1,26 @@
+{
+  "name": "@mergeline/crdt-wasm",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Fugue text CRDT written in Rust and compiled to WebAssembly.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build-wasm.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/build-wasm.mjs --optional && vitest run",
+    "bench": "node scripts/build-wasm.mjs && node --expose-gc bench/run.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "~6.0.3",
+    "vitest": "^5.1.2",
+    "yjs": "^13.6.33"
+  }
+}
