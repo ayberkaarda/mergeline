@@ -232,6 +232,7 @@ describe('op log', () => {
     at: 1000,
     source: 'local' as const,
     from: undefined,
+    actor: undefined,
     note: undefined,
     origin: null,
     rightOrigin: null,
@@ -382,6 +383,18 @@ describe('recorder', () => {
     expect(recorder.relayDoc.getText('t').toString()).toBe('hi');
     expect(recorder.parties().map((party) => party.key)).toEqual(['a', 'b', 'relay']);
     expect(notified).toBeGreaterThanOrEqual(4);
+
+    // A deletion names its actor only where that is known.
+    const before = Y.encodeStateVector(b);
+    a.getText('t').delete(0, 1);
+    const deletion = Y.encodeStateAsUpdate(a, before);
+    await relayLog.appendUpdate('room', deletion, 'client-A');
+    Y.applyUpdate(b, deletion, remote);
+    const lastDel = (party: 'a' | 'b' | 'relay') =>
+      recorder.rows(party).findLast((row) => row.kind === 'del');
+    expect(lastDel('a')).toMatchObject({ actor: A, content: 'h' });
+    expect(lastDel('relay')?.actor).toBe(A);
+    expect(lastDel('b')).toMatchObject({ actor: undefined, content: 'h' });
 
     recorder.detach('b');
     expect(recorder.label(B)).toBe(String(B));

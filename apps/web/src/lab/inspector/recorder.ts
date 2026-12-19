@@ -57,11 +57,17 @@ export class InspectorRecorder {
   readonly #revisions = new Map<PartyKey, number>();
   #relayDoc = new Y.Doc();
   #room = '';
+  #version = 0;
   #startedAt = Date.now();
 
   /** When the current scenario started; op-log times count from here. */
   get startedAt(): number {
     return this.#startedAt;
+  }
+
+  /** Changes whenever anything recorded changes. */
+  get version(): number {
+    return this.#version;
   }
 
   /** The relay's committed state for the lab's room. */
@@ -164,6 +170,7 @@ export class InspectorRecorder {
       at: Date.now(),
       source: 'local',
       from: undefined,
+      actor: attached.doc.clientID,
       note,
     });
     this.#changed(slot);
@@ -222,6 +229,13 @@ export class InspectorRecorder {
     return match?.[1] ?? 'seed';
   }
 
+  #clientIdOf(letter: string | undefined): number | undefined {
+    for (const attached of this.#attached.values()) {
+      if (attached.letter === letter) return attached.doc.clientID;
+    }
+    return undefined;
+  }
+
   #log(party: PartyKey): OpLog {
     let log = this.#logs.get(party);
     if (!log) {
@@ -240,13 +254,19 @@ export class InspectorRecorder {
   ): void {
     const at = Date.now();
     const log = this.#log(party);
+    // Deletions carry no author: they are this party's own when local, the sender's at the
+    // relay, and unknown when they arrive from the relay.
+    const deleter =
+      party === 'relay' ? this.#clientIdOf(from) : source === 'local' ? doc.clientID : undefined;
     for (const op of decodeOps(update, doc)) {
-      log.add({ ...op, at, source, from, note: undefined });
+      const actor = op.kind === 'ins' ? op.client : deleter;
+      log.add({ ...op, at, source, from, actor, note: undefined });
     }
     this.#changed(party);
   }
 
   #changed(party: PartyKey): void {
+    this.#version++;
     this.#revisions.set(party, (this.#revisions.get(party) ?? 0) + 1);
     for (const listener of [...this.#listeners]) listener();
   }

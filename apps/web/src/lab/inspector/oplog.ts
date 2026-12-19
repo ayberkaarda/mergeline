@@ -39,6 +39,12 @@ export interface OpRecord extends Omit<DecodedOp, 'kind'> {
   readonly source: OpSource;
   /** Who sent it: `relay` for a client's remote rows, the client's label for the relay's rows. */
   readonly from: string | undefined;
+  /**
+   * Who performed it, when that is known: the author of an insert, this party for its own
+   * deletions, the sending client for the relay. A delete set does not name who deleted, so a
+   * deletion that arrives from the relay has no actor.
+   */
+  readonly actor: number | undefined;
   /** Text of a `net` row, e.g. `cable cut on A`. */
   readonly note: string | undefined;
   /** Bumped whenever the row is extended by more typing. */
@@ -169,6 +175,7 @@ export function extendRun(previous: OpRecord, next: OpRecord): OpRecord | undefi
     previous.kind !== next.kind ||
     previous.source !== next.source ||
     previous.from !== next.from ||
+    previous.actor !== next.actor ||
     previous.client !== next.client ||
     next.at - previous.at > RUN_GAP_MS ||
     previous.content === null ||
