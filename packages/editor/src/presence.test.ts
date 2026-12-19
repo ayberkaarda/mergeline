@@ -4,6 +4,8 @@ import * as Y from 'yjs';
 import {
   cleanPresenceName,
   fallbackName,
+  hasValidCursor,
+  isRelativePosition,
   listPeers,
   MAX_PRESENCE_NAME,
   PRESENCE_COLORS,
@@ -13,6 +15,9 @@ import {
   slotForClient,
   slotForColor,
 } from './presence';
+
+/** A relative position as Yjs writes it to JSON. */
+const POSITION = { type: null, tname: null, item: { client: 1, clock: 0 }, assoc: 0 };
 
 function awarenessFor(clientID: number): Awareness {
   const doc = new Y.Doc();
@@ -59,6 +64,48 @@ describe('cleanPresenceName', () => {
   });
 });
 
+describe('cursor validation', () => {
+  const doc = new Y.Doc();
+  doc.getXmlFragment('content');
+
+  it('accepts relative positions as Yjs writes them', () => {
+    expect(isRelativePosition(POSITION, doc)).toBe(true);
+    expect(
+      isRelativePosition({ type: { client: 1, clock: 4 }, tname: null, item: null }, doc),
+    ).toBe(true);
+    expect(isRelativePosition({ type: null, tname: 'content', item: null, assoc: 0 }, doc)).toBe(
+      true,
+    );
+    expect(hasValidCursor({ cursor: { anchor: POSITION, head: POSITION } }, doc)).toBe(true);
+  });
+
+  it('refuses anything resolving could throw on or that would create a type', () => {
+    for (const bad of [
+      null,
+      7,
+      'x',
+      [],
+      {},
+      { item: null, type: null, tname: null },
+      { item: { client: 'a', clock: 0 } },
+      { item: { client: 1, clock: -1 } },
+      { item: { client: 1, clock: 1.5 } },
+      { item: { client: 1 } },
+      { item: [1, 2] },
+      { type: { client: 1, clock: Number.NaN } },
+      { tname: 7 },
+      // A root type the document does not have: resolving it would create it.
+      { tname: 'unknown' },
+      { ...POSITION, assoc: 'left' },
+    ]) {
+      expect(isRelativePosition(bad, doc)).toBe(false);
+      expect(hasValidCursor({ cursor: { anchor: POSITION, head: bad } }, doc)).toBe(false);
+    }
+    expect(hasValidCursor({ cursor: 'here' })).toBe(false);
+    expect(hasValidCursor(null)).toBe(false);
+  });
+});
+
 describe('slotForColor', () => {
   it('maps palette colours of either theme to their slot', () => {
     expect(slotForColor(PRESENCE_COLORS.b)).toBe('b');
@@ -79,7 +126,7 @@ describe('readPresence', () => {
   it('reads a well-formed state', () => {
     const state = {
       user: presenceUser({ name: 'Mira', slot: 'b' }),
-      cursor: { anchor: { item: null }, head: { item: null } },
+      cursor: { anchor: POSITION, head: { ...POSITION, assoc: -1 } },
     };
     expect(readPresence(5, state)).toEqual({ clientId: 5, name: 'Mira', slot: 'b', editing: true });
   });
@@ -105,9 +152,10 @@ describe('readPresence', () => {
     expect(['a', 'b', 'c', 'd']).toContain(peer.slot);
   });
 
-  it('treats a missing or half cursor as not editing', () => {
+  it('treats a missing, half or malformed cursor as not editing', () => {
     expect(readPresence(1, { cursor: null }).editing).toBe(false);
     expect(readPresence(1, { cursor: { anchor: {} } }).editing).toBe(false);
+    expect(readPresence(1, { cursor: { anchor: POSITION, head: 7 } }).editing).toBe(false);
   });
 });
 

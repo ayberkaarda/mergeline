@@ -398,6 +398,9 @@ importers:
       fake-indexeddb:
         specifier: ^6.2.9
         version: 6.2.9
+      jsdom:
+        specifier: ^31.3.0
+        version: 31.3.0
       react:
         specifier: ^19.3.1
         version: 19.3.1
@@ -409,7 +412,7 @@ importers:
         version: 6.0.3
       vitest:
         specifier: ^5.1.2
-        version: 5.1.2(@types/node@22.20.8)(jsdom@31.3.0)(vite@8.4.4(@types/node@22.20.8)(esbuild@0.28.2)(terser@5.51.4)(tsx@4.23.16))
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@22.20.8)(jsdom@31.3.0)(vite@8.4.4(@types/node@22.20.8)(esbuild@0.28.2)(terser@5.51.4)(tsx@4.23.16))
 
   packages/inspector:
     dependencies:

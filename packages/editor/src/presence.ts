@@ -14,17 +14,27 @@ export interface PresenceUser {
 
 export interface PresenceOptions {
   readonly awareness: Awareness | null;
-  /** Builds the caret (with its name flag) drawn at a collaborator's cursor. */
+  /**
+   * Builds the caret (with its name flag) drawn at a collaborator's cursor. `user` is the raw
+   * remote value: build from {@link readPresence} instead. Defaults to {@link presenceCaret}.
+   */
   readonly cursor?: (user: PresenceUser, clientId: number) => HTMLElement;
-  /** Attributes for the text a collaborator has selected. */
+  /**
+   * Attributes for the text a collaborator has selected. `user` is the raw remote value.
+   * Defaults to {@link presenceSelection}.
+   */
   readonly selection?: (user: PresenceUser, clientId: number) => DecorationAttrs;
   /** Which remote states get a caret; by default every state except this editor's own. */
   readonly show?: (clientId: number) => boolean;
 }
 
 /**
- * Shows other collaborators' carets and selections, and publishes the local selection through
+ * Shows other collaborators' carets and selections, and publishes the local cursor through
  * awareness while the editor has focus. Each collaborator sets its awareness `user` field.
+ *
+ * Remote cursors are validated before the cursor plugin reads them, and the default builders
+ * use only validated values (a cleaned name as text, a palette slot as an attribute), never the
+ * received colour as inline CSS.
  */
 export const Presence = Extension.create<PresenceOptions>({
   name: 'presence',
@@ -37,14 +47,93 @@ export const Presence = Extension.create<PresenceOptions>({
     const { awareness, cursor, selection, show } = this.options;
     if (!awareness) return [];
     return [
-      yCursorPlugin(awareness, {
-        ...(cursor ? { cursorBuilder: cursor } : {}),
-        ...(selection ? { selectionBuilder: selection } : {}),
-        awarenessStateFilter: (own, clientId) => own !== clientId && (show?.(clientId) ?? true),
+      yCursorPlugin(cursorOnly(awareness), {
+        cursorBuilder: cursor ?? presenceCaret,
+        selectionBuilder: selection ?? presenceSelection,
+        awarenessStateFilter: (own, clientId, state) =>
+          own !== clientId && hasValidCursor(state, awareness.doc) && (show?.(clientId) ?? true),
       }),
     ];
   },
 });
+
+/**
+ * The awareness as the cursor plugin sees it: without `setLocalState`, y-tiptap publishes only
+ * the `cursor` field (cleared on blur) and not its `lastSelection` record, which would keep
+ * broadcasting the last selection, whether the editor had focus and when, after the user left.
+ */
+function cursorOnly(awareness: Awareness): Awareness {
+  const view = {
+    doc: awareness.doc,
+    get clientID() {
+      return awareness.clientID;
+    },
+    getStates: () => awareness.getStates(),
+    getLocalState: () => awareness.getLocalState(),
+    setLocalStateField: (field: string, value: unknown) =>
+      awareness.setLocalStateField(field, value),
+    on: (name: string, listener: (...args: unknown[]) => void) => awareness.on(name, listener),
+    off: (name: string, listener: (...args: unknown[]) => void) => awareness.off(name, listener),
+  };
+  return view as unknown as Awareness;
+}
+
+/** Default caret: a cleaned name as text and the colour slot as `data-presence-slot`. */
+export function presenceCaret(user: PresenceUser, clientId: number): HTMLElement {
+  const peer = readPresence(clientId, { user });
+  const caret = document.createElement('span');
+  caret.className = 'presence-caret';
+  caret.setAttribute('aria-hidden', 'true');
+  caret.setAttribute('data-presence-slot', peer.slot);
+  const label = document.createElement('span');
+  label.className = 'presence-caret__label';
+  label.textContent = peer.name;
+  caret.append(label);
+  return caret;
+}
+
+/** Default selection: a class and the colour slot, no inline style. */
+export function presenceSelection(user: PresenceUser, clientId: number): DecorationAttrs {
+  return {
+    class: 'presence-selection',
+    'data-presence-slot': readPresence(clientId, { user }).slot,
+  };
+}
+
+const isId = (value: unknown): boolean =>
+  isRecord(value) &&
+  Number.isSafeInteger(value.client) &&
+  Number.isSafeInteger(value.clock) &&
+  (value.client as number) >= 0 &&
+  (value.clock as number) >= 0;
+
+const absent = (value: unknown) => value === undefined || value === null;
+
+/**
+ * Whether a value is a Yjs relative position as JSON that resolving cannot throw on: an item id,
+ * a type id or a root type name (of a type the document already has, so resolving never creates
+ * one), and an integer association.
+ */
+export function isRelativePosition(value: unknown, doc?: { share: Map<string, unknown> }): boolean {
+  if (!isRecord(value)) return false;
+  const { item, type, tname, assoc } = value;
+  if (!absent(assoc) && !Number.isSafeInteger(assoc)) return false;
+  if (!absent(item) && !isId(item)) return false;
+  if (!absent(type) && !isId(type)) return false;
+  if (
+    !absent(tname) &&
+    (typeof tname !== 'string' || (doc !== undefined && !doc.share.has(tname)))
+  ) {
+    return false;
+  }
+  return !absent(item) || !absent(type) || !absent(tname);
+}
+
+/** Whether an awareness state carries a cursor that can be drawn safely. */
+export function hasValidCursor(state: unknown, doc?: { share: Map<string, unknown> }): boolean {
+  if (!isRecord(state) || !isRecord(state.cursor)) return false;
+  return isRelativePosition(state.cursor.anchor, doc) && isRelativePosition(state.cursor.head, doc);
+}
 
 /** Colour slot of a collaborator; the app maps it to its replica palette. */
 export type PresenceSlot = 'a' | 'b' | 'c' | 'd';
@@ -136,9 +225,7 @@ export function readPresence(clientId: number, state: unknown): PresencePeer {
   const user = isRecord(record.user) ? record.user : {};
   const name = cleanPresenceName(user.name) || fallbackName(clientId);
   const slot = slotForColor(user.color) ?? slotForClient(clientId);
-  const cursor = record.cursor;
-  const editing = isRecord(cursor) && cursor.anchor != null && cursor.head != null;
-  return { clientId, name, slot, editing };
+  return { clientId, name, slot, editing: hasValidCursor(record) };
 }
 
 /** The local user as it is sent: a cleaned name and a palette colour. */
