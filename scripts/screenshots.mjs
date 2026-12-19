@@ -2,8 +2,10 @@
 // Captures README screenshots of the web app (documents list and editor, desktop and phone, dark
 // and light; the lab with two clients diverged and converged and with four clients, and the
 // inspector dock; the timeline replaying a lab run, desktop and phone; the OT vs CRDT comparison
-// stepped into a server outage, desktop and phone; the share dialog of an end-to-end encrypted
-// document and the locked state of a link without its key, desktop and phone, dark and light)
+// stepped into a server outage, desktop and phone; the lab on the Mergeline CRDT after the
+// same-sentence scenario and the benchmark page after a run in the browser, desktop and phone;
+// the share dialog of an end-to-end encrypted document and the locked state of a link without
+// its key, desktop and phone, dark and light)
 // into docs/images/app. Runs
 // headless Chromium against a production build and an in-memory relay, so the editor shots show
 // two collaborators' carets and faces.
@@ -12,7 +14,7 @@
 //   node scripts/screenshots.mjs --url URL    capture from a server that is already running
 //                                             (and proxies to a relay that accepts its origin)
 //   node scripts/screenshots.mjs --only NAME  capture one group: documents, lab, timeline,
-//                                             compare or share
+//                                             compare, engine, benchmark or share
 //
 // SCREENSHOT_PORT and SCREENSHOT_RELAY_PORT move the preview server and relay off their defaults.
 import { spawn } from 'node:child_process';
@@ -35,7 +37,7 @@ if (urlFlag > -1 && !/^https?:\/\//.test(externalUrl ?? '')) {
   process.exit(2);
 }
 const baseURL = externalUrl ?? `http://127.0.0.1:${PORT}`;
-const GROUPS = ['documents', 'lab', 'timeline', 'compare', 'share'];
+const GROUPS = ['documents', 'lab', 'timeline', 'compare', 'engine', 'benchmark', 'share'];
 const onlyFlag = process.argv.indexOf('--only');
 const only = onlyFlag > -1 ? process.argv[onlyFlag + 1] : undefined;
 if (onlyFlag > -1 && !GROUPS.includes(only)) {
@@ -410,6 +412,77 @@ async function captureTimeline(browser) {
  * server is down: the OT clients still differ, the CRDT peers with a direct link already agree.
  * The desktop shot is taller than the others so both result boxes fit.
  */
+/** A context per device and theme, with the theme stored before the page loads. */
+async function themedPage(browser, device, theme, viewport = device.viewport) {
+  const context = await browser.newContext({
+    baseURL,
+    viewport,
+    deviceScaleFactor: device.deviceScaleFactor,
+    isMobile: device.isMobile ?? false,
+    hasTouch: device.isMobile ?? false,
+    reducedMotion: 'reduce',
+    serviceWorkers: 'block',
+  });
+  await context.addInitScript((value) => localStorage.setItem('mergeline:theme', value), theme);
+  return { context, page: await context.newPage() };
+}
+
+/** The lab on the Mergeline CRDT after the same-sentence scenario, merged and converged. */
+async function captureEngine(browser) {
+  const files = [];
+  for (const device of DEVICES) {
+    for (const theme of THEMES) {
+      const { context, page } = await themedPage(browser, device, theme);
+      await page.goto('/lab?engine=mergeline');
+      const verdict = (state) => page.locator(`.ml-converge[data-state="${state}"]`);
+      await verdict('converged').waitFor({ timeout: 20_000 });
+      await page.getByRole('button', { name: 'Play scenario' }).click();
+      await verdict('diverged').waitFor({ timeout: 20_000 });
+      await page.getByRole('button', { name: 'Play scenario' }).waitFor({ timeout: 30_000 });
+      await verdict('converged').waitFor({ timeout: 20_000 });
+      const merged = await page.getByRole('textbox', { name: 'Client A document' }).inputValue();
+      if (!merged.includes('Ship the signed tested release by Friday.')) {
+        throw new Error(`engine: unexpected merge: ${merged}`);
+      }
+      await settle(page);
+      const file = join(outDir, `lab-mergeline${device.name}-${theme}.png`);
+      await page.screenshot({ path: file, fullPage: device.isMobile ?? false });
+      files.push(file);
+      await context.close();
+    }
+  }
+  return files;
+}
+
+/** The benchmark page: the published run, and on desktop also a finished run in the browser. */
+async function captureBenchmark(browser) {
+  const files = [];
+  for (const device of DEVICES) {
+    for (const theme of THEMES) {
+      const viewport = device.isMobile ? device.viewport : { width: 1440, height: 1000 };
+      const { context, page } = await themedPage(browser, device, theme, viewport);
+      await page.goto('/benchmark');
+      await page.getByRole('heading', { name: 'Benchmark', level: 1 }).waitFor();
+      await settle(page);
+      const file = join(outDir, `benchmark${device.name}-${theme}.png`);
+      await page.screenshot({ path: file, fullPage: device.isMobile ?? false });
+      files.push(file);
+      if (!device.isMobile) {
+        await page.getByRole('button', { name: 'Run in this browser' }).click();
+        const live = page.locator('[data-live-state="done"]');
+        await live.waitFor({ timeout: 120_000 });
+        await live.scrollIntoViewIfNeeded();
+        await settle(page);
+        const liveFile = join(outDir, `benchmark-live-${theme}.png`);
+        await live.screenshot({ path: liveFile });
+        files.push(liveFile);
+      }
+      await context.close();
+    }
+  }
+  return files;
+}
+
 async function captureCompare(browser) {
   const files = [];
   for (const device of DEVICES) {
@@ -569,6 +642,8 @@ async function main() {
     if (wanted('lab')) for (const file of await captureLab(browser)) console.log(file);
     if (wanted('timeline')) for (const file of await captureTimeline(browser)) console.log(file);
     if (wanted('compare')) for (const file of await captureCompare(browser)) console.log(file);
+    if (wanted('engine')) for (const file of await captureEngine(browser)) console.log(file);
+    if (wanted('benchmark')) for (const file of await captureBenchmark(browser)) console.log(file);
     if (wanted('share')) {
       for (const device of DEVICES) {
         for (const file of await captureShare(browser, device)) console.log(file);

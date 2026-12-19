@@ -1,9 +1,12 @@
 // Compares the Rust/WebAssembly Fugue CRDT with Yjs on editing traces.
 //
 //   pnpm --filter @mergeline/crdt-wasm bench
+//   pnpm --filter @mergeline/crdt-wasm bench:publish   also writes bench/results.json
 //
 // Every (implementation, trace) pair runs in its own Node process so JIT state and heap
-// growth of one run cannot leak into another. Prints a Markdown report on stdout.
+// growth of one run cannot leak into another. Prints a Markdown report on stdout; with
+// `--json <file>` it also writes every run, with the machine and date, as JSON. The web app's
+// benchmark page shows that file.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -11,6 +14,7 @@ import os from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { syntheticTrace } from './synthetic.mjs';
 
 const packageDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const traceDir = join(packageDir, 'dist', 'traces');
@@ -24,46 +28,8 @@ const PAPER = {
 };
 
 const RUNS = { synthetic: 5, 'automerge-paper': 3 };
-
-/** Seeded synthetic trace: a cursor that mostly types and backspaces, and sometimes jumps. */
-function syntheticTrace(ops = 100_000, seed = 0x5eed) {
-  let s = seed;
-  const random = () => {
-    s ^= s << 13;
-    s ^= s >>> 17;
-    s ^= s << 5;
-    return (s >>> 0) / 0x1_0000_0000;
-  };
-  const words = ['merge', 'line', 'replica', 'state ', 'vector', 'fugue ', 'the ', 'a ', ', '];
-  const patches = [];
-  let text = '';
-  let cursor = 0;
-  for (let i = 0; i < ops; i++) {
-    const roll = random();
-    if (roll < 0.05) cursor = Math.floor(random() * (text.length + 1));
-    if (roll < 0.75 || text.length === 0) {
-      const word =
-        random() < 0.9
-          ? String.fromCharCode(97 + Math.floor(random() * 26))
-          : words[Math.floor(random() * words.length)];
-      patches.push([cursor, 0, word]);
-      text = text.slice(0, cursor) + word + text.slice(cursor);
-      cursor += word.length;
-    } else if (roll < 0.95 && cursor > 0) {
-      patches.push([cursor - 1, 1, '']);
-      text = text.slice(0, cursor - 1) + text.slice(cursor);
-      cursor -= 1;
-    } else {
-      const pos = Math.floor(random() * text.length);
-      const len = Math.min(1 + Math.floor(random() * 20), text.length - pos);
-      if (len === 0) continue;
-      patches.push([pos, len, '']);
-      text = text.slice(0, pos) + text.slice(pos + len);
-      if (cursor > pos) cursor = Math.max(pos, cursor - len);
-    }
-  }
-  return { name: 'synthetic', patches, endContent: text };
-}
+/** Points of the cumulative local-replay time recorded per run. */
+const CHECKPOINTS = 40;
 
 async function paperTrace() {
   mkdirSync(traceDir, { recursive: true });
@@ -140,6 +106,8 @@ async function loadYjs() {
   };
 }
 
+const round = (n, digits = 3) => Math.round(n * 10 ** digits) / 10 ** digits;
+
 function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.floor(sorted.length / 2)];
@@ -158,6 +126,8 @@ async function child(implName, traceName) {
   const localTimes = [];
   const remoteTimes = [];
   const loadTimes = [];
+  /** Cumulative local-replay time per run: `[ops applied, ms]` pairs. */
+  const curves = [];
 
   // Memory: one replay in a fresh process, keeping nothing but the document alive.
   const heapBefore = heapUsed();
@@ -176,12 +146,18 @@ async function child(implName, traceName) {
     const last = run === RUNS[traceName] - 1;
     const doc = impl.create(1, { sender: true });
     const updates = [];
+    const every = Math.ceil(ops / CHECKPOINTS);
+    const curve = [];
     let t = performance.now();
-    for (const [pos, del, ins] of trace.patches) {
+    for (let i = 0; i < ops; i++) {
+      const [pos, del, ins] = trace.patches[i];
       if (del > 0) updates.push(doc.delete(pos, del));
       if (ins !== '') updates.push(doc.insert(pos, ins));
+      if ((i + 1) % every === 0 || i + 1 === ops) curve.push([i + 1, performance.now() - t]);
     }
-    localTimes.push(performance.now() - t);
+    // Rounded as published, so the printed table and the JSON agree to the last digit.
+    localTimes.push(round(performance.now() - t));
+    curves.push(curve);
     if (doc.text() !== trace.endContent) throw new Error(`${implName}: wrong local result`);
 
     const state = doc.encodeState();
@@ -190,13 +166,13 @@ async function child(implName, traceName) {
     const remote = impl.create(2);
     t = performance.now();
     for (const u of updates) if (u && u.length > 0) remote.apply(u);
-    remoteTimes.push(performance.now() - t);
+    remoteTimes.push(round(performance.now() - t));
     if (remote.text() !== trace.endContent) throw new Error(`${implName}: wrong remote result`);
 
     const loaded = impl.create(3);
     t = performance.now();
     loaded.apply(state);
-    loadTimes.push(performance.now() - t);
+    loadTimes.push(round(performance.now() - t));
     if (loaded.text() !== trace.endContent) throw new Error(`${implName}: wrong loaded result`);
 
     if (last) {
@@ -206,11 +182,14 @@ async function child(implName, traceName) {
     remote.free();
     loaded.free();
   }
+  const medianRun = localTimes.indexOf(median(localTimes));
   return {
     ...result,
     localMs: median(localTimes),
     remoteMs: median(remoteTimes),
     loadMs: median(loadTimes),
+    runs: { localMs: localTimes, remoteMs: remoteTimes, loadMs: loadTimes },
+    curve: curves[medianRun].map(([at, ms]) => [at, Math.round(ms * 1000) / 1000]),
   };
 }
 
@@ -224,10 +203,12 @@ function runChild(impl, trace) {
   return JSON.parse(out.stdout);
 }
 
-function rustVersion() {
-  const out = spawnSync('rustc', ['--version'], { encoding: 'utf8', cwd: packageDir });
+function version(command) {
+  const out = spawnSync(command, ['--version'], { encoding: 'utf8', cwd: packageDir });
   return out.status === 0 ? out.stdout.trim() : 'unknown';
 }
+
+const rustVersion = () => version('rustc');
 
 async function yjsVersion() {
   const pkg = JSON.parse(
@@ -241,7 +222,42 @@ const fmt = (n, digits = 0) =>
 const kib = (bytes) => `${fmt(bytes / 1024, 1)} KiB`;
 const mib = (bytes) => `${fmt(bytes / 1024 / 1024, 1)} MiB`;
 
+/** Everything the run measured, for the web app's benchmark page. */
+async function results(rows) {
+  const cpus = os.cpus();
+  const traces = [...new Set(rows.map((r) => r.trace))].map((trace) => {
+    const of = (impl) => rows.find((r) => r.trace === trace && r.impl === impl);
+    const entry = (r) => ({
+      localMs: r.runs.localMs.map((ms) => round(ms)),
+      remoteMs: r.runs.remoteMs.map((ms) => round(ms)),
+      loadMs: r.runs.loadMs.map((ms) => round(ms)),
+      stateBytes: r.stateBytes,
+      updateBytes: r.updateBytes,
+      memory: { wasmBytes: r.impl === 'own' ? r.wasm : 0, heapBytes: Math.max(r.heap, 0) },
+      curve: r.curve,
+    });
+    return { name: trace, ops: of('own').ops, mergeline: entry(of('own')), yjs: entry(of('yjs')) };
+  });
+  return {
+    schema: 1,
+    date: new Date().toISOString().slice(0, 10),
+    machine: {
+      cpu: cpus[0]?.model.trim() ?? 'unknown',
+      threads: cpus.length,
+      memoryGiB: Math.round(os.totalmem() / 2 ** 30),
+      os: os.version(),
+      node: process.version,
+      rustc: rustVersion(),
+      wasmBindgen: version('wasm-bindgen'),
+      yjs: await yjsVersion(),
+    },
+    traces,
+  };
+}
+
 async function main() {
+  const jsonFlag = process.argv.indexOf('--json');
+  const jsonFile = jsonFlag > -1 ? process.argv[jsonFlag + 1] : undefined;
   const rows = [];
   for (const trace of ['synthetic', 'automerge-paper']) {
     for (const impl of ['own', 'yjs']) {
@@ -271,6 +287,10 @@ async function main() {
     );
   }
   console.log(lines.join('\n'));
+  if (jsonFile) {
+    writeFileSync(jsonFile, `${JSON.stringify(await results(rows), null, 2)}\n`);
+    console.error(`wrote ${jsonFile}`);
+  }
 }
 
 if (process.argv[2] === '--child') {

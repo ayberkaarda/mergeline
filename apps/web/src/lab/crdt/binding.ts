@@ -1,0 +1,64 @@
+import type { WasmTextDoc } from '@mergeline/crdt-wasm';
+import { type FormEvent, type RefObject, useCallback, useEffect, useRef } from 'react';
+import { diffText, mapOffset } from './text';
+
+/** Applies one replacement typed into the field to the document (a delete, then an insert). */
+export type EditFn = (at: number, removed: number, inserted: string) => void;
+
+/**
+ * Binds a plain text field (`ref`) to a CRDT document and returns its input handler. Typing becomes one replacement on the document;
+ * changes from elsewhere rewrite the field and keep the selection where it was relative to the
+ * text around it. While the field's own edit is applied, the document passes through states the
+ * field never showed (a replacement deletes, then inserts): those are not written back, so the
+ * browser's selection after typing or replacing a selection stays as it is.
+ */
+export function usePlainTextBinding(
+  ref: RefObject<HTMLTextAreaElement | null>,
+  doc: WasmTextDoc,
+  edit: EditFn,
+): (event: FormEvent<HTMLTextAreaElement>) => void {
+  const applyingInput = useRef(false);
+  const sync = useRef<() => void>(() => undefined);
+
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    sync.current = () => {
+      if (applyingInput.current) return;
+      const text = doc.text();
+      if (element.value === text) return;
+      const change = diffText(element.value, text);
+      const focused = element.ownerDocument.activeElement === element;
+      const { selectionStart, selectionEnd } = element;
+      element.value = text;
+      if (focused) {
+        element.setSelectionRange(
+          mapOffset(selectionStart, change),
+          mapOffset(selectionEnd, change),
+        );
+      }
+    };
+    sync.current();
+    const stop = doc.onUpdate(() => sync.current());
+    return () => {
+      stop();
+      sync.current = () => undefined;
+    };
+  }, [ref, doc]);
+
+  return useCallback(
+    (event: FormEvent<HTMLTextAreaElement>) => {
+      const change = diffText(doc.text(), event.currentTarget.value);
+      if (!change) return;
+      applyingInput.current = true;
+      try {
+        edit(change.at, change.removed, change.inserted);
+      } finally {
+        applyingInput.current = false;
+      }
+      // Normally the document now reads exactly as the field and this changes nothing.
+      sync.current();
+    },
+    [doc, edit],
+  );
+}

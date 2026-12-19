@@ -24,6 +24,9 @@ describe('parseRoute', () => {
   });
 
   it('maps the OT vs CRDT comparison', () => {
+    expect(parseRoute('/benchmark')).toEqual({ name: 'benchmark' });
+    expect(parseRoute('/benchmark/')).toEqual({ name: 'benchmark' });
+    expect(routePath({ name: 'benchmark' })).toBe('/benchmark');
     expect(parseRoute('/compare')).toEqual({ name: 'compare' });
     expect(parseRoute('/compare/')).toEqual({ name: 'compare' });
     expect(routePath({ name: 'compare' })).toBe('/compare');

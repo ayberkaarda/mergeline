@@ -5,6 +5,7 @@ export type Route =
   | { readonly name: 'editor'; readonly id: string }
   | { readonly name: 'lab' }
   | { readonly name: 'timeline' }
+  | { readonly name: 'benchmark' }
   | { readonly name: 'compare' }
   | { readonly name: 'not-found'; readonly path: string };
 
@@ -16,6 +17,7 @@ export function parseRoute(pathname: string): Route {
   if (pathname === '/' || pathname === '') return { name: 'documents' };
   if (pathname === '/lab' || pathname === '/lab/') return { name: 'lab' };
   if (pathname === '/timeline' || pathname === '/timeline/') return { name: 'timeline' };
+  if (pathname === '/benchmark' || pathname === '/benchmark/') return { name: 'benchmark' };
   if (pathname === '/compare' || pathname === '/compare/') return { name: 'compare' };
   const match = DOCUMENT_PATH.exec(pathname);
   if (match?.[1]) return { name: 'editor', id: match[1] };
@@ -33,6 +35,8 @@ export function routePath(route: Route): string {
       return '/lab';
     case 'timeline':
       return '/timeline';
+    case 'benchmark':
+      return '/benchmark';
     case 'compare':
       return '/compare';
     case 'not-found':

@@ -71,11 +71,21 @@ interface RawDoc {
   free(): void;
 }
 
+interface Exports {
+  readonly memory?: { readonly buffer: ArrayBufferLike };
+}
+
 interface Bindings {
   WasmDoc: new (replica: number) => RawDoc;
-  initSync(input: { module: ArrayBuffer | ArrayBufferView }): unknown;
-  default(input?: { module_or_path: unknown }): Promise<unknown>;
+  initSync(input: { module: ArrayBuffer | ArrayBufferView }): Exports;
+  default(input?: { module_or_path: unknown }): Promise<Exports>;
 }
+
+/**
+ * The JavaScript bindings module that wasm-bindgen writes (`dist/wasm/mergeline_crdt.js`), for
+ * callers whose bundler imports it themselves.
+ */
+export type CrdtGlue = object;
 
 interface NodeFs {
   readFile(path: URL): Promise<Uint8Array>;
@@ -93,6 +103,7 @@ const FLAG_HAS_LEFT = 2;
 const FLAG_HAS_RIGHT = 4;
 
 let bindings: Bindings | undefined;
+let exportsOf: Exports | undefined;
 let loading: Promise<Bindings> | undefined;
 
 function isNode(): boolean {
@@ -100,16 +111,21 @@ function isNode(): boolean {
   return typeof proc?.versions?.node === 'string';
 }
 
-async function load(source: WasmSource | undefined): Promise<Bindings> {
-  const glue = (await import(/* @vite-ignore */ GLUE_URL.href)) as Bindings;
+async function load(
+  source: WasmSource | undefined,
+  importGlue: (() => Promise<CrdtGlue>) | undefined,
+): Promise<Bindings> {
+  const glue = (
+    importGlue ? await importGlue() : await import(/* @vite-ignore */ GLUE_URL.href)
+  ) as Bindings;
   if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
-    glue.initSync({ module: source });
+    exportsOf = glue.initSync({ module: source });
   } else if (source === undefined && isNode()) {
     const specifier = 'node:fs/promises';
     const fs = (await import(/* @vite-ignore */ specifier)) as NodeFs;
-    glue.initSync({ module: await fs.readFile(WASM_URL) });
+    exportsOf = glue.initSync({ module: await fs.readFile(WASM_URL) });
   } else {
-    await glue.default({ module_or_path: source ?? WASM_URL });
+    exportsOf = await glue.default({ module_or_path: source ?? WASM_URL });
   }
   return glue;
 }
@@ -117,16 +133,31 @@ async function load(source: WasmSource | undefined): Promise<Bindings> {
 /**
  * Loads and instantiates the WebAssembly module. Safe to call more than once; later calls
  * reuse the first instance.
+ *
+ * `importGlue` imports the wasm-bindgen bindings when a bundler has to see that import itself
+ * (the default path is resolved at run time, which bundlers leave alone); `source` is then the
+ * URL or bytes of the matching `.wasm` file.
  */
-export async function initCrdt(source?: WasmSource): Promise<void> {
+export async function initCrdt(
+  source?: WasmSource,
+  importGlue?: () => Promise<CrdtGlue>,
+): Promise<void> {
   if (bindings) return;
-  loading ??= load(source);
+  loading ??= load(source, importGlue);
   try {
     bindings = await loading;
   } catch (error) {
     loading = undefined;
     throw error;
   }
+}
+
+/**
+ * Size of the module's linear memory in bytes. It only grows, so the growth over a run is a
+ * high-water mark of what the documents needed. 0 before {@link initCrdt} has finished.
+ */
+export function crdtMemoryBytes(): number {
+  return exportsOf?.memory?.buffer.byteLength ?? 0;
 }
 
 /** True once {@link initCrdt} has finished. */

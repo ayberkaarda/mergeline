@@ -15,6 +15,9 @@ const EditorPage = lazy(() =>
 const LabPage = lazy(() =>
   import('./pages/LabPage').then((module) => ({ default: module.LabPage })),
 );
+const BenchmarkPage = lazy(() =>
+  import('./pages/BenchmarkPage').then((module) => ({ default: module.BenchmarkPage })),
+);
 const TimelinePage = lazy(() =>
   import('./pages/TimelinePage').then((module) => ({ default: module.TimelinePage })),
 );
@@ -49,7 +52,12 @@ const NAV: readonly NavItem[] = [
     path: routePath({ name: 'timeline' }),
     matches: (route) => route.name === 'timeline',
   },
-  { label: 'Benchmark', icon: 'benchmark' },
+  {
+    label: 'Benchmark',
+    icon: 'benchmark',
+    path: routePath({ name: 'benchmark' }),
+    matches: (route) => route.name === 'benchmark',
+  },
   {
     label: 'OT vs CRDT',
     icon: 'compare',
@@ -114,6 +122,10 @@ export function App() {
         ) : route.name === 'timeline' ? (
           <Suspense fallback={<p className="app-status">Loading the timeline…</p>}>
             <TimelinePage />
+          </Suspense>
+        ) : route.name === 'benchmark' ? (
+          <Suspense fallback={<p className="app-status">Loading the benchmark…</p>}>
+            <BenchmarkPage />
           </Suspense>
         ) : route.name === 'compare' ? (
           <Suspense fallback={<p className="app-status">Loading the comparison…</p>}>
