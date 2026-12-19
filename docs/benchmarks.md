@@ -3,17 +3,23 @@
 The own CRDT (`crates/mergeline-crdt`, compiled to WebAssembly through
 `packages/crdt-wasm`) against [Yjs](https://github.com/yjs/yjs) on two editing traces.
 
+The app's **Benchmark** page (`/benchmark`) shows this run as cards, a cumulative replay-time
+chart and every run, read from [`packages/crdt-wasm/bench/results.json`](../packages/crdt-wasm/bench/results.json),
+the harness output with machine and date. It can also run a smaller synthetic trace (20,000
+edits) against both engines in a Web Worker of the visitor's browser; those numbers are shown
+separately and labelled as that browser's run.
+
 ## Results
 
-Machine: AMD Ryzen 5 7600 (6 cores), 31 GiB RAM, Windows 11; Node v22.23.2;
-rustc 1.99.1 (release profile, LTO); wasm-bindgen 0.2.130; Yjs 13.6.33.
+Run on 2026-12-19. Machine: AMD Ryzen 5 7600 (6 cores, 12 threads), 31 GiB RAM, Windows 11 Pro;
+Node v22.23.2; rustc 1.99.1 (release profile, LTO); wasm-bindgen 0.2.130; Yjs 13.6.33.
 
 | Trace           | Implementation        |     Ops | Local ops/s | Remote ops/s | Load state | Encoded state | Sum of per-op updates |                       Memory |
 | --------------- | --------------------- | ------: | ----------: | -----------: | ---------: | ------------: | --------------------: | ---------------------------: |
-| synthetic       | mergeline-crdt (Wasm) | 100,000 |   1,419,499 |    1,886,365 |    12.2 ms |     371.5 KiB |           1,541.7 KiB |  6.4 MiB linear + 0.1 MiB JS |
-| synthetic       | Yjs                   | 100,000 |     175,890 |      266,513 |    10.7 ms |     242.7 KiB |           1,540.7 KiB |                   5.7 MiB JS |
-| automerge-paper | mergeline-crdt (Wasm) | 259,778 |   1,514,775 |    1,969,671 |     9.5 ms |     266.6 KiB |           3,655.6 KiB | 12.4 MiB linear + 0.1 MiB JS |
-| automerge-paper | Yjs                   | 259,778 |     159,226 |      231,748 |     4.9 ms |     218.2 KiB |           3,739.1 KiB |                   3.7 MiB JS |
+| synthetic       | mergeline-crdt (Wasm) | 100,000 |   1,378,379 |    1,948,786 |    12.1 ms |     371.5 KiB |           1,541.7 KiB |  6.4 MiB linear + 0.1 MiB JS |
+| synthetic       | Yjs                   | 100,000 |     175,785 |      266,420 |    11.1 ms |     242.7 KiB |           1,540.7 KiB |                   5.1 MiB JS |
+| automerge-paper | mergeline-crdt (Wasm) | 259,778 |   1,468,137 |    2,005,543 |     9.3 ms |     266.6 KiB |           3,655.6 KiB | 12.4 MiB linear + 0.1 MiB JS |
+| automerge-paper | Yjs                   | 259,778 |     179,014 |      277,919 |     4.8 ms |     218.2 KiB |           3,739.1 KiB |                   3.4 MiB JS |
 
 ## What is measured
 
@@ -51,8 +57,8 @@ editing replica, on the remote replica and on the loaded replica, which the harn
 
 ## Reading the numbers
 
-- Throughput is where the WebAssembly CRDT wins: about 9x on local edits and 7 to 8.5x when
-  applying remote updates. An edit is a chunk lookup and a short array insert in linear memory,
+- Throughput is where the WebAssembly CRDT wins: about 8x on local edits and 7x when applying
+  remote updates. An edit is a chunk lookup and a short array insert in linear memory,
   with no per-item JavaScript objects.
 - Loading a whole document in one update is not faster: Yjs integrates a run of characters as one
   item, while this CRDT integrates and validates each code unit, so Yjs loads the paper trace in
@@ -72,11 +78,15 @@ crate in `Cargo.lock`:
 ```sh
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
 pnpm install
-pnpm --filter @mergeline/crdt-wasm bench
+pnpm --filter @mergeline/crdt-wasm bench           # prints the table
+pnpm --filter @mergeline/crdt-wasm bench:publish   # also rewrites bench/results.json
 ```
 
 The harness (`packages/crdt-wasm/bench/run.mjs`) builds the WebAssembly module, runs every
-combination and prints the table above with a description of the machine it ran on.
+combination and prints the table above with a description of the machine it ran on. With
+`bench:publish` it also writes every run, the cumulative replay time of each median run and the
+machine and date to `bench/results.json`, which the Benchmark page reads; the table above is the
+same run.
 
 ## Sync protocol
 
