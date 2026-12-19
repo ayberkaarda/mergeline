@@ -1,3 +1,4 @@
+import { presenceUser } from '@mergeline/editor';
 import {
   decodeMessage,
   type FrameOutcome,
@@ -496,11 +497,8 @@ export class LabSession {
       // Lost frames are repaired by the next handshake.
       resyncIntervalMs: 1500,
     });
-    provider.awareness.setLocalStateField('user', {
-      name: `Client ${letter}`,
-      color: '#808080',
-      slot,
-    });
+    // The same presence fields as the app: carets and selections render through one path.
+    provider.awareness.setLocalStateField('user', presenceUser({ name: `Client ${letter}`, slot }));
     this.inspector.attach(slot, letter, doc, provider, seed);
     const onChange = () => this.#changed();
     provider.on('status', onChange);
