@@ -74,7 +74,8 @@ export function DocumentListPage({ currentId }: { readonly currentId?: string | 
       )}
       {documents.status === 'ready' && documents.value.length === 0 && (
         <p className="documents__empty">
-          No documents yet. Everything you write stays on this device.
+          No documents yet. Documents are stored on this device and sync through the relay whenever
+          you are online.
         </p>
       )}
       {documents.status === 'ready' && documents.value.length > 0 && visible.length === 0 && (

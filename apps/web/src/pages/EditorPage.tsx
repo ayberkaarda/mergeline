@@ -12,6 +12,7 @@ import { SyncStatus } from '../components/SyncStatus';
 import { useDocumentMeta, useOpenDocument, useSaveState } from '../hooks';
 import { registerPendingWork } from '../pendingWork';
 import { describeError, useStore } from '../storeContext';
+import { useSync } from '../sync/useSync';
 import { Icon, LockBadge } from '../ui';
 
 /** Delay before content edits bump the document's "updated" time in the list. */
@@ -117,6 +118,7 @@ function OpenDocument({
   const opened = useOpenDocument(store, meta.id);
   const doc = opened.status === 'ready' ? opened.value : undefined;
   const contentState = useSaveState(doc);
+  const sync = useSync(doc, store);
   const [titleDirty, setTitleDirty] = useState(false);
 
   useTouchOnSave(doc, meta.id);
@@ -141,7 +143,7 @@ function OpenDocument({
         </nav>
         <span className="sc-spacer" />
         <div className="editor-page__status">
-          <SyncStatus />
+          <SyncStatus state={sync.state} queued={sync.queued} peers={sync.peers} />
           <LockBadge state="off" />
         </div>
       </header>

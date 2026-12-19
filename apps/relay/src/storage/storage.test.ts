@@ -1,3 +1,4 @@
+import pg from 'pg';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -117,12 +118,100 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
     expect(Array.from(snapshot!.bytes)).toEqual([5, 5]);
   });
 
+  it('keeps the latest snapshot only', async () => {
+    const id = doc('retention');
+    await storage.putSnapshot(id, 2, Uint8Array.of(2));
+    await storage.putSnapshot(id, 7, Uint8Array.of(7));
+    // Pretend the newest one is gone: no older snapshot may be left behind.
+    await storage.putSnapshot(id, 1, Uint8Array.of(1));
+    expect((await storage.latestSnapshot(id))?.uptoSeq).toBe(7);
+  });
+
   it('serializes concurrent appends', async () => {
     const id = doc('concurrent');
     const seqs = await Promise.all(
       Array.from({ length: 10 }, (_, i) => storage.appendUpdate(id, Uint8Array.of(i), 'c')),
     );
     expect([...seqs].sort((x, y) => x - y)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  });
+});
+
+function uniqueLockKey(): number {
+  return 100_000 + Math.floor(Math.random() * 1_000_000_000);
+}
+
+describe.skipIf(!postgresUrl)('postgres single writer', () => {
+  it('lets only one relay claim a database at a time', async () => {
+    // A key of its own, so parallel test files never contend for the relay's lock.
+    const lockKey = uniqueLockKey();
+    const first = new PostgresStorage(postgresUrl ?? '', { lockKey });
+    const second = new PostgresStorage(postgresUrl ?? '', { lockKey });
+    try {
+      await first.claimSingleWriter();
+      await expect(second.claimSingleWriter()).rejects.toThrow(/another relay/);
+      await first.close();
+      await expect(second.claimSingleWriter()).resolves.toBeUndefined();
+    } finally {
+      await first.close().catch(() => undefined);
+      await second.close();
+    }
+  });
+});
+
+describe.skipIf(!postgresUrl)('postgres lock loss', () => {
+  it('reports losing the lock and refuses further writes', async () => {
+    const lockKey = uniqueLockKey();
+    const storage = new PostgresStorage(postgresUrl ?? '', { lockKey });
+    await storage.migrate();
+    let lost: Error | undefined;
+    await storage.claimSingleWriter((error) => (lost = error));
+    try {
+      // Kill the backend that holds the advisory lock.
+      const client = new pg.Client({ connectionString: postgresUrl });
+      await client.connect();
+      await client.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_locks
+         WHERE locktype = 'advisory' AND objid = $1 AND pid <> pg_backend_pid()`,
+        [lockKey],
+      );
+      await client.end();
+      for (let i = 0; i < 100 && !lost; i++) await new Promise((done) => setTimeout(done, 20));
+      expect(lost).toBeDefined();
+      await expect(storage.appendUpdate('lock-lost', Uint8Array.of(1), 'c')).rejects.toThrow();
+    } finally {
+      await storage.close();
+    }
+  });
+});
+
+describe('sqlite migration to v3', () => {
+  it('starts the sequence counter after a snapshot whose updates were pruned', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mergeline-'));
+    const path = join(dir, 'v2.db');
+    try {
+      const v2 = new DatabaseSync(path);
+      v2.exec(MIGRATIONS_TABLE_SQL);
+      for (const migration of sqliteMigrations.slice(0, 2)) {
+        v2.exec(migration.sql);
+        v2.prepare('INSERT INTO schema_migrations VALUES (?, ?, 0)').run(
+          migration.version,
+          migration.name,
+        );
+      }
+      v2.prepare('INSERT INTO snapshot VALUES (?, ?, ?)').run('pruned', 5, Uint8Array.of(1));
+      v2.prepare('INSERT INTO snapshot VALUES (?, ?, ?)').run('mixed', 3, Uint8Array.of(1));
+      v2.prepare('INSERT INTO doc VALUES (?, ?)').run('mixed', 9);
+      v2.close();
+
+      const storage = new SqliteStorage(path);
+      await storage.migrate();
+      expect(await storage.lastSeq('pruned')).toBe(5);
+      expect(await storage.appendUpdate('pruned', Uint8Array.of(6), 'c')).toBe(6);
+      expect(await storage.lastSeq('mixed')).toBe(9);
+      await storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -10,6 +10,7 @@ const RELAY_URL = 'http://127.0.0.1:8787';
 const relayProxy = {
   '/rooms/': { target: RELAY_URL, ws: true },
   '/healthz': { target: RELAY_URL },
+  '/token': { target: RELAY_URL },
 };
 
 export default defineConfig({
@@ -47,7 +48,7 @@ export default defineConfig({
         globPatterns: ['**/*.{js,css,html,svg,png,webmanifest}', '**/*-latin-*.woff2'],
         navigateFallback: '/index.html',
         // Relay endpoints must always hit the network.
-        navigateFallbackDenylist: [/^\/rooms\//, /^\/healthz(?:\?|$)/],
+        navigateFallbackDenylist: [/^\/rooms\//, /^\/healthz(?:\?|$)/, /^\/token(?:\?|$)/],
         cleanupOutdatedCaches: true,
         // The first install controls the open page at once; later versions wait for the prompt.
         clientsClaim: true,
