@@ -35,6 +35,8 @@ export interface SyncError {
 export type SyncProviderEvents = {
   status: (status: SyncStatus) => void;
   error: (error: SyncError) => void;
+  /** The number of unacknowledged local updates ({@link SyncProvider.pendingUpdates}) changed. */
+  pending: (count: number) => void;
 };
 
 export type TokenSource = string | (() => string | Promise<string>);
@@ -120,6 +122,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #outstanding = new Map<number, { keys: QueueKey[]; sentAt: number }>();
   #nextRef = 1;
   #queueFailed = false;
+  #lastPendingCount = 0;
   /** Local updates seen but not yet through the work queue. */
   #unsent = 0;
   /** Serializes queue writes, flushes and acknowledgements. */
@@ -250,6 +253,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       for (const entry of entries) {
         if (entry.writer === this.#writer) this.#nextId = Math.max(this.#nextId, entry.id + 1);
       }
+      this.#emitPending();
       Y.transact(
         this.doc,
         () => {
@@ -398,6 +402,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       await this.#persist();
       if (this.#handshaken && this.#transport) this.#sendUpdate(update, [key]);
       this.#updateSyncStatus();
+      this.#emitPending();
     });
   };
 
@@ -556,7 +561,14 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     }, delay);
   }
 
+  #emitPending(): void {
+    if (this.#pending.length === this.#lastPendingCount) return;
+    this.#lastPendingCount = this.#pending.length;
+    this.emit('pending', [this.#pending.length]);
+  }
+
   #updateSyncStatus(): void {
+    this.#emitPending();
     if (!this.#handshaken || !this.#transport) return;
     const busy = this.#outstanding.size > 0 || this.#awaitingDiff || this.#unsent > 0;
     this.#setStatus(busy ? 'syncing' : 'synced');
