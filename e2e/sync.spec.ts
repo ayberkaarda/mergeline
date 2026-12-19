@@ -1,7 +1,8 @@
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { createDocument, editorContent } from './helpers';
 
-const syncStatus = (page: Page) => page.locator('.sync-indicator');
+const syncStatus = (page: Page) => page.locator('.sync-status__state');
+const peers = (page: Page) => page.locator('.sync-status__peers');
 
 /** Opens a document by link in a fresh browser profile, as a collaborator would. */
 async function join(browser: Browser, path: string) {
@@ -29,7 +30,12 @@ test('two browsers converge after concurrent edits, offline edits and a late joi
   await expect(syncStatus(a)).toHaveText('Synced');
 
   const { context: bob, page: b } = await join(browser, path);
-  await expect(a.locator('.presence-count')).toHaveText('1 other online');
+  await expect(peers(a)).toHaveText('1 other online');
+
+  // A rename travels with the document.
+  await a.getByRole('textbox', { name: 'Document title' }).fill('Shared notes');
+  await a.getByRole('textbox', { name: 'Document title' }).press('Enter');
+  await expect(b.getByRole('textbox', { name: 'Document title' })).toHaveValue('Shared notes');
 
   // Concurrent edits from both sides.
   await Promise.all([typeAtEnd(a, 'Alice was here. '), typeAtEnd(b, 'Bob too. ')]);
@@ -42,7 +48,7 @@ test('two browsers converge after concurrent edits, offline edits and a late joi
   // Bob goes offline and keeps typing; Alice keeps typing too.
   await bob.setOffline(true);
   await expect(syncStatus(b)).toHaveText('Offline');
-  await expect(a.locator('.presence-count')).toHaveCount(0);
+  await expect(peers(a)).toHaveCount(0);
   await typeAtEnd(b, 'Written offline. ');
   await typeAtEnd(a, 'Meanwhile online. ');
   await expect(editorContent(a)).not.toContainText('Written offline.');
