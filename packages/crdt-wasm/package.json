@@ -12,7 +12,7 @@
     }
   },
   "scripts": {
-    "build": "node scripts/build-wasm.mjs",
+    "build:wasm": "node scripts/build-wasm.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/build-wasm.mjs --optional && vitest run",
     "bench": "node scripts/build-wasm.mjs && node --expose-gc bench/run.mjs"
