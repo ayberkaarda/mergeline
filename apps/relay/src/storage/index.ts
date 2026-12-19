@@ -3,7 +3,14 @@ import { PostgresStorage } from './postgres.js';
 import { SqliteStorage } from './sqlite.js';
 import type { Storage } from './types.js';
 
-export type { SnapshotRecord, Storage, StorageKind, UpdateRecord } from './types.js';
+export type {
+  ReadUpdatesOptions,
+  SnapshotRecord,
+  Storage,
+  StorageKind,
+  UpdatePage,
+  UpdateRecord,
+} from './types.js';
 export { PostgresStorage } from './postgres.js';
 export { SqliteStorage } from './sqlite.js';
 
@@ -12,7 +19,7 @@ export async function openStorage(
   config: Pick<RelayConfig, 'databaseUrl' | 'sqlitePath'>,
 ): Promise<Storage> {
   const storage = config.databaseUrl
-    ? new PostgresStorage(config.databaseUrl)
+    ? new PostgresStorage(config.databaseUrl, { onIdleError: logIdleError })
     : new SqliteStorage(config.sqlitePath);
   try {
     await storage.migrate();
@@ -21,4 +28,15 @@ export async function openStorage(
     throw error;
   }
   return storage;
+}
+
+function logIdleError(error: Error): void {
+  console.error(
+    JSON.stringify({
+      time: new Date().toISOString(),
+      level: "warn",
+      msg: "postgres idle client error",
+      error: error.message,
+    }),
+  );
 }
