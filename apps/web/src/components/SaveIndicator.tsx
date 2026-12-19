@@ -1,4 +1,5 @@
 import type { SaveState } from '@mergeline/editor';
+import { Button } from '../ui';
 
 const LABELS: Record<SaveState, string> = {
   loading: 'Loading…',
@@ -33,10 +34,11 @@ export function SaveIndicator({
       >
         {LABELS[state]}
       </span>
+      {state === 'saved' && <span className="save-indicator__where">in this browser</span>}
       {state === 'error' && onRetry && (
-        <button type="button" className="button button--quiet" onClick={onRetry}>
+        <Button variant="ghost" size="sm" onClick={onRetry}>
           Retry save
-        </button>
+        </Button>
       )}
     </span>
   );

@@ -36,7 +36,7 @@ test('reloads offline from the service worker with the document intact', async (
   await expect(saveStatus(page)).toHaveText('Saved');
 
   // Navigating to the list and opening a deep link both work without a network.
-  await page.getByRole('link', { name: '← Documents' }).click();
+  await page.getByRole('link', { name: 'Back to documents' }).click();
   await expect(page.getByRole('link', { name: /Offline draft/ })).toBeVisible();
   const deepLink = await page.goto(path);
   expect(deepLink?.fromServiceWorker()).toBe(true);
