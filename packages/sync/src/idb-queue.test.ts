@@ -1,7 +1,7 @@
 import { IDBFactory } from 'fake-indexeddb';
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
-import { IndexedDbQueueStore } from './idb-queue.js';
+import { IndexedDbQueueStore, LEGACY_WRITER, purgeOutboundQueue } from './idb-queue.js';
 import { MemoryQueueStore, type OutboundQueueStore } from './queue.js';
 
 const bytes = (...values: number[]) => Uint8Array.from(values);
@@ -24,6 +24,43 @@ describe('IndexedDbQueueStore', () => {
     expect(await b.load()).toEqual([{ writer: 'w', id: 1, update: bytes(9) }]);
     await reopened.close();
     await b.close();
+  });
+
+  it('migrates rows from the version 1 schema', async () => {
+    const indexedDB = new IDBFactory();
+    await new Promise<void>((resolve, reject) => {
+      const open = indexedDB.open('mergeline-sync', 1);
+      open.onupgradeneeded = () => {
+        const store = open.result.createObjectStore('outbound', { keyPath: ['docId', 'id'] });
+        store.put({ docId: 'doc', id: 1, update: bytes(1) });
+        store.put({ docId: 'other', id: 1, update: bytes(2) });
+      };
+      open.onsuccess = () => {
+        open.result.close();
+        resolve();
+      };
+      open.onerror = () => reject(open.error);
+    });
+    const store = new IndexedDbQueueStore('doc', { indexedDB });
+    expect(await store.load()).toEqual([{ writer: LEGACY_WRITER, id: 1, update: bytes(1) }]);
+    await store.append({ writer: 'tab', id: 1, update: bytes(3) });
+    await store.remove([{ writer: LEGACY_WRITER, id: 1 }]);
+    expect(await store.load()).toEqual([{ writer: 'tab', id: 1, update: bytes(3) }]);
+    await store.close();
+  });
+
+  it('purges every writer of one document', async () => {
+    const indexedDB = new IDBFactory();
+    const store = new IndexedDbQueueStore('doc', { indexedDB });
+    const other = new IndexedDbQueueStore('other', { indexedDB });
+    await store.append({ writer: 'a', id: 1, update: bytes(1) });
+    await store.append({ writer: 'b', id: 1, update: bytes(2) });
+    await other.append({ writer: 'a', id: 1, update: bytes(3) });
+    await purgeOutboundQueue('doc', { indexedDB });
+    expect(await store.load()).toEqual([]);
+    expect(await other.load()).toHaveLength(1);
+    await store.close();
+    await other.close();
   });
 
   it('uses the global indexedDB by default', async () => {

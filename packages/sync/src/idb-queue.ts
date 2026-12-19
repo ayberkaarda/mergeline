@@ -77,12 +77,58 @@ export class IndexedDbQueueStore implements OutboundQueueStore {
   }
 }
 
+/** Writer id given to rows from the first schema, which had no writer. */
+export const LEGACY_WRITER = 'legacy';
+
+/**
+ * Version 1 keyed rows by `[docId, id]`; version 2 adds the writer. The upgrade copies version 1
+ * rows into the new store under {@link LEGACY_WRITER}, inside the upgrade transaction, so it is
+ * atomic: either every row moves or the database stays at version 1.
+ */
 function openDatabase(factory: IDBFactory, name: string): Promise<IDBDatabase> {
-  const open = factory.open(name, 1);
-  open.onupgradeneeded = () => {
-    open.result.createObjectStore(STORE, { keyPath: ['docId', 'writer', 'id'] });
+  const open = factory.open(name, 2);
+  open.onupgradeneeded = (event) => {
+    const db = open.result;
+    const create = () => db.createObjectStore(STORE, { keyPath: ['docId', 'writer', 'id'] });
+    if (event.oldVersion < 1) {
+      create();
+      return;
+    }
+    if (event.oldVersion === 1) {
+      const legacy = open.transaction!.objectStore(STORE);
+      const read = legacy.getAll();
+      read.onsuccess = () => {
+        const rows = read.result as Array<{ docId: string; id: number; update: Uint8Array }>;
+        db.deleteObjectStore(STORE);
+        const store = create();
+        for (const row of rows) store.put({ ...row, writer: LEGACY_WRITER } satisfies Row);
+      };
+    }
   };
   return request(open);
+}
+
+/**
+ * Deletes every queued update of a document, for every writer. Call it when the document is
+ * deleted on this device, so a later document with the same id cannot resurrect old edits.
+ */
+export async function purgeOutboundQueue(
+  docId: string,
+  options: IndexedDbQueueStoreOptions = {},
+): Promise<void> {
+  const factory = options.indexedDB ?? globalThis.indexedDB;
+  const db = await openDatabase(factory, options.dbName ?? 'mergeline-sync');
+  try {
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).delete(IDBKeyRange.bound([docId], [docId, []]));
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+    });
+  } finally {
+    db.close();
+  }
 }
 
 function request<T>(req: IDBRequest): Promise<T> {
