@@ -1,0 +1,46 @@
+name: mergeline
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: mergeline
+      POSTGRES_PASSWORD: mergeline
+      POSTGRES_DB: mergeline
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U mergeline -d mergeline']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  relay:
+    build:
+      context: ..
+      dockerfile: apps/relay/Dockerfile
+    image: mergeline-relay:local
+    restart: on-failure
+    environment:
+      PORT: '8787'
+      DATABASE_URL: postgres://mergeline:mergeline@postgres:5432/mergeline
+    ports:
+      - '${RELAY_PORT:-8787}:8787'
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+    image: mergeline-web:local
+    ports:
+      - '${WEB_PORT:-8080}:80'
+    depends_on:
+      relay:
+        condition: service_healthy
+
+volumes:
+  pgdata:

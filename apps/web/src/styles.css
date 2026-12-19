@@ -1,0 +1,28 @@
+:root {
+  color-scheme: dark;
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    sans-serif;
+  background: #0f1114;
+  color: #e6e8eb;
+}
+
+body {
+  margin: 0;
+}
+
+.shell {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 4rem 1.5rem;
+}
+
+.tagline {
+  font-size: 1.125rem;
+}
+
+.muted {
+  color: #9aa3ad;
+}
