@@ -1,4 +1,4 @@
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { contentToPlainText } from '@mergeline/editor';
 import { locate, textNodes } from './content';
 import { prng } from './random';
@@ -6,20 +6,49 @@ import { scenarioById, SCENARIOS } from './scenarios';
 import * as Y from 'yjs';
 import { ackTimeoutFor, changesDocument, LabSession, type Replica } from './session';
 
-/** A started session, destroyed when the calling test finishes (also for concurrent tests). */
-function lab(seed = 1, onFinished: (cleanup: () => void) => void = onTestFinished) {
+/*
+ * Every test runs on virtual time: links, backoff, acknowledgement timeouts and scripts all use
+ * timers, and the clock only moves when a test advances it. A run is the same on a fast laptop
+ * and on a loaded CI machine; the budgets below are simulated milliseconds, not wall time.
+ */
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** Simulated time per step while waiting. */
+const TICK_MS = 10;
+
+/** A started session, destroyed when the test finishes. */
+function lab(seed = 1) {
   const session = new LabSession({ random: prng(seed), notifyDelayMs: 0 });
   session.start();
-  onFinished(() => session.destroy());
+  onTestFinished(() => session.destroy());
   return session;
 }
 
-async function waitFor(condition: () => boolean, timeoutMs = 10_000, what = 'condition') {
-  const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+/** Lets `ms` of simulated time pass. */
+const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+/** Advances simulated time until `condition` holds, failing after `budgetMs` of it. */
+async function waitFor(condition: () => boolean, budgetMs = 30_000, what = 'condition') {
+  for (let elapsed = 0; !condition(); elapsed += TICK_MS) {
+    if (elapsed > budgetMs) throw new Error(`no ${what} within ${budgetMs} ms of simulated time`);
+    await advance(TICK_MS);
   }
+}
+
+/** Advances simulated time until `promise` settles, and returns its result. */
+async function drive<T>(promise: Promise<T>, budgetMs = 60_000): Promise<T> {
+  let settled = false;
+  const tracked = promise.finally(() => {
+    settled = true;
+  });
+  tracked.catch(() => undefined);
+  await waitFor(() => settled, budgetMs, 'end of the run');
+  return tracked;
 }
 
 const converged = (session: LabSession) => () =>
@@ -79,7 +108,7 @@ describe('LabSession', () => {
     await waitFor(converged(session), 15_000, 'initial sync');
     for (let i = 0; i < 6; i++) {
       typeAt(replica(session, i % 2 ? 'A' : 'B'), 'Friday', `${i}`);
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await advance(30);
     }
     await waitFor(converged(session), 20_000, 'converged over a lossy link');
     expect(session.getSnapshot().replicas[0]?.stats.dropped).toBeGreaterThan(0);
@@ -106,7 +135,7 @@ describe('LabSession', () => {
     const session = lab();
     const diverged: boolean[] = [];
     session.subscribe(() => diverged.push(session.getSnapshot().verdict.state === 'diverged'));
-    await session.play(scenarioById('same-sentence'));
+    await drive(session.play(scenarioById('same-sentence')));
     await waitFor(converged(session), 15_000, 'scenario converged');
     expect(diverged).toContain(true);
     const text = contentToPlainText(replica(session, 'A').doc);
@@ -114,24 +143,20 @@ describe('LabSession', () => {
     expect(contentToPlainText(replica(session, 'B').doc)).toBe(text);
   }, 30_000);
 
-  it.concurrent.for(
-    SCENARIOS.map((scenario) => scenario.id).filter((id) => id !== 'same-sentence'),
-  )(
+  it.each(SCENARIOS.map((scenario) => scenario.id).filter((id) => id !== 'same-sentence'))(
     'plays the %s scenario and ends converged',
-    { timeout: 40_000 },
-    async (id, { onTestFinished: finished }) => {
-      const session = lab(3, finished);
-      await session.play(scenarioById(id));
+    async (id) => {
+      const session = lab(3);
+      await drive(session.play(scenarioById(id)));
       session.healAll();
-      await waitFor(converged(session), 20_000, `${id} converged`);
+      await waitFor(converged(session), 30_000, `${id} converged`);
     },
   );
 
-  it.concurrent.for([1, 2, 3, 4, 5])(
+  it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])(
     'ends converged after random cuts and edits (seed %i)',
-    { timeout: 40_000 },
-    async (seed, { expect, onTestFinished: finished }) => {
-      const session = lab(seed, finished);
+    async (seed) => {
+      const session = lab(seed);
       session.setClientCount(3);
       const random = prng(seed * 7919);
       for (const r of session.replicas) {
@@ -141,12 +166,35 @@ describe('LabSession', () => {
           dropPercent: Math.floor(random() * 15),
         });
       }
-      await session.fuzz(60, seed);
-      await waitFor(converged(session), 25_000, `seed ${seed} converged`);
+      await drive(session.fuzz(60, seed));
+      await waitFor(converged(session), 30_000, `seed ${seed} converged`);
       const texts = session.replicas.map((r) => textNodes(r.doc).map(String).join('\n'));
       expect(new Set(texts).size).toBe(1);
+      // The fuzzer really cut cables: some client had to connect again.
+      expect(session.getSnapshot().replicas.some((r) => r.stats.connections > 1)).toBe(true);
     },
   );
+
+  it('stays converged through the periodic handshakes of an idle room with deletions', async () => {
+    const session = lab(4);
+    session.setClientCount(3);
+    for (const r of session.replicas) session.setNetwork(r.slot, { latencyMs: 40, jitterMs: 20 });
+    await waitFor(converged(session), 30_000, 'late joiner synced');
+    for (const r of session.replicas) {
+      const spot = locate(r.doc, 'release');
+      spot.text.delete(spot.index, 2 + r.letter.charCodeAt(0) - 65);
+    }
+    await waitFor(converged(session), 30_000, 'converged after deletions');
+    // Every client re-handshakes every 1.5 s and receives the delete set again; that repeat is
+    // not a change on its way, so the verdict must not flip to "syncing" while nothing happens.
+    const seen = new Set<string>();
+    for (let elapsed = 0; elapsed < 6_000; elapsed += TICK_MS) {
+      await advance(TICK_MS);
+      seen.add(session.getSnapshot().verdict.state);
+    }
+    expect([...seen]).toEqual(['converged']);
+    expect(session.getSnapshot().replicas.every((r) => r.stats.framesDown > 6)).toBe(true);
+  });
 
   it('keeps every client in its own document', async () => {
     const session = lab();
@@ -154,7 +202,7 @@ describe('LabSession', () => {
     expect(a?.doc).not.toBe(b?.doc);
     session.setConnected('b', false);
     typeAt(replica(session, 'A'), 'Friday', 'only A ');
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await advance(50);
     expect(contentToPlainText(replica(session, 'B').doc)).not.toContain('only A');
   });
 
@@ -173,10 +221,10 @@ describe('LabSession', () => {
       }
       session.setClientCount(4);
       expect(session.replicas).toHaveLength(2);
-      await playing;
+      await drive(playing);
       expect(session.getSnapshot().playing).toBe(false);
       await waitFor(converged(session), 15_000, 'converged after a failed script');
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await advance(50);
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
