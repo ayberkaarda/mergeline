@@ -104,7 +104,7 @@ export class YjsDocument implements CollaborativeDocument {
   }
 
   toPlainText(): string {
-    return blocksToPlainText(this.ydoc.getXmlFragment(CONTENT_FIELD));
+    return contentToPlainText(this.ydoc);
   }
 
   async destroy(): Promise<void> {
@@ -216,6 +216,11 @@ export class YjsDocument implements CollaborativeDocument {
     this.#state = state;
     for (const listener of this.#listeners) listener(state);
   }
+}
+
+/** Plain-text rendering of a document's content, one line per block. */
+export function contentToPlainText(doc: Y.Doc): string {
+  return blocksToPlainText(doc.getXmlFragment(CONTENT_FIELD));
 }
 
 /** Inline nodes stored as XML elements inside a text block. */
