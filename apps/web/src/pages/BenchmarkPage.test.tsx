@@ -36,8 +36,8 @@ describe('BenchmarkPage', () => {
     render(<BenchmarkPage />);
     const card = screen.getByRole('region', { name: 'Memory after replay' });
     const text = card.textContent ?? '';
-    expect(text).toContain('WASM linear memory growth, a high-water mark');
-    expect(text).toContain('JS heap growth after a forced garbage collection');
+    expect(text).toContain('WASM linear memory, a high-water mark');
+    expect(text).toContain('JS heap after a forced garbage collection');
     expect(text).toContain('Measured differently');
     expect(text).not.toMatch(/more memory|less memory|is better|×/);
     expect(within(card).queryByRole('img')).toBeNull();

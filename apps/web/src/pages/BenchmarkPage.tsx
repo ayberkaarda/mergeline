@@ -253,18 +253,18 @@ function MemoryCard({
           'ours',
           mergeline.memory ? `${mib(mergeline.memory.wasmBytes)} MiB` : '–',
           mergeline.memory
-            ? `WASM linear memory growth, a high-water mark; plus ${mib(mergeline.memory.heapBytes)} MiB JS heap`
+            ? `WASM linear memory, a high-water mark, plus ${mib(mergeline.memory.heapBytes)} MiB JS heap`
             : 'not measured',
         )}
         {row(
           ENGINE_NAMES.yjs,
           'base',
           yjs.memory ? `${mib(yjs.memory.heapBytes)} MiB` : '–',
-          yjs.memory ? 'JS heap growth after a forced garbage collection' : 'not measured',
+          yjs.memory ? 'JS heap after a forced garbage collection' : 'not measured',
         )}
       </dl>
       <p className="sc-verdict">
-        Measured differently <span>no ratio between them; see the benchmark notes</span>
+        Measured differently <span>so no ratio is drawn</span>
       </p>
     </section>
   );
@@ -430,12 +430,12 @@ function AllMeasurements({
     ['Encoded state, KiB', (result) => kib(result.stateBytes)],
     ['Sum of per-edit updates, KiB', (result) => kib(result.updateBytes)],
     [
-      'Memory growth after replay, MiB (measured differently per engine)',
+      'Memory after replay, MiB (method differs)',
       (result) =>
         result.memory
           ? result.memory.wasmBytes > 0
-            ? `${mib(result.memory.wasmBytes)} WASM linear (high-water) + ${mib(result.memory.heapBytes)} JS heap`
-            : `${mib(result.memory.heapBytes)} JS heap (after GC)`
+            ? `${mib(result.memory.wasmBytes)} WASM high-water + ${mib(result.memory.heapBytes)} JS`
+            : `${mib(result.memory.heapBytes)} JS heap after GC`
           : '–',
     ],
   ];
