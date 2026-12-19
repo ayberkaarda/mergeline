@@ -12,6 +12,9 @@ import { BrandMark, Icon, type IconName } from './ui';
 const EditorPage = lazy(() =>
   import('./pages/EditorPage').then((module) => ({ default: module.EditorPage })),
 );
+const LabPage = lazy(() =>
+  import('./pages/LabPage').then((module) => ({ default: module.LabPage })),
+);
 
 interface NavItem {
   readonly label: string;
@@ -28,7 +31,12 @@ const NAV: readonly NavItem[] = [
     path: routePath({ name: 'documents' }),
     matches: (route) => route.name === 'documents' || route.name === 'editor',
   },
-  { label: 'Lab', icon: 'lab' },
+  {
+    label: 'Lab',
+    icon: 'lab',
+    path: routePath({ name: 'lab' }),
+    matches: (route) => route.name === 'lab',
+  },
   { label: 'Timeline', icon: 'timeline' },
   { label: 'Benchmark', icon: 'benchmark' },
   { label: 'OT vs CRDT', icon: 'compare' },
@@ -72,34 +80,52 @@ export function App() {
           )}
         </nav>
         <span className="sc-spacer" />
+        {route.name === 'lab' && (
+          <span className="lab-topnote">Simulated in this tab · no real network</span>
+        )}
         <ThemeToggle />
       </header>
       <UpdateBanner />
-      <StoreProvider>
-        <div className="sc-body app-body" data-view={viewOf(route)}>
-          <DocumentListPage currentId={route.name === 'editor' ? route.id : undefined} />
-          <main className="sc-main app-main">
-            {route.name === 'documents' && <NoDocumentOpen />}
-            {route.name === 'editor' && (
-              <Suspense fallback={<p className="app-status">Loading editor…</p>}>
-                <EditorPage id={route.id} />
-              </Suspense>
-            )}
-            {route.name === 'not-found' && (
-              <section className="notice not-found">
-                <h1 className="notice__title">Page not found</h1>
-                <p className="notice__text">Nothing lives at this address.</p>
-                <div className="notice__actions">
-                  <Link to="/" className="button">
-                    Back to documents
-                  </Link>
-                </div>
-              </section>
-            )}
-          </main>
+      {route.name === 'lab' ? (
+        <div className="sc-body app-body lab-body">
+          <Suspense fallback={<p className="app-status">Loading the lab…</p>}>
+            <LabPage />
+          </Suspense>
         </div>
-      </StoreProvider>
+      ) : (
+        <Workspace route={route} />
+      )}
     </div>
+  );
+}
+
+/** Documents list and the editor, which share the document store. */
+function Workspace({ route }: { readonly route: Route }) {
+  return (
+    <StoreProvider>
+      <div className="sc-body app-body" data-view={viewOf(route)}>
+        <DocumentListPage currentId={route.name === 'editor' ? route.id : undefined} />
+        <main className="sc-main app-main">
+          {route.name === 'documents' && <NoDocumentOpen />}
+          {route.name === 'editor' && (
+            <Suspense fallback={<p className="app-status">Loading editor…</p>}>
+              <EditorPage id={route.id} />
+            </Suspense>
+          )}
+          {route.name === 'not-found' && (
+            <section className="notice not-found">
+              <h1 className="notice__title">Page not found</h1>
+              <p className="notice__text">Nothing lives at this address.</p>
+              <div className="notice__actions">
+                <Link to="/" className="button">
+                  Back to documents
+                </Link>
+              </div>
+            </section>
+          )}
+        </main>
+      </div>
+    </StoreProvider>
   );
 }
 
