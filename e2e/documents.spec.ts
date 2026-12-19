@@ -29,7 +29,7 @@ test('creates, renames and deletes documents', async ({ page }) => {
   await expect(page.getByText('No documents yet.', { exact: false })).toBeVisible();
 
   await page.goto(path);
-  await expect(page.getByRole('heading', { name: 'Document not found' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Not on this device yet' })).toBeVisible();
 });
 
 test('formats blocks and keeps content across reloads', async ({ page }) => {
@@ -49,4 +49,46 @@ test('formats blocks and keeps content across reloads', async ({ page }) => {
   await page.reload();
   await expect(content.locator('h1')).toHaveText('Agenda');
   await expect(content.locator('ul > li')).toHaveText(['First item', 'Second item']);
+});
+
+test('opens a document id this device does not know yet', async ({ page }) => {
+  await page.goto('/d/shared-from-a-friend');
+  await expect(page.getByRole('heading', { name: 'Not on this device yet' })).toBeVisible();
+  await page.getByRole('button', { name: 'Open document' }).click();
+  await expect(editorContent(page)).toBeVisible();
+  await editorContent(page).click();
+  await page.keyboard.type('Joined');
+  await expect(saveStatus(page)).toHaveText('Saved');
+
+  await page.getByRole('link', { name: '← Documents' }).click();
+  await expect(page.getByRole('link', { name: /Untitled/ })).toHaveAttribute(
+    'href',
+    '/d/shared-from-a-friend',
+  );
+});
+
+test('stores a typed title without leaving the field', async ({ page }) => {
+  await createDocument(page);
+  const title = page.getByRole('textbox', { name: 'Document title' });
+  await title.fill('Draft title');
+  await expect(saveStatus(page)).toHaveText('Saving…');
+  await expect(saveStatus(page)).toHaveText('Saved');
+  await page.reload();
+  await expect(title).toHaveValue('Draft title');
+});
+
+test('stops editing when the document is deleted in another tab', async ({ page, context }) => {
+  const path = await createDocument(page);
+  await page.getByRole('textbox', { name: 'Document title' }).fill('Shared tab');
+  await expect(saveStatus(page)).toHaveText('Saved');
+
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.getByRole('button', { name: 'Delete Shared tab' }).click();
+  await other.getByRole('button', { name: 'Confirm delete' }).click();
+  await expect(other.getByText('No documents yet.', { exact: false })).toBeVisible();
+
+  await expect(page.getByRole('heading', { name: 'Document deleted' })).toBeVisible();
+  await expect(editorContent(page)).toHaveCount(0);
+  expect(new URL(page.url()).pathname).toBe(path);
 });
