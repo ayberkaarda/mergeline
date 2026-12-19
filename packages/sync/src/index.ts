@@ -22,6 +22,8 @@ export {
 } from './memory-transport.js';
 export * from './protocol.js';
 export {
+  RotationOutcomeUnknownError,
+  RotationRefusedError,
   SyncProvider,
   type LockReason,
   type SyncError,
