@@ -1,6 +1,7 @@
 import { Extension } from '@tiptap/core';
+import { Plugin } from '@tiptap/pm/state';
 import type { DecorationAttrs } from '@tiptap/pm/view';
-import { yCursorPlugin } from '@tiptap/y-tiptap';
+import { setMeta, yCursorPlugin, yCursorPluginKey } from '@tiptap/y-tiptap';
 import { Awareness } from 'y-protocols/awareness';
 
 export { Awareness };
@@ -24,7 +25,10 @@ export interface PresenceOptions {
    * Defaults to {@link presenceSelection}.
    */
   readonly selection?: (user: PresenceUser, clientId: number) => DecorationAttrs;
-  /** Which remote states get a caret; by default every state except this editor's own. */
+  /**
+   * Which remote states get a caret. Stale states (not renewed for {@link PRESENCE_TIMEOUT_MS})
+   * and this editor's own never do.
+   */
   readonly show?: (clientId: number) => boolean;
 }
 
@@ -51,7 +55,20 @@ export const Presence = Extension.create<PresenceOptions>({
         cursorBuilder: cursor ?? presenceCaret,
         selectionBuilder: selection ?? presenceSelection,
         awarenessStateFilter: (own, clientId, state) =>
-          own !== clientId && hasValidCursor(state, awareness.doc) && (show?.(clientId) ?? true),
+          own !== clientId &&
+          !isStale(awareness, clientId) &&
+          hasValidCursor(state, awareness.doc) &&
+          (show?.(clientId) ?? true),
+      }),
+      // The cursor plugin redraws on awareness changes only. A state going stale changes
+      // nothing, and a renewal only bumps a clock: redraw on both, so a caret disappears when its
+      // state expires and comes back as soon as the state is renewed.
+      new Plugin({
+        view: (view) => ({
+          destroy: watchFreshness(awareness, () => {
+            if (!view.isDestroyed) setMeta(view, yCursorPluginKey, { awarenessUpdated: true });
+          }),
+        }),
       }),
     ];
   },
@@ -255,6 +272,53 @@ export function presenceUser(identity: { name: string; slot: PresenceSlot }): {
 export function isStale(awareness: Awareness, clientId: number, now = Date.now()): boolean {
   const meta = awareness.meta.get(clientId);
   return !meta || now - meta.lastUpdated >= PRESENCE_TIMEOUT_MS;
+}
+
+/** Longest delay `setTimeout` accepts. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Remote states that are not stale at `now`. */
+function freshIds(awareness: Awareness, now: number): Set<number> {
+  const fresh = new Set<number>();
+  for (const id of awareness.getStates().keys()) {
+    if (id !== awareness.clientID && !isStale(awareness, id, now)) fresh.add(id);
+  }
+  return fresh;
+}
+
+/**
+ * Calls `listener` whenever the set of fresh remote states changes: a state is added, removed,
+ * renewed after it went stale, or reaches {@link PRESENCE_TIMEOUT_MS} without a renewal (checked
+ * by a timer set for that moment). Returns a function that stops watching.
+ */
+export function watchFreshness(awareness: Awareness, listener: () => void): () => void {
+  let fresh = freshIds(awareness, Date.now());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const schedule = (now: number) => {
+    clearTimeout(timer);
+    timer = undefined;
+    let soonest = Infinity;
+    for (const id of fresh) {
+      const meta = awareness.meta.get(id);
+      if (meta) soonest = Math.min(soonest, meta.lastUpdated + PRESENCE_TIMEOUT_MS - now);
+    }
+    if (soonest === Infinity) return;
+    timer = setTimeout(check, Math.min(Math.max(0, soonest) + 1, MAX_TIMER_MS));
+  };
+  const check = () => {
+    const now = Date.now();
+    const next = freshIds(awareness, now);
+    const changed = next.size !== fresh.size || [...next].some((id) => !fresh.has(id));
+    fresh = next;
+    schedule(now);
+    if (changed) listener();
+  };
+  awareness.on('update', check);
+  schedule(Date.now());
+  return () => {
+    awareness.off('update', check);
+    clearTimeout(timer);
+  };
 }
 
 /**

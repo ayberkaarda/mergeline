@@ -29,6 +29,7 @@ export {
   readPresence,
   slotForClient,
   slotForColor,
+  watchFreshness,
   type PresenceOptions,
   type PresencePeer,
   type PresenceSlot,
