@@ -7,11 +7,12 @@ import * as Y from 'yjs';
  * XML fragment the web editor uses, so opening `/d/<room>` in the app shows them typing, and they
  * go offline now and then, keep editing, and reconnect, which exercises the handshake. A solo
  * room has one visitor who comes and goes, so the relay regularly evicts and compacts it, and
- * now and then a client with a forged token is turned away.
+ * with LOADGEN_INTRUDER=true, a client with a forged token is turned away now and then.
  *
  * Environment: RELAY_URL (http://localhost:8787), LOADGEN_ROOMS (3), LOADGEN_BOTS_PER_ROOM (2),
  * LOADGEN_TYPING_MS (mean delay between keystrokes, 250), LOADGEN_ORIGIN (an origin the relay
- * allows, used to request demo room tokens; http://localhost:8080).
+ * allows, used to request demo room tokens; http://localhost:8080), LOADGEN_INTRUDER (`true` adds
+ * the forged-token client; off unless set, and set only by the Compose `demo` service).
  */
 
 const CONTENT_FIELD = 'content';
@@ -30,6 +31,7 @@ interface Options {
   botsPerRoom: number;
   typingMs: number;
   origin: string;
+  intruder: boolean;
 }
 
 function options(env: NodeJS.ProcessEnv = process.env): Options {
@@ -44,6 +46,7 @@ function options(env: NodeJS.ProcessEnv = process.env): Options {
     botsPerRoom: int('LOADGEN_BOTS_PER_ROOM', 2),
     typingMs: int('LOADGEN_TYPING_MS', 250),
     origin: env.LOADGEN_ORIGIN ?? 'http://localhost:8080',
+    intruder: env.LOADGEN_INTRUDER?.trim().toLowerCase() === 'true',
   };
 }
 
@@ -174,5 +177,5 @@ for (let room = 1; room <= opts.rooms; room++) {
   }
 }
 bots.push(runBot(opts, 'demo-solo', 'visitor', SOLO));
-bots.push(runIntruder(opts));
+if (opts.intruder) bots.push(runIntruder(opts));
 await Promise.race(bots);
