@@ -19,10 +19,16 @@ export function usePlainTextBinding(
 ): (event: FormEvent<HTMLTextAreaElement>) => void {
   const applyingInput = useRef(false);
   const sync = useRef<() => void>(() => undefined);
+  // Selection start just before the field's pending edit, to place ambiguous edits.
+  const editFrom = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
+    const onBeforeInput = () => {
+      editFrom.current = element.selectionStart;
+    };
+    element.addEventListener('beforeinput', onBeforeInput);
     sync.current = () => {
       if (applyingInput.current) return;
       const text = doc.text();
@@ -42,13 +48,20 @@ export function usePlainTextBinding(
     const stop = doc.onUpdate(() => sync.current());
     return () => {
       stop();
+      element.removeEventListener('beforeinput', onBeforeInput);
       sync.current = () => undefined;
     };
   }, [ref, doc]);
 
   return useCallback(
     (event: FormEvent<HTMLTextAreaElement>) => {
-      const change = diffText(doc.text(), event.currentTarget.value);
+      const element = event.currentTarget;
+      const from = editFrom.current;
+      editFrom.current = undefined;
+      const change = diffText(doc.text(), element.value, {
+        from,
+        caret: element.selectionStart === element.selectionEnd ? element.selectionEnd : undefined,
+      });
       if (!change) return;
       applyingInput.current = true;
       try {

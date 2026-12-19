@@ -33,6 +33,8 @@ describe.skipIf(!built)('usePlainTextBinding', () => {
 
   /** What the browser does when the user types `typed` over the selection `from`–`to`. */
   function typeOver(element: HTMLTextAreaElement, from: number, to: number, typed: string) {
+    element.setSelectionRange(from, to);
+    fireEvent(element, new Event('beforeinput', { bubbles: true, cancelable: true }));
     element.value = element.value.slice(0, from) + typed + element.value.slice(to);
     element.setSelectionRange(from + typed.length, from + typed.length);
     fireEvent.input(element);
@@ -72,6 +74,26 @@ describe.skipIf(!built)('usePlainTextBinding', () => {
     doc.insert(0, 'XY ');
     expect(element.value).toBe('XY abc def');
     expect([element.selectionStart, element.selectionEnd]).toEqual([8, 8]);
+    doc.destroy();
+  });
+
+  it('records an insert before repeated text where it was typed', () => {
+    const doc = new WasmTextDoc(1);
+    doc.insert(0, 'aa');
+    const edits: [number, number, string][] = [];
+    const edit: EditFn = (at, removed, inserted) => {
+      edits.push([at, removed, inserted]);
+      if (removed > 0) doc.delete(at, removed);
+      if (inserted !== '') doc.insert(at, inserted);
+    };
+    render(<Field doc={doc} edit={edit} />);
+    const element = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'document' });
+    element.focus();
+
+    typeOver(element, 0, 0, 'a');
+    expect(edits).toEqual([[0, 0, 'a']]);
+    expect(doc.items().map((item) => item.id.seq)).toEqual([2, 0, 1]);
+    expect([element.selectionStart, element.selectionEnd]).toEqual([1, 1]);
     doc.destroy();
   });
 });
