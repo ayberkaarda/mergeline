@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import {
   createIdentity,
@@ -81,6 +82,57 @@ describe('identity', () => {
     });
     // A new page in the same browser gets the stored identity.
     expect(new IdentityStore(storage).get()).toEqual({ name: 'Ada', slot: 'a' });
+    unsubscribe();
+  });
+
+  it('applies a change to what another tab stored meanwhile', () => {
+    const storage = memoryStorage();
+    const first = new IdentityStore(storage, () => 0);
+    const second = new IdentityStore(storage);
+    first.set({ name: 'Ada' });
+    // The second tab has not heard of the rename yet and changes the colour.
+    second.set({ slot: 'c' });
+    expect(second.get()).toEqual({ name: 'Ada', slot: 'c' });
+    expect(parseIdentity(storage.items.get(IDENTITY_KEY) ?? null)).toEqual({
+      name: 'Ada',
+      slot: 'c',
+    });
+  });
+
+  it('follows the stored value, not a late storage event', () => {
+    const storage = memoryStorage();
+    const first = new IdentityStore(storage, () => 0);
+    const second = new IdentityStore(storage);
+    let calls = 0;
+    const unsubscribe = second.subscribe(() => calls++);
+    first.set({ name: 'Ada' });
+    const stale = storage.items.get(IDENTITY_KEY) ?? null;
+    first.set({ name: 'Ada L' });
+    // Events of both renames arrive late and out of order.
+    const announce = (newValue: string | null) =>
+      window.dispatchEvent(new StorageEvent('storage', { key: IDENTITY_KEY, newValue }));
+    announce(storage.items.get(IDENTITY_KEY) ?? null);
+    announce(stale);
+    expect(second.get().name).toBe('Ada L');
+    expect(calls).toBe(1);
+    // A change of another key is ignored; clearing the storage keeps the identity.
+    window.dispatchEvent(new StorageEvent('storage', { key: 'other', newValue: 'x' }));
+    storage.items.clear();
+    window.dispatchEvent(new StorageEvent('storage', { key: null }));
+    expect(second.get().name).toBe('Ada L');
+    unsubscribe();
+  });
+
+  it('catches up with changes made while nobody was subscribed', () => {
+    const storage = memoryStorage();
+    const first = new IdentityStore(storage, () => 0);
+    const second = new IdentityStore(storage);
+    first.set({ name: 'Ada' });
+    expect(second.get().name).toBe('Guest 1000');
+    let calls = 0;
+    const unsubscribe = second.subscribe(() => calls++);
+    expect(second.get().name).toBe('Ada');
+    expect(calls).toBe(1);
     unsubscribe();
   });
 });

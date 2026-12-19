@@ -88,9 +88,13 @@ function browserStorage(): Storage | null {
   }
 }
 
+const sameIdentity = (a: Identity, b: Identity) => a.name === b.name && a.slot === b.slot;
+
 /**
- * Identity of this browser with change notifications. Other tabs of the same profile follow a
- * rename through the `storage` event.
+ * Identity of this browser with change notifications. Storage is the source of truth: every tab
+ * of the profile re-reads it before a change, when another tab announces one (`storage` event),
+ * and when a component subscribes again, so a late or out-of-order event never brings back an
+ * older value and every tab ends on what was stored last.
  */
 export class IdentityStore {
   readonly #storage: IdentityStorage | null;
@@ -105,8 +109,13 @@ export class IdentityStore {
   get = (): Identity => this.#identity;
 
   set(change: { readonly name?: string; readonly slot?: PresenceSlot }): void {
+    // Apply the change to what is stored now: another tab may have changed the other field.
+    const reloaded = this.#reload();
     const next = updateIdentity(this.#identity, change);
-    if (next.name === this.#identity.name && next.slot === this.#identity.slot) return;
+    if (sameIdentity(next, this.#identity)) {
+      if (reloaded) this.#emit();
+      return;
+    }
     this.#identity = next;
     saveIdentity(this.#storage, next);
     this.#emit();
@@ -117,6 +126,8 @@ export class IdentityStore {
     if (this.#listeners.size === 1 && typeof window !== 'undefined') {
       window.addEventListener('storage', this.#onStorage);
     }
+    // Changes made while nobody listened (no storage events were followed then).
+    if (this.#reload()) this.#emit();
     return () => {
       this.#listeners.delete(listener);
       if (this.#listeners.size === 0 && typeof window !== 'undefined') {
@@ -125,14 +136,25 @@ export class IdentityStore {
     };
   };
 
-  /** Another tab of this profile changed the identity. */
+  /** Another tab of this profile changed the identity (or cleared the storage). */
   readonly #onStorage = (event: StorageEvent): void => {
-    if (event.key !== IDENTITY_KEY) return;
-    const next = parseIdentity(event.newValue);
-    if (!next || (next.name === this.#identity.name && next.slot === this.#identity.slot)) return;
-    this.#identity = next;
-    this.#emit();
+    if (event.key !== IDENTITY_KEY && event.key !== null) return;
+    // The event's value can be older than what is stored by now: read the storage itself.
+    if (this.#reload()) this.#emit();
   };
+
+  /** Takes the stored identity when it is valid and differs; reports whether it did. */
+  #reload(): boolean {
+    let stored: Identity | null;
+    try {
+      stored = parseIdentity(this.#storage?.getItem(IDENTITY_KEY) ?? null);
+    } catch {
+      return false;
+    }
+    if (!stored || sameIdentity(stored, this.#identity)) return false;
+    this.#identity = stored;
+    return true;
+  }
 
   #emit(): void {
     for (const listener of this.#listeners) listener();
