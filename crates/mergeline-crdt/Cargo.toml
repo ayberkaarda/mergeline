@@ -1,0 +1,16 @@
+[package]
+name = "mergeline-crdt"
+description = "A Fugue text sequence CRDT with a compact binary update format."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1.12"
+
+[lints]
+workspace = true
