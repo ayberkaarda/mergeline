@@ -64,8 +64,8 @@ Implement FugueMax in Rust and ship it to the browser through `wasm-bindgen`.
 - Convergence is checked by property tests: up to five replicas make random inserts and deletes
   while updates are delivered in random order with duplicates, or sync only through state
   vectors while some updates are still buffered, and every replica must match an independent,
-  deliberately naive FugueMax implementation item for item. A mutation of the integration rule makes these tests fail, so they exercise the rule
-  rather than only the plumbing.
+  deliberately naive FugueMax implementation item for item. A mutation of the integration rule
+  makes these tests fail, so they exercise the rule rather than only the plumbing.
 - The benchmark (`docs/benchmarks.md`) shows 7 to 9x the throughput of Yjs for edits and
   remote updates, but slower whole-document loads and more memory on long documents, because
   items are per code unit rather than per run.
