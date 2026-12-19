@@ -156,14 +156,38 @@ handshake; that is a documented limit, far beyond what a text document produces.
 
 ## Awareness
 
-The provider owns a y-protocols `Awareness` instance. Local changes are sent as Awareness messages;
+The provider syncs a y-protocols `Awareness` instance (its own, or one passed in as `awareness`, as the web app does so the editor can use it from the start). Local changes are sent as Awareness messages;
 the relay keeps a room-level awareness, forwards changes to the other members and sends the full
 set to new members after their Diff. A connection owns the client ids it announced first (at
 most 4); awareness updates that speak for an id owned by another connection are ignored, so nobody
 can overwrite or remove someone else's presence. When a connection closes the relay announces the removal of
 every client id that connection controlled, without bumping their clocks, and forgets them. On
 reconnect the client re-announces its state with a bumped clock, so the other members accept it
-again. While offline, a client drops every remote state, so the UI shows other users as offline.
+again. While offline, a client drops every remote state, so the UI shows other users as offline,
+and forgets their clocks, so the states the relay sends after the next handshake are accepted
+even when they have not changed meanwhile.
+
+### Presence state
+
+The relay forwards awareness without reading it; what a state contains is a convention between
+clients. The web app (and the lab) write:
+
+| Field           | Written by    | Content                                                                   |
+| --------------- | ------------- | ------------------------------------------------------------------------- |
+| `user`          | the app       | `{ name, color }`: display name and a palette colour (`#rrggbb`)          |
+| `cursor`        | cursor plugin | `{ anchor, head }` as Yjs relative positions while the editor has focus   |
+| `lastSelection` | cursor plugin | the latest selection per root field, with a time and whether it had focus |
+
+Receivers treat every field as untrusted. A name is a string with control, bidirectional and
+zero-width characters removed and whitespace collapsed, cut to 32 code points; an empty or
+missing name becomes `Guest NNNN` from the client id. A colour is only used to pick one of the
+four replica slots (the palette value of either theme); anything else gets a slot derived from
+the client id. Names reach the page as text or an attribute drawn by CSS, never as markup, and
+colours only as one of four fixed class names. A state whose last renewal is 30 s old is hidden
+before the awareness timeout removes it, which a background tab's throttled timer can delay.
+
+A client withdraws its state (sets it to `null`, sent as a removal) on `pagehide` and when the
+document closes, and announces it again when the page is restored from the back-forward cache.
 
 ## Room tokens and origins
 
