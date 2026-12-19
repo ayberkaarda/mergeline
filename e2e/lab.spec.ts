@@ -17,17 +17,45 @@ const documentText = (page: Page, letter: string) =>
     return copy.textContent;
   });
 
-/** Converged, with every client's editor showing the same text. */
+/** Verdict, every client's connection and queue, and how many different texts are shown. */
+async function labState(page: Page, letters: readonly string[]) {
+  const perClient = await Promise.all(
+    letters.map(async (letter) => ({
+      cable: await cable(page, letter).getAttribute('data-state'),
+      queue: await pane(page, letter).locator('.lab-pane__queue').textContent(),
+      text: await documentText(page, letter),
+    })),
+  );
+  return {
+    verdict: await badge(page).getAttribute('data-state'),
+    cables: perClient.map((client) => client.cable),
+    queues: perClient.map((client) => client.queue),
+    distinctTexts: new Set(perClient.map((client) => client.text)).size,
+  };
+}
+
+/**
+ * Converged in one observation: the badge says so, every client is online with nothing queued,
+ * and all editors show the same text.
+ */
 async function expectConverged(page: Page, letters: readonly string[], timeout = 20_000) {
-  await expect(badge(page)).toHaveAttribute('data-state', 'converged', { timeout });
-  await expect(badge(page)).toContainText('Converged');
   await expect
-    .poll(
-      async () =>
-        new Set(await Promise.all(letters.map((letter) => documentText(page, letter)))).size,
-      { timeout },
-    )
-    .toBe(1);
+    .poll(() => labState(page, letters), { timeout })
+    .toEqual({
+      verdict: 'converged',
+      cables: letters.map(() => 'online'),
+      queues: letters.map(() => 'synced'),
+      distinctTexts: 1,
+    });
+  await expect(badge(page)).toContainText('Converged');
+}
+
+/** Plugs a client's cable in or cuts it, and waits until the switch shows it. */
+async function setCable(page: Page, letter: string, plugged: boolean) {
+  const control = cable(page, letter);
+  if ((await control.getAttribute('aria-checked')) !== String(plugged)) await control.click();
+  await expect(control).toHaveAttribute('aria-checked', String(plugged));
+  if (!plugged) await expect(control).toHaveAttribute('data-state', 'offline');
 }
 
 async function typeAt(page: Page, letter: string, where: 'start' | 'end', text: string) {
@@ -44,14 +72,12 @@ async function setRange(slider: Locator, value: number) {
     setter?.call(input, String(next));
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }, value);
+  await expect(slider).toHaveValue(String(value));
 }
 
 async function openLab(page: Page) {
   await page.goto('/lab');
   await expect(page.getByRole('heading', { name: 'Lab' })).toBeVisible();
-  for (const letter of ['A', 'B']) {
-    await expect(cable(page, letter)).toHaveAttribute('aria-checked', 'true', { timeout: 15_000 });
-  }
   await expectConverged(page, ['A', 'B']);
 }
 
@@ -71,8 +97,7 @@ test('cutting a client, editing both and reconnecting ends converged', async ({ 
   await openLab(page);
   await expect(page.getByRole('link', { name: 'Lab' })).toHaveAttribute('aria-current', 'page');
 
-  await cable(page, 'A').click();
-  await expect(cable(page, 'A')).toHaveAttribute('aria-checked', 'false');
+  await setCable(page, 'A', false);
   await expect(pane(page, 'A')).toContainText('Offline');
 
   await typeAt(page, 'A', 'end', ' Written offline by A.');
@@ -81,7 +106,7 @@ test('cutting a client, editing both and reconnecting ends converged', async ({ 
   await expect(editor(page, 'B')).not.toContainText('Written offline by A.');
   await expect(pane(page, 'A')).toContainText('queued');
 
-  await cable(page, 'A').click();
+  await setCable(page, 'A', true);
   await expectConverged(page, ['A', 'B']);
   for (const letter of ['A', 'B']) {
     await expect(editor(page, letter)).toContainText('Written offline by A.');
@@ -95,12 +120,16 @@ test('converges with latency and packet drop on both links', async ({ page }) =>
     await setRange(pane(page, letter).getByRole('slider', { name: 'Latency' }), 300);
     await setRange(pane(page, letter).getByRole('slider', { name: 'Drop' }), 25);
   }
-  await expect(pane(page, 'A').getByRole('slider', { name: 'Drop' })).toHaveValue('25');
+  // Both settings reached the link, not just the slider: the cable reports the latency.
+  for (const letter of ['A', 'B']) {
+    await expect(pane(page, letter).getByRole('slider', { name: 'Latency' })).toHaveValue('300');
+    await expect(cable(page, letter)).toContainText('300 ms');
+  }
 
-  await cable(page, 'B').click();
+  await setCable(page, 'B', false);
   await typeAt(page, 'A', 'start', 'Slow and lossy. ');
   await typeAt(page, 'B', 'end', ' Cut off, then back.');
-  await cable(page, 'B').click();
+  await setCable(page, 'B', true);
   await typeAt(page, 'A', 'end', ' Still typing.');
   await expectConverged(page, ['A', 'B'], 40_000);
   for (const letter of ['A', 'B']) {
@@ -116,24 +145,23 @@ for (const seed of [11, 23, 37]) {
     await openLab(page);
     await page.getByRole('button', { name: '3', exact: true }).click();
     const letters = ['A', 'B', 'C'];
+    await expect(pane(page, 'C')).toBeVisible();
     await expectConverged(page, letters);
+    const plugged: Record<string, boolean> = { A: true, B: true, C: true };
 
     for (let step = 0; step < 14; step++) {
       const letter = letters[Math.floor(random() * letters.length)] ?? 'A';
       const roll = random();
       if (roll < 0.3) {
-        await cable(page, letter).click();
+        plugged[letter] = !plugged[letter];
+        await setCable(page, letter, plugged[letter]);
       } else {
         const word = ['merge', 'relay', 'origin', 'clock', 'replica'][Math.floor(random() * 5)];
         await typeAt(page, letter, roll < 0.65 ? 'end' : 'start', ` ${word}${step}`);
       }
     }
     // Heal every cable that is still cut.
-    for (const letter of letters) {
-      if ((await cable(page, letter).getAttribute('data-state')) === 'offline') {
-        await cable(page, letter).click();
-      }
-    }
+    for (const letter of letters) await setCable(page, letter, true);
     await expectConverged(page, letters, 30_000);
   });
 }
