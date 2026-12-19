@@ -20,6 +20,12 @@ export interface CableToggleProps {
   readonly meta?: string | undefined;
   /** Whose cable this is, e.g. `Client A`; used in the accessible name. */
   readonly owner?: string | undefined;
+  /**
+   * Whether the cable is plugged in (the switch position). Defaults to `state === 'online'`;
+   * pass it when a plugged cable can still be reconnecting, so the switch shows what a click
+   * will change while the state word reports the connection.
+   */
+  readonly plugged?: boolean | undefined;
   /** Called with the requested connection: true plugs the cable, false cuts it. */
   readonly onChange: (connected: boolean) => void;
   readonly disabled?: boolean | undefined;
@@ -34,11 +40,12 @@ export function CableToggle({
   state,
   meta,
   owner,
+  plugged,
   onChange,
   disabled,
   className,
 }: CableToggleProps) {
-  const connected = state === 'online';
+  const connected = plugged ?? state === 'online';
   const name = `${owner ? `${owner} network cable` : 'Network cable'}: ${SPOKEN[state]}`;
   return (
     <button

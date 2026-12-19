@@ -11,6 +11,12 @@ describe('parseRoute', () => {
     expect(parseRoute('/d/abc/')).toEqual({ name: 'editor', id: 'abc' });
   });
 
+  it('maps the lab', () => {
+    expect(parseRoute('/lab')).toEqual({ name: 'lab' });
+    expect(parseRoute('/lab/')).toEqual({ name: 'lab' });
+    expect(routePath({ name: 'lab' })).toBe('/lab');
+  });
+
   it('rejects unexpected paths and ids', () => {
     expect(parseRoute('/d/')).toEqual({ name: 'not-found', path: '/d/' });
     expect(parseRoute('/d/a%2Fb')).toEqual({ name: 'not-found', path: '/d/a%2Fb' });

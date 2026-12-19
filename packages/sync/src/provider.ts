@@ -55,8 +55,11 @@ export interface SyncProviderOptions {
   maxFrameBytes?: number;
   /** Largest message accepted after reassembling chunks. */
   maxMessageBytes?: number;
-  /** Reconnect when an update stays unacknowledged this long. */
-  ackTimeoutMs?: number;
+  /**
+   * Reconnect when an update or a handshake stays unanswered this long. A function is read each
+   * time a timer is armed, so the timeout can follow a link whose latency changes.
+   */
+  ackTimeoutMs?: number | (() => number);
   /** Repeat the state-vector handshake this often while connected (0 = never). */
   resyncIntervalMs?: number;
   /** Merge the outbound queue into one update once it holds more entries than this. */
@@ -94,7 +97,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   readonly #ownsAwareness: boolean;
   readonly #backoff: BackoffOptions;
   readonly #maxFrameBytes: number;
-  readonly #ackTimeoutMs: number;
+  readonly #ackTimeout: number | (() => number);
   readonly #resyncIntervalMs: number;
   readonly #maxQueueEntries: number;
   readonly #assembler: ChunkAssembler;
@@ -129,6 +132,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #work: Promise<void>;
 
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  #reconnectAt: number | undefined;
   #ackTimer: ReturnType<typeof setTimeout> | undefined;
   #resyncTimer: ReturnType<typeof setInterval> | undefined;
   #diffTimer: ReturnType<typeof setTimeout> | undefined;
@@ -149,7 +153,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.awareness = options.awareness ?? new Awareness(doc);
     this.#backoff = options.backoff ?? {};
     this.#maxFrameBytes = options.maxFrameBytes ?? 256 * 1024;
-    this.#ackTimeoutMs = options.ackTimeoutMs ?? 15_000;
+    this.#ackTimeout = options.ackTimeoutMs ?? 15_000;
     this.#resyncIntervalMs = options.resyncIntervalMs ?? 0;
     this.#maxQueueEntries = options.maxQueueEntries ?? 100;
     this.#assembler = new ChunkAssembler({ maxMessageBytes: options.maxMessageBytes ?? 64 << 20 });
@@ -159,6 +163,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     doc.on('update', this.#onDocUpdate);
     this.awareness.on('update', this.#onAwarenessUpdate);
     if (options.connect !== false) this.connect();
+  }
+
+  get #ackTimeoutMs(): number {
+    return typeof this.#ackTimeout === 'function' ? this.#ackTimeout() : this.#ackTimeout;
   }
 
   get status(): SyncStatus {
@@ -181,6 +189,11 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
    */
   get queueFailed(): boolean {
     return this.#queueFailed;
+  }
+
+  /** When the next reconnect attempt is due (ms since the epoch), while one is scheduled. */
+  get reconnectAt(): number | undefined {
+    return this.#reconnectTimer === undefined ? undefined : this.#reconnectAt;
   }
 
   /** Resolves the next time the provider reaches `synced` (immediately if it already is). */
@@ -377,7 +390,14 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     const missing = Y.encodeStateAsUpdate(this.doc, relayStateVector);
     // Everything queued so far is in the document, so `missing` covers all of it.
     const covered = this.#pending.map(keyOf);
-    if (!isEmptyUpdate(missing)) {
+    // `missing` always carries the whole delete set. On a periodic re-handshake with nothing
+    // queued, every local deletion has already been acknowledged and every other one came from
+    // the relay, so unless there are insertions the relay lacks there is nothing to send.
+    const redundant =
+      !firstSync && covered.length === 0 && Y.parseUpdateMeta(missing).to.size === 0;
+    if (redundant) {
+      // Nothing to deliver.
+    } else if (!isEmptyUpdate(missing)) {
       this.#sendUpdate(missing, covered);
     } else if (covered.length > 0) {
       // The relay already has everything we queued (e.g. the Ack was lost with the connection).
@@ -488,6 +508,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #scheduleReconnect(): void {
     if (!this.#shouldConnect || this.#reconnectTimer !== undefined) return;
     const delay = backoffDelay(Math.min(this.#attempt++, 30), this.#backoff);
+    this.#reconnectAt = Date.now() + delay;
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = undefined;
       if (this.#shouldConnect && !this.#transport && !this.#opening) void this.#open();
@@ -570,7 +591,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #updateSyncStatus(): void {
     this.#emitPending();
     if (!this.#handshaken || !this.#transport) return;
-    const busy = this.#outstanding.size > 0 || this.#awaitingDiff || this.#unsent > 0;
+    // A periodic re-handshake only checks for anything missed; while it is out the session is
+    // still synced, unless the document is waiting for updates it knows it lacks.
+    const handshaking = this.#awaitingDiff && (!this.#handshaken || this.#hasPendingStructs());
+    const busy = this.#outstanding.size > 0 || handshaking || this.#unsent > 0;
     this.#setStatus(busy ? 'syncing' : 'synced');
   }
 

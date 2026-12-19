@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Captures README screenshots of the web app (documents list and editor, desktop and phone, dark
-// and light) into docs/images/app. Runs headless Chromium against a production build.
+// and light; the lab with two clients diverged and converged and with four clients) into
+// docs/images/app. Runs headless Chromium against a production build.
 //
 //   node scripts/screenshots.mjs              build, serve on a free port, capture
 //   node scripts/screenshots.mjs --url URL    capture from a server that is already running
@@ -149,6 +150,51 @@ async function capture(browser, device) {
   return files;
 }
 
+/** Lab scenarios played to a telling moment: diverged, converged, four clients mid-merge. */
+async function captureLab(browser) {
+  const files = [];
+  for (const theme of THEMES) {
+    const context = await browser.newContext({
+      baseURL,
+      viewport: { width: 1440, height: 900 },
+      reducedMotion: 'reduce',
+      serviceWorkers: 'block',
+    });
+    const page = await context.newPage();
+    await page.goto('/');
+    await page.evaluate((value) => localStorage.setItem('mergeline:theme', value), theme);
+    const verdict = (state) => page.locator(`.ml-converge[data-state="${state}"]`);
+    const shoot = async (name) => {
+      await settle(page);
+      const file = join(outDir, `${name}-${theme}.png`);
+      await page.screenshot({ path: file });
+      files.push(file);
+    };
+
+    await page.goto('/lab');
+    await verdict('converged').waitFor();
+    await page.getByRole('button', { name: 'Play scenario' }).click();
+    // Lost frames on B's link can flip the badge to "syncing" for a moment; shoot when it is not.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await verdict('diverged').waitFor({ timeout: 20_000 });
+      await page.waitForTimeout(300);
+      if (await verdict('diverged').isVisible()) break;
+    }
+    await shoot('lab-diverged');
+    await verdict('converged').waitFor({ timeout: 20_000 });
+    await page.waitForTimeout(600);
+    await shoot('lab-converged');
+
+    await page.getByRole('combobox').selectOption('standup');
+    await page.getByRole('region', { name: 'Client D' }).getByText('Offline').waitFor();
+    await page.getByText('Fuzz: 10 000 seeds, all converged').first().waitFor({ timeout: 20_000 });
+    await page.waitForTimeout(400);
+    await shoot('lab-four');
+    await context.close();
+  }
+  return files;
+}
+
 async function main() {
   mkdirSync(outDir, { recursive: true });
   let server;
@@ -170,6 +216,7 @@ async function main() {
     for (const device of DEVICES) {
       for (const file of await capture(browser, device)) console.log(file);
     }
+    for (const file of await captureLab(browser)) console.log(file);
   } finally {
     await browser.close();
     if (server) {

@@ -11,6 +11,7 @@ export interface SegmentedProps<T extends string> {
   readonly options: readonly SegmentedOption<T>[];
   readonly value: T;
   readonly onChange: (value: T) => void;
+  readonly disabled?: boolean | undefined;
   readonly className?: string | undefined;
 }
 
@@ -20,6 +21,7 @@ export function Segmented<T extends string>({
   options,
   value,
   onChange,
+  disabled,
   className,
 }: SegmentedProps<T>) {
   return (
@@ -30,6 +32,7 @@ export function Segmented<T extends string>({
           type="button"
           className="ml-seg__opt"
           aria-pressed={option.value === value}
+          disabled={disabled}
           onClick={() => onChange(option.value)}
         >
           {option.label}
