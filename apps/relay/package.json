@@ -9,7 +9,8 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node --conditions=mergeline-dist dist/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "loadgen": "tsx src/loadgen.ts"
   },
   "dependencies": {
     "@mergeline/sync": "workspace:*",
