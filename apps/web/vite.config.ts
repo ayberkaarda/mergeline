@@ -3,6 +3,13 @@ import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 const BACKGROUND = '#0f1114';
+const RELAY_URL = 'http://127.0.0.1:8787';
+
+/** Same-origin relay paths, as nginx serves them in Compose. */
+const relayProxy = {
+  '/rooms/': { target: RELAY_URL, ws: true },
+  '/healthz': { target: RELAY_URL },
+};
 
 export default defineConfig({
   plugins: [
@@ -10,7 +17,8 @@ export default defineConfig({
     VitePWA({
       // Registration happens in src/pwa.ts so it can be skipped outside secure contexts.
       injectRegister: false,
-      registerType: 'autoUpdate',
+      // Updates wait for the user and for pending writes; nothing reloads on its own.
+      registerType: 'prompt',
       includeAssets: ['favicon.svg', 'icons/apple-touch-icon.png'],
       manifest: {
         id: '/',
@@ -37,10 +45,10 @@ export default defineConfig({
         globPatterns: ['**/*.{js,css,html,svg,png,webmanifest}'],
         navigateFallback: '/index.html',
         // Relay endpoints must always hit the network.
-        navigateFallbackDenylist: [/^\/rooms\//, /^\/healthz$/],
+        navigateFallbackDenylist: [/^\/rooms\//, /^\/healthz(?:\?|$)/],
         cleanupOutdatedCaches: true,
+        // The first install controls the open page at once; later versions wait for the prompt.
         clientsClaim: true,
-        skipWaiting: true,
       },
     }),
   ],
@@ -59,6 +67,6 @@ export default defineConfig({
       },
     },
   },
-  server: { port: 5173, strictPort: true },
-  preview: { port: 4173, strictPort: true },
+  server: { port: 5173, strictPort: true, proxy: relayProxy },
+  preview: { port: 4173, strictPort: true, proxy: relayProxy },
 });
