@@ -1,10 +1,11 @@
 import {
+  cleanPresenceName,
   MAX_PRESENCE_NAME,
   PRESENCE_SLOTS,
   type PresencePeer,
   type PresenceSlot,
 } from '@mergeline/editor';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { ClientChip, clientClass, cx } from '../ui';
 import type { Identity } from './identity';
 
@@ -39,14 +40,19 @@ export interface PresenceFacesProps {
   readonly max?: number;
 }
 
+type Panel = 'people' | 'you';
+
 /**
  * Faces of the people in a document for the doc toolbar: collaborators first, then this browser
- * ("you"), which opens a small form to change the name and colour others see.
+ * ("you"). The collaborators' faces open a list with everyone's full name (for keyboard and touch,
+ * where tooltips do not show); "you" opens a small form to change the name and colour others see.
  */
 export function PresenceFaces({ peers, self, onChange, max = MAX_FACES }: PresenceFacesProps) {
-  const [open, setOpen] = useState(false);
-  const panelId = useId();
-  const button = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState<Panel | null>(null);
+  const peopleId = useId();
+  const youId = useId();
+  const peopleButton = useRef<HTMLButtonElement>(null);
+  const youButton = useRef<HTMLButtonElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const { visible, hidden } = splitFaces(peers, Math.max(1, max - 1));
   const others = peers.length;
@@ -54,63 +60,128 @@ export function PresenceFaces({ peers, self, onChange, max = MAX_FACES }: Presen
     others === 0
       ? 'Only you in this document'
       : `${others} ${others === 1 ? 'other person' : 'other people'} in this document`;
+  const names = peers.map((peer) => peer.name);
 
   useEffect(() => {
     if (!open) return;
     const onPointer = (event: PointerEvent) => {
-      if (!root.current?.contains(event.target as Node)) setOpen(false);
+      if (!root.current?.contains(event.target as Node)) setOpen(null);
     };
     document.addEventListener('pointerdown', onPointer);
     return () => document.removeEventListener('pointerdown', onPointer);
   }, [open]);
 
+  // The list closes when the last collaborator leaves (its button is gone).
+  if (others === 0 && open === 'people') setOpen(null);
+
   const close = () => {
-    setOpen(false);
+    const button = open === 'people' ? peopleButton : youButton;
+    setOpen(null);
     button.current?.focus();
   };
+  const toggle = (panel: Panel) => setOpen((current) => (current === panel ? null : panel));
 
   return (
-    <div className="presence" ref={root}>
+    <div
+      className="presence"
+      ref={root}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && open === 'people') {
+          event.stopPropagation();
+          close();
+        }
+      }}
+    >
       <span className="ml-faces presence__faces" role="group" aria-label={groupLabel}>
-        {visible.map((peer) => (
-          <ClientChip
-            key={peer.clientId}
-            slot={peer.slot}
-            letter={initialOf(peer.name)}
-            name={peer.name}
-            className="presence__face"
-          />
-        ))}
-        {hidden.length > 0 && (
-          <span
-            className="ml-client presence__more"
-            role="img"
-            aria-label={`${hidden.length} more: ${hidden.map((peer) => peer.name).join(', ')}`}
-            title={hidden.map((peer) => peer.name).join('\n')}
+        {others > 0 && (
+          <button
+            ref={peopleButton}
+            type="button"
+            className="presence__people"
+            aria-label={`Show who is in this document: ${names.join(', ')}`}
+            aria-expanded={open === 'people'}
+            aria-controls={open === 'people' ? peopleId : undefined}
+            onClick={() => toggle('people')}
           >
-            +{hidden.length}
-          </span>
+            {visible.map((peer) => (
+              <ClientChip
+                key={peer.clientId}
+                slot={peer.slot}
+                letter={initialOf(peer.name)}
+                name={peer.name}
+                className="presence__face"
+              />
+            ))}
+            {hidden.length > 0 && (
+              <span
+                className="ml-client presence__more"
+                role="img"
+                aria-label={`${hidden.length} more: ${hidden.map((peer) => peer.name).join(', ')}`}
+                title={hidden.map((peer) => peer.name).join('\n')}
+              >
+                +{hidden.length}
+              </span>
+            )}
+          </button>
         )}
         <button
-          ref={button}
+          ref={youButton}
           type="button"
           className="presence__you"
           aria-label={`You: ${self.name}. Change your name or colour`}
-          aria-expanded={open}
-          aria-controls={open ? panelId : undefined}
+          aria-expanded={open === 'you'}
+          aria-controls={open === 'you' ? youId : undefined}
           title={`${self.name} (you)`}
-          onClick={() => setOpen((value) => !value)}
+          onClick={() => toggle('you')}
         >
           <span className={cx('ml-client', clientClass(self.slot))} aria-hidden="true">
             {initialOf(self.name)}
           </span>
         </button>
       </span>
-      {open && <IdentityPanel id={panelId} self={self} onChange={onChange} onClose={close} />}
+      {open === 'people' && <PeopleList id={peopleId} peers={peers} self={self} />}
+      {open === 'you' && (
+        <IdentityPanel id={youId} self={self} onChange={onChange} onClose={close} />
+      )}
     </div>
   );
 }
 
+/** Everyone in the document by full name, collaborators first. */
+function PeopleList({
+  id,
+  peers,
+  self,
+}: {
+  readonly id: string;
+  readonly peers: readonly PresencePeer[];
+  readonly self: Identity;
+}) {
+  return (
+    <div id={id} className="presence__panel" role="region" aria-label="People in this document">
+      <ul className="presence__list">
+        {peers.map((peer) => (
+          <li key={peer.clientId} className="presence__person">
+            <ClientChip slot={peer.slot} letter={initialOf(peer.name)} size="sm" />
+            <span className="presence__name">{peer.name}</span>
+            {peer.editing && <span className="presence__note">editing</span>}
+          </li>
+        ))}
+        <li className="presence__person">
+          <ClientChip slot={self.slot} letter={initialOf(self.name)} size="sm" />
+          <span className="presence__name">{self.name}</span>
+          <span className="presence__note">you</span>
+        </li>
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * Name and colour form. A colour applies at once; a name applies when it is committed (Enter,
+ * leaving the field, or closing the form) and Escape discards it, so collaborators never see a
+ * half-typed name.
+ */
 function IdentityPanel({
   id,
   self,
@@ -126,10 +197,24 @@ function IdentityPanel({
   const inputId = useId();
   const hintId = useId();
   const input = useRef<HTMLInputElement>(null);
+  // Read by the commit that runs when the form closes, after the last render.
+  const latest = useRef({ draft: self.name, self, onChange, discarded: false, sent: self.name });
+  useLayoutEffect(() => {
+    Object.assign(latest.current, { draft, self, onChange });
+  });
+
+  const commit = useCallback(() => {
+    const { draft: name, self: current, onChange: change, discarded, sent } = latest.current;
+    if (discarded || name === current.name || name === sent || !cleanPresenceName(name)) return;
+    latest.current.sent = name;
+    change({ name });
+  }, []);
 
   useEffect(() => {
     input.current?.select();
-  }, []);
+    // Closing by any other way than Escape (clicking outside, the face button) keeps the name.
+    return commit;
+  }, [commit]);
 
   return (
     <div
@@ -140,6 +225,7 @@ function IdentityPanel({
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
           event.stopPropagation();
+          latest.current.discarded = true;
           onClose();
         }
       }}
@@ -157,14 +243,13 @@ function IdentityPanel({
           autoComplete="nickname"
           spellCheck={false}
           aria-describedby={hintId}
-          onChange={(event) => {
-            setDraft(event.target.value);
-            onChange({ name: event.target.value });
-          }}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={commit}
           onKeyDown={(event) => {
             if (event.key !== 'Enter') return;
             // Otherwise the key would go on to press the face button that gets the focus back.
             event.preventDefault();
+            commit();
             onClose();
           }}
         />
@@ -192,7 +277,7 @@ function IdentityPanel({
         ))}
       </fieldset>
       <p id={hintId} className="presence__hint">
-        Shown to others in this document. Kept in this browser.
+        Others see this on every document you open in this browser.
       </p>
     </div>
   );

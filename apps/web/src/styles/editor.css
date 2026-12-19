@@ -257,13 +257,15 @@
   font-variant-numeric: tabular-nums;
 }
 
-.presence__you {
-  display: inline-grid;
-  place-items: center;
+.presence__you,
+.presence__people {
+  display: inline-flex;
+  align-items: center;
   padding: 0;
   border: 0;
   border-radius: var(--radius-pill);
   background: none;
+  color: inherit;
   cursor: pointer;
 }
 
@@ -283,9 +285,40 @@
     0 0 0 3.5px var(--ink-3);
 }
 
-.presence__you:focus-visible {
+.presence__you:focus-visible,
+.presence__people:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
+}
+
+.presence__list {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.presence__person {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.presence__name {
+  overflow: hidden;
+  font: var(--type-body);
+  color: var(--ink-1);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.presence__note {
+  flex: none;
+  margin-left: auto;
+  font: var(--type-caption);
+  color: var(--ink-3);
 }
 
 .presence__panel {
