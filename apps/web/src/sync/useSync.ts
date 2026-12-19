@@ -28,6 +28,7 @@ import {
   onKeysChanged,
   promoteKey,
   rejectKey,
+  rejectPlainKey,
   sameBytes,
   stageKey,
   withDocumentLock,
@@ -186,14 +187,15 @@ export function useSync(
 
     const onLocked = (reason: LockReason) => {
       const key = activeKey();
-      if (reason !== 'key-rejected' || !key) {
+      if (!key || (reason !== 'key-rejected' && reason !== 'plain-room')) {
         update();
         return;
       }
       // Try the next key; the refused one is never deleted if it is this browser's key.
       refusedKeys.add(hex(key));
       const wasStaged = record?.staged !== undefined && sameBytes(record.staged, key);
-      void rejectKey(doc.id, key)
+      const reject = reason === 'plain-room' ? rejectPlainKey : rejectKey;
+      void reject(doc.id, key)
         .catch(() => undefined)
         .then(() => {
           if (cancelled) return;

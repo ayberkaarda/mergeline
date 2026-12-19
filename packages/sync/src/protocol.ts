@@ -43,11 +43,10 @@ export const ErrorCode = {
   HandshakeTimeout: 7,
   /** The document is end-to-end encrypted and the client did not present a key. */
   KeyRequired: 8,
-  /**
-   * The key does not open this document: it is wrong, it was rotated, or the document is not
-   * end-to-end encrypted.
-   */
+  /** The key does not open this encrypted document. */
   KeyRejected: 9,
+  /** The relay has plain data for this document and refused the sealed handshake. */
+  PlainRoom: 10,
 } as const;
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
 

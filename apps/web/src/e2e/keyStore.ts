@@ -230,6 +230,18 @@ export function beginRotation(
   });
 }
 
+/** Discards a link key after the relay identifies the document as plain. */
+export function rejectPlainKey(docId: string, secret: Uint8Array): Promise<KeyRecord | undefined> {
+  return updateKey(docId, (current) => {
+    if (!current) return undefined;
+    if (!isTrusted(current) && sameBytes(current.secret, secret)) return null;
+    if (current.staged && sameBytes(current.staged, secret)) {
+      return { ...current, staged: undefined };
+    }
+    return undefined;
+  });
+}
+
 /** The rotation to `next` certainly did not happen: forget the pending key. */
 export function abandonRotation(docId: string, next: Uint8Array): Promise<KeyRecord | undefined> {
   return rejectKey(docId, next);

@@ -219,7 +219,7 @@ describe('end-to-end encrypted rooms', () => {
     await plain.provider.whenSynced();
     const sealed = client({ encryption: await cipherFor() });
     await waitFor(() => sealed.locks.length > 0);
-    expect(sealed.locks).toEqual(['key-rejected']);
+    expect(sealed.locks).toEqual(['plain-room']);
     expect(plain.provider.locked).toBeUndefined();
   });
 

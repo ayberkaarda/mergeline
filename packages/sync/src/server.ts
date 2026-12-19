@@ -1002,7 +1002,7 @@ class Peer {
         return;
       }
       if (outcome === 'refused') {
-        this.fail(ErrorCode.KeyRejected, 'document is not end-to-end encrypted');
+        this.fail(ErrorCode.PlainRoom, 'document is not end-to-end encrypted');
         return;
       }
     }

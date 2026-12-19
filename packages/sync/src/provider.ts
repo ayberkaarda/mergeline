@@ -42,10 +42,10 @@ export interface SyncError {
 
 /**
  * Why the relay will not let this provider in: `key-required` (the document is end-to-end
- * encrypted and no key was given) or `key-rejected` (the key is wrong or was rotated, or the
- * document is not encrypted). A locked provider stops reconnecting.
+ * encrypted and no key was given), `key-rejected` (the key is wrong or was rotated), or
+ * `plain-room` (a sealed handshake was refused for a plain document).
  */
-export type LockReason = 'key-required' | 'key-rejected';
+export type LockReason = 'key-required' | 'key-rejected' | 'plain-room';
 
 export type SyncProviderEvents = {
   status: (status: SyncStatus) => void;
@@ -699,6 +699,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.emit('error', [{ code, message }]);
     if (code === ErrorCode.KeyRequired) this.#lock('key-required');
     else if (code === ErrorCode.KeyRejected) this.#lock('key-rejected');
+    else if (code === ErrorCode.PlainRoom) this.#lock('plain-room');
   }
 
   #lock(reason: LockReason): void {

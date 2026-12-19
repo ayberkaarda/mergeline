@@ -78,7 +78,8 @@ Example: `Ack { ref: 5 }` is the three bytes `01 03 05`.
 | 6    | Overloaded         | Too many messages or chunk transfers in flight               |
 | 7    | HandshakeTimeout   | No Hello within the deadline (10 s by default)               |
 | 8    | KeyRequired        | The document is end-to-end encrypted; a plain Hello came     |
-| 9    | KeyRejected        | Wrong or rotated key, or the document is not encrypted       |
+| 9    | KeyRejected        | Wrong or rotated key                                         |
+| 10   | PlainRoom          | Sealed handshake refused because the room is plain            |
 
 ## Session
 
@@ -268,9 +269,10 @@ drops an update only if it has already seen the same sealed envelope, identified
 
 **Joining.** `SealedHello` replaces Hello. The first one for a document without any stored data
 claims it (epoch 0, the proof's hash as verifier); later ones must carry a matching proof, else
-`KeyRejected`. A plain Hello to a claimed document gets `KeyRequired`, and plain members still
-connected when a document is claimed are closed with it. A client never switches between the two
-kinds of Hello on one connection.
+`KeyRejected`. A sealed Hello to a document with plain data gets `PlainRoom`. A browser can
+then discard an unverified link key and reconnect with a plain Hello. Existing trusted keys
+stay in the browser. A plain Hello to a claimed document gets `KeyRequired`, and the relay closes
+plain members with that error when a document is claimed. Each connection uses one kind of Hello.
 
 **Stored state.** For an encrypted room the relay keeps a **recovery base** (`baseSeq`: a
 snapshot, or 0 for the start of the log), **every update after the base**, and the **newest

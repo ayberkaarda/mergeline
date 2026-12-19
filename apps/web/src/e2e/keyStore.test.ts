@@ -9,11 +9,14 @@ import {
   candidates,
   createKey,
   getKey,
+  isPlainVerified,
   isTrusted,
   KeyConflictError,
+  markPlain,
   MAX_PENDING_KEYS,
   promoteKey,
   rejectKey,
+  rejectPlainKey,
   stageKey,
   withDocumentLock,
 } from './keyStore';
@@ -62,6 +65,27 @@ describe('key store', () => {
     const second = generateSecret();
     await stageKey(id, second);
     expect((await getKey(id))!.secret).toEqual(second);
+  });
+
+  it('discards an unverified link key when the relay confirms the document is plain', async () => {
+    const id = newId();
+    const linked = generateSecret();
+    await stageKey(id, linked);
+    expect(await rejectPlainKey(id, linked)).toBeUndefined();
+    await markPlain(id);
+
+    expect(await getKey(id)).toBeUndefined();
+    expect(await isPlainVerified(id)).toBe(true);
+  });
+
+  it('keeps a trusted local key when a staged key is refused for a plain room', async () => {
+    const id = newId();
+    const { secret } = await createKey(id);
+    const linked = generateSecret();
+    await stageKey(id, linked);
+    await rejectPlainKey(id, linked);
+
+    expect(candidates((await getKey(id))!)).toEqual([secret]);
   });
 
   it('keeps a pending rotation key until a connection shows which key works', async () => {
@@ -113,7 +137,8 @@ describe('key store', () => {
       Array.from({ length: 10 }, () => beginRotation(id, secret, generateSecret())),
     );
     expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(
-      MAX_PENDING_KEYS,
+      markPlain,
+  MAX_PENDING_KEYS,
     );
     expect((await getKey(id))!.pending).toHaveLength(MAX_PENDING_KEYS);
   });

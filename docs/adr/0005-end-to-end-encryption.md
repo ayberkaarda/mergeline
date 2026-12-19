@@ -69,7 +69,8 @@ data; the relay records `(epoch 0, verifier)` in a `room_key` table. From then o
 
 - A plain `Hello` is refused with `KeyRequired`; a `SealedHello` whose proof does not match the
   verifier is refused with `KeyRejected`. A `SealedHello` for a room that already holds plain
-  data is refused too: existing documents are never converted in place.
+  data is refused with `PlainRoom`. The browser can remove an unverified link key and reopen the
+  document over a plain connection.
 - The handshake uses **sequence numbers instead of state vectors**: the client sends the last
   sequence number it has applied, the relay answers with the latest encrypted snapshot (if the
   client is behind it) and every ciphertext update after that point. The client knows which
