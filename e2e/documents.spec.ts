@@ -92,3 +92,22 @@ test('stops editing when the document is deleted in another tab', async ({ page,
   await expect(editorContent(page)).toHaveCount(0);
   expect(new URL(page.url()).pathname).toBe(path);
 });
+
+test('opens another document after the open one is deleted', async ({ page }) => {
+  await createDocument(page);
+  await page.getByRole('textbox', { name: 'Document title' }).fill('Kept');
+  await expect(saveStatus(page)).toHaveText('Saved');
+  await createDocument(page);
+  await page.getByRole('textbox', { name: 'Document title' }).fill('Doomed');
+  await expect(saveStatus(page)).toHaveText('Saved');
+
+  // Delete the open document from the side list, then pick the other one there.
+  await page.getByRole('button', { name: 'Delete Doomed' }).click();
+  await page.getByRole('button', { name: 'Confirm delete' }).click();
+  await expect(page.getByRole('heading', { name: 'Document deleted' })).toBeVisible();
+  await page.getByRole('list', { name: 'Documents' }).getByRole('link', { name: /Kept/ }).click();
+
+  await expect(page.getByRole('textbox', { name: 'Document title' })).toHaveValue('Kept');
+  await expect(page.getByRole('heading', { name: 'Document deleted' })).toHaveCount(0);
+  await expect(editorContent(page)).toBeVisible();
+});

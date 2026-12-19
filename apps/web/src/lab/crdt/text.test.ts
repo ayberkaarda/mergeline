@@ -20,6 +20,34 @@ describe('plain-text helpers', () => {
     expect(diffText('hello', 'help!')).toEqual({ at: 3, removed: 2, inserted: 'p!' });
   });
 
+  it('resolves an ambiguous edit with where the user edited', () => {
+    // Typed at the start, after the first character, at the end.
+    expect(diffText('aa', 'aaa', { from: 0, caret: 1 })).toEqual({
+      at: 0,
+      removed: 0,
+      inserted: 'a',
+    });
+    expect(diffText('aa', 'aaa', { caret: 2 })).toEqual({ at: 1, removed: 0, inserted: 'a' });
+    expect(diffText('aa', 'aaa', { from: 2 })).toEqual({ at: 2, removed: 0, inserted: 'a' });
+    // Backspace and forward delete at offset 1.
+    expect(diffText('aaa', 'aa', { from: 1, caret: 0 })).toEqual({
+      at: 0,
+      removed: 1,
+      inserted: '',
+    });
+    expect(diffText('aaa', 'aa', { from: 1, caret: 1 })).toEqual({
+      at: 1,
+      removed: 1,
+      inserted: '',
+    });
+    // Typing over a selection keeps the whole selection as the removed part.
+    expect(diffText('aab', 'ab', { from: 0, caret: 1 })).toEqual({
+      at: 0,
+      removed: 2,
+      inserted: 'a',
+    });
+  });
+
   it('moves a caret with a change made elsewhere', () => {
     const change = { at: 2, removed: 1, inserted: 'XYZ' };
     expect(mapOffset(1, change)).toBe(1);
