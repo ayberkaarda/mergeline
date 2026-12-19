@@ -31,6 +31,8 @@ import { SqliteStorage } from '../src/storage/index.js';
 const ITERATIONS = Number(process.argv[2] ?? 200);
 const SECRET = 'benchmark-secret-'.padEnd(48, 'x');
 const FIELD = 'content';
+/** Fixed Yjs client ids of realistic size (random 32-bit numbers), so runs are comparable. */
+const CLIENT_IDS = [2_654_435_761, 1_013_904_223, 3_266_489_917] as const;
 const SENTENCE = 'Local-first software keeps your data on your own device and syncs it later. ';
 
 function prng(seed: number): () => number {
@@ -79,37 +81,57 @@ function type(doc: Y.Doc, chars: number, random: () => number): void {
 
 const frame = (update: Uint8Array) => encodeMessage({ type: MessageType.Update, ref: 1, update });
 
+/** A copy of `state` that continues the editing session of `clientID`. */
+function resume(state: Uint8Array, clientID: number): Y.Doc {
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, state);
+  // Set after loading: Yjs picks a new id if a remote update brings structs of its own id.
+  doc.clientID = clientID;
+  return doc;
+}
+
+/**
+ * Every row starts from the same document, so its full-state column is the state that edit was
+ * made on, and each edit is exactly the operations its name says.
+ */
 function payloadBench(): string[] {
   const rows: string[] = [];
   for (const size of [1_000, 10_000, 100_000]) {
-    const doc = new Y.Doc();
-    type(doc, size, prng(size));
-    const full = frame(Y.encodeStateAsUpdate(doc)).length;
-    const edits: Array<[string, () => void]> = [
-      ['one keystroke', () => lastText(doc).insert(lastText(doc).length, 'x')],
-      ['a word, 6 keystrokes', () => type(doc, 6, prng(1))],
-      ['paste 1 KiB', () => lastText(doc).insert(0, 'pasted text '.repeat(86).slice(0, 1024))],
+    const base = new Y.Doc();
+    base.clientID = CLIENT_IDS[2];
+    type(base, size, prng(size));
+    const state = Y.encodeStateAsUpdate(base);
+    const full = frame(state).length;
+    const edits: Array<[string, (doc: Y.Doc) => void]> = [
+      ['one keystroke', (doc) => lastText(doc).insert(lastText(doc).length, 'x')],
+      [
+        'a word, 6 keystrokes',
+        (doc) => {
+          for (const char of 'words ') lastText(doc).insert(lastText(doc).length, char);
+        },
+      ],
+      ['paste 1 KiB', (doc) => lastText(doc).insert(0, 'pasted text '.repeat(86).slice(0, 1024))],
       [
         'delete 200 chars',
-        () => {
+        (doc) => {
           const text = lastText(doc);
           text.delete(0, Math.min(200, text.length));
         },
       ],
-      ['bold a word', () => lastText(doc).format(0, 5, { bold: true })],
+      ['bold a word', (doc) => lastText(doc).format(0, 5, { bold: true })],
     ];
     for (const [name, edit] of edits) {
+      const doc = resume(state, base.clientID);
       let bytes = 0;
-      const onUpdate = (update: Uint8Array) => (bytes += frame(update).length);
-      doc.on('update', onUpdate);
-      edit();
-      doc.off('update', onUpdate);
+      doc.on('update', (update: Uint8Array) => (bytes += frame(update).length));
+      edit(doc);
+      doc.destroy();
       rows.push(
         `| ${size.toLocaleString('en')} chars | ${name} | ${bytes} B | ${kib(full)} | ` +
           `${(full / bytes).toFixed(0)}x |`,
       );
     }
-    doc.destroy();
+    base.destroy();
   }
   return rows;
 }
@@ -168,6 +190,8 @@ async function reconnectBench(
   const counter = { up: 0, down: 0 };
   const a = new Y.Doc();
   const b = new Y.Doc();
+  a.clientID = CLIENT_IDS[0];
+  b.clientID = CLIENT_IDS[1];
   const pa = new SyncProvider(a, docId, makeTransport(counter, docId), { connect: false, token });
   const pb = new SyncProvider(b, docId, makeTransport({ up: 0, down: 0 }, docId), { token });
   await pb.whenSynced();
@@ -181,6 +205,9 @@ async function reconnectBench(
     type(a, offlineChars, random);
     type(b, offlineChars, random);
     await until(() => pb.synced && pb.pendingUpdates === 0);
+    // What exchanging whole documents would cost: each replica's state as it is right now.
+    const fullState =
+      frame(Y.encodeStateAsUpdate(a)).length + frame(Y.encodeStateAsUpdate(b)).length;
     counter.up = counter.down = 0;
     const started = performance.now();
     pa.connect();
@@ -193,7 +220,7 @@ async function reconnectBench(
     );
     result.times.push(performance.now() - started);
     result.handshakeBytes.push(counter.up + counter.down);
-    result.fullStateBytes.push(2 * frame(Y.encodeStateAsUpdate(a)).length);
+    result.fullStateBytes.push(fullState);
   }
   await pa.destroyAsync();
   await pb.destroyAsync();
