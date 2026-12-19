@@ -44,6 +44,6 @@ Use a sequence CRDT, Yjs (YATA), for the document model.
 ## Alternatives
 
 - **OT with a central server**: kept as a comparison (optional module M6) to show the difference
-  under the same lab scenarios.
+  under the same lab scenarios. Results: [OT vs CRDT](../ot-vs-crdt.md).
 - **Own CRDT**: a Rust/WASM sequence CRDT (optional module M1) can be swapped in behind the same
   document interface and benchmarked against Yjs.
