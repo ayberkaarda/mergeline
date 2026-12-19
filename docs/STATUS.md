@@ -1,11 +1,11 @@
 # Status
 
-| Field          | Value                    |
-| -------------- | ------------------------ |
-| Current phase  | P3 — Lab page            |
-| Open PR        | P3 lab page (`feat/lab`) |
-| Last CI result | Green on `main`          |
-| Next step      | P4 — Inspector           |
+| Field          | Value                                                               |
+| -------------- | ------------------------------------------------------------------- |
+| Current phase  | P4 — Inspector and P5 — Hardening and observability, both in review |
+| In review      | P4 on `feat/inspector`; P5 on `feat/observability` (PR #9)          |
+| Last CI result | Green on `main` and on PR #9                                        |
+| Next step      | Merge P4 and P5 once their reviews are resolved                     |
 
 ## Phases
 
@@ -14,8 +14,8 @@
 | P0    | Workspace, web app, relay, Compose, CI | Done      |
 | P1    | Local-only editor                      | Done      |
 | P2    | Sync protocol and relay                | Done      |
-| P3    | Lab page                               | In review |
-| P4    | Inspector                              | Planned   |
+| P3    | Lab page                               | Done      |
+| P4    | Inspector                              | In review |
 | P5    | Hardening and observability            | In review |
 
 ## Modules
@@ -88,14 +88,19 @@
 
 - Convergence fuzz test of the whole sync stack (`packages/sync/src/convergence.fuzz.test.ts`):
   random text and rich-text edits on 2 to 4 replicas, partitions, latency, packet loss, room
-  eviction with compaction and relay restarts; 24 seeds on every PR, 1,000 nightly
-  (`.github/workflows/fuzz.yml`). It found and now guards a relay bug: pending updates were
+  eviction with compaction and relay restarts, on a simulated clock so every seed replays
+  exactly; converged means equal state vectors, delete sets and content with nothing pending,
+  also after a further round of edits, for a late joiner and for a replay from storage; 24 seeds
+  on every PR, 1,000 nightly (`.github/workflows/fuzz.yml`). It found and now guards a relay bug: pending updates were
   decoded in the wrong Yjs encoding when the staging copy was rebuilt.
-- Relay telemetry through OpenTelemetry (OTLP, off unless an endpoint is set): rooms, clients,
+- Relay telemetry through OpenTelemetry (OTLP; traces and metrics each off unless an endpoint
+  is set, 10 % trace sampling by default): rooms, clients,
   update bytes and updates per second, handshake, storage append, room load and compaction
   latency, bytes saved by compaction, rejections by reason; spans for handshakes, updates,
   storage appends, room loads and compactions; JSON logs with `trace_id`.
-- Compose `observability` profile (collector, Prometheus, Tempo, Grafana with a provisioned
-  dashboard) and `demo` profile (typing bots); see [observability.md](observability.md).
+- Compose override `deploy/docker-compose.observability.yml` (OTLP export, collector,
+  Prometheus, Tempo, Grafana with a provisioned dashboard and a required admin password) and
+  `demo` profile (typing bots); relay and web ports bind to loopback by default; see
+  [observability.md](observability.md).
 - Published numbers in [benchmarks.md](benchmarks.md#sync-protocol): sync payload versus full
   state, time to converge after reconnect, fuzz statistics.
