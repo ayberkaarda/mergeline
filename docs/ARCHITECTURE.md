@@ -69,17 +69,20 @@ The relay stores an append-only update log and periodic snapshots behind a small
 interface (`apps/relay/src/storage`). It uses SQLite (`node:sqlite`) by default and Postgres when
 `DATABASE_URL` is set, as it is in Docker Compose.
 
-| Table      | Columns                                     | Notes                                                        |
-| ---------- | ------------------------------------------- | ------------------------------------------------------------ |
-| `update`   | `doc_id, seq, bytes, client_id, created_at` | Primary key `(doc_id, seq)`; `seq` is gap-free per document  |
-| `snapshot` | `doc_id, upto_seq, bytes`                   | Compacted state covering every update with `seq <= upto_seq` |
+| Table      | Columns                                     | Notes                                                                       |
+| ---------- | ------------------------------------------- | --------------------------------------------------------------------------- |
+| `update`   | `doc_id, seq, bytes, client_id, created_at` | Primary key `(doc_id, seq)`                                                 |
+| `snapshot` | `doc_id, upto_seq, bytes`                   | Compacted state covering every update with `seq <= upto_seq`                |
+| `doc`      | `doc_id, last_seq`                          | Per-document sequence counter; numbers are never reused, even after pruning |
 
 Migrations are versioned in `apps/relay/src/storage/migrations.ts` and recorded in
-`schema_migrations`; the relay applies them on startup.
+`schema_migrations`; the relay applies them on startup. Catch-up reads are paginated by row count
+and byte budget (`readUpdates(docId, afterSeq, { limit, maxBytes })`), so a reconnecting client
+never forces the whole log into memory.
 
 ## Relay endpoints
 
-| Endpoint            | Purpose                                                                             |
-| ------------------- | ----------------------------------------------------------------------------------- |
-| `GET /healthz`      | Liveness and storage check: `{"status":"ok","storage":"postgres","rooms":0}`        |
-| `WS /rooms/:roomId` | Joins a room; frames are forwarded to the other members (sync protocol lands in P2) |
+| Endpoint            | Purpose                                                                                  |
+| ------------------- | ---------------------------------------------------------------------------------------- |
+| `GET /healthz`      | Liveness and storage check: `{"status":"ok","storage":"postgres","rooms":0,"clients":0}` |
+| `WS /rooms/:roomId` | Joins a room; frames are forwarded to the other members (sync protocol lands in P2)      |
