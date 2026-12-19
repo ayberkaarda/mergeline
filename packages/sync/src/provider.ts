@@ -494,13 +494,15 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#resyncTimer = undefined;
     clearTimeout(this.#diffTimer);
     this.#diffTimer = undefined;
-    const remote = [...this.awareness.getStates().keys()].filter(
-      (id) => id !== this.awareness.clientID,
-    );
+    const own = this.awareness.clientID;
+    const remote = [...this.awareness.getStates().keys()].filter((id) => id !== own);
     if (remote.length > 0) removeAwarenessStates(this.awareness, remote, this);
-    // Forget their clocks too: after reconnecting, the relay sends the room's current states,
-    // whose clocks may be the ones seen before, and those must be accepted again.
-    for (const id of remote) this.awareness.meta.delete(id);
+    // Forget every remote clock too, including those of clients removed earlier: after
+    // reconnecting, the relay sends the room's current states, whose clocks may be the ones seen
+    // before (or lower, after the relay forgot a client), and those must be accepted again.
+    for (const id of [...this.awareness.meta.keys()]) {
+      if (id !== own) this.awareness.meta.delete(id);
+    }
     this.#setStatus('offline');
     if (this.#shouldConnect && !this.#destroyed) {
       if (info.code === CLOSE_ACK_TIMEOUT) this.#reportLocal(`relay timed out (${info.reason})`);

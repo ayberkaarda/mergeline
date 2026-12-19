@@ -201,6 +201,25 @@ describe('SyncProvider with RoomHost over a simulated link', () => {
     );
   });
 
+  it('forgets the clocks of peers that left earlier when it goes offline', async () => {
+    const { client } = setup();
+    const a = client();
+    const b = client();
+    b.provider.awareness.setLocalStateField('user', { name: 'Bob' });
+    await Promise.all([a.provider.whenSynced(), b.provider.whenSynced()]);
+    await waitFor(() => a.provider.awareness.getStates().has(b.doc.clientID));
+    // B withdraws its state: A keeps only B's clock, no state.
+    b.provider.awareness.setLocalState(null);
+    await waitFor(() => !a.provider.awareness.getStates().has(b.doc.clientID));
+    expect(a.provider.awareness.meta.has(b.doc.clientID)).toBe(true);
+
+    a.link.setOnline(false);
+    await waitFor(() => a.provider.status === 'offline');
+    // A client the relay forgot may come back with a lower clock: nothing may refuse it.
+    expect(a.provider.awareness.meta.has(b.doc.clientID)).toBe(false);
+    expect(a.provider.awareness.meta.has(a.doc.clientID)).toBe(true);
+  });
+
   it('reconnects with backoff while the network is down', async () => {
     const { client } = setup();
     const a = client({ conditions: { online: false }, backoff: { baseMs: 10, maxMs: 10 } });
