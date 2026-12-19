@@ -37,7 +37,7 @@ function advance(ms: number): void {
   }
 }
 
-it('applies a parked claim once the silent owner state times out', async () => {
+it('requires a fresh presence announcement after the silent owner state times out', async () => {
   // Only the awareness checks' interval is simulated; message handling runs on real timers.
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const host = new RoomHost({ log: new MemoryUpdateLog(), idleRoomMs: 10 });
@@ -94,7 +94,13 @@ it('applies a parked claim once the silent owner state times out', async () => {
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(watcher.nameOf(7)).toBe('Ada');
 
-  // The relay's awareness timeout releases the id and the parked claim takes over.
+  // The relay's awareness timeout releases the id; the earlier claim was discarded.
   advance(6_000);
+  await waitFor(() => watcher.nameOf(7) === undefined);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(watcher.nameOf(7)).toBeUndefined();
+
+  // The next announcement after the release claims the id.
+  fresh.awareness(awarenessBytes(7, 5, 'Ada again'));
   await waitFor(() => watcher.nameOf(7) === 'Ada again');
 });
