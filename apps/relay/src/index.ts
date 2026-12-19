@@ -34,6 +34,8 @@ log('info', 'relay listening', {
   telemetry: telemetry.config.enabled
     ? {
         serviceName: telemetry.config.serviceName,
+        traces: telemetry.config.traces,
+        metrics: telemetry.config.metrics,
         sampleRatio: telemetry.config.sampleRatio,
       }
     : 'off',

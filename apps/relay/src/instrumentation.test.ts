@@ -161,8 +161,10 @@ describe('telemetryConfig', () => {
     expect(telemetryConfig({}).enabled).toBe(false);
     expect(telemetryConfig({ OTEL_EXPORTER_OTLP_ENDPOINT: 'http://collector:4318' })).toEqual({
       enabled: true,
+      traces: true,
+      metrics: true,
       serviceName: 'mergeline-relay',
-      sampleRatio: 1,
+      sampleRatio: 0.1,
       metricIntervalMs: 10_000,
     });
     expect(
@@ -174,5 +176,27 @@ describe('telemetryConfig', () => {
     expect(
       telemetryConfig({ OTEL_TRACES_SAMPLER_ARG: '0.25', OTEL_METRIC_EXPORT_INTERVAL: '5000' }),
     ).toMatchObject({ sampleRatio: 0.25, metricIntervalMs: 5_000 });
+  });
+
+  it('enables each signal on its own', () => {
+    expect(
+      telemetryConfig({ OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://collector:4318/v1/metrics' }),
+    ).toMatchObject({ enabled: true, traces: false, metrics: true });
+    expect(
+      telemetryConfig({ OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'http://collector:4318/v1/traces' }),
+    ).toMatchObject({ enabled: true, traces: true, metrics: false });
+    expect(
+      telemetryConfig({
+        OTEL_EXPORTER_OTLP_ENDPOINT: 'http://collector:4318',
+        OTEL_TRACES_EXPORTER: 'none',
+      }),
+    ).toMatchObject({ enabled: true, traces: false, metrics: true });
+    expect(
+      telemetryConfig({
+        OTEL_EXPORTER_OTLP_ENDPOINT: 'http://collector:4318',
+        OTEL_TRACES_EXPORTER: 'none',
+        OTEL_METRICS_EXPORTER: 'none',
+      }).enabled,
+    ).toBe(false);
   });
 });

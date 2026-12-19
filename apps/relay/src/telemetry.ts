@@ -18,14 +18,21 @@ import {
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions';
 
 export interface TelemetryConfig {
-  /** True when an OTLP endpoint is configured; without one nothing is exported. */
+  /** True when at least one signal is exported. */
   enabled: boolean;
+  /** Spans are exported (an endpoint for traces is set and the traces exporter is not `none`). */
+  traces: boolean;
+  /** Metrics are exported (an endpoint for metrics is set and the exporter is not `none`). */
+  metrics: boolean;
   serviceName: string;
   /** Fraction of traces kept (parent-based), from `OTEL_TRACES_SAMPLER_ARG`. */
   sampleRatio: number;
   /** How often metrics are pushed, from `OTEL_METRIC_EXPORT_INTERVAL`. */
   metricIntervalMs: number;
 }
+
+/** Share of traces kept when `OTEL_TRACES_SAMPLER_ARG` is not set. */
+export const DEFAULT_SAMPLE_RATIO = 0.1;
 
 export interface Telemetry {
   readonly config: TelemetryConfig;
@@ -34,20 +41,28 @@ export interface Telemetry {
 }
 
 /**
- * Reads the standard OpenTelemetry variables. Export is on when `OTEL_EXPORTER_OTLP_ENDPOINT`
- * (or a signal-specific endpoint) is set and `OTEL_SDK_DISABLED` is not `true`.
+ * Reads the standard OpenTelemetry variables. Each signal is exported on its own: traces when
+ * `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or the shared `OTEL_EXPORTER_OTLP_ENDPOINT` is set and
+ * `OTEL_TRACES_EXPORTER` is not `none`, metrics likewise with the `METRICS` variables. Setting
+ * only a metrics endpoint therefore never starts a trace exporter that would fall back to the
+ * SDK's localhost default. `OTEL_SDK_DISABLED=true` turns everything off.
  */
 export function telemetryConfig(env: NodeJS.ProcessEnv = process.env): TelemetryConfig {
-  const endpoint =
-    env.OTEL_EXPORTER_OTLP_ENDPOINT ||
-    env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ||
-    env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT;
-  const ratio = Number(env.OTEL_TRACES_SAMPLER_ARG ?? 1);
+  const disabled = env.OTEL_SDK_DISABLED?.trim().toLowerCase() === 'true';
+  const signal = (endpoint: string | undefined, exporter: string | undefined) =>
+    !disabled &&
+    Boolean(endpoint?.trim() || env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) &&
+    (exporter?.trim().toLowerCase() || 'otlp') !== 'none';
+  const traces = signal(env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, env.OTEL_TRACES_EXPORTER);
+  const metrics = signal(env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, env.OTEL_METRICS_EXPORTER);
+  const ratio = Number(env.OTEL_TRACES_SAMPLER_ARG || DEFAULT_SAMPLE_RATIO);
   const interval = Number(env.OTEL_METRIC_EXPORT_INTERVAL ?? 10_000);
   return {
-    enabled: Boolean(endpoint) && env.OTEL_SDK_DISABLED?.toLowerCase() !== 'true',
+    enabled: traces || metrics,
+    traces,
+    metrics,
     serviceName: env.OTEL_SERVICE_NAME || 'mergeline-relay',
-    sampleRatio: Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 1,
+    sampleRatio: Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : DEFAULT_SAMPLE_RATIO,
     metricIntervalMs: Number.isFinite(interval) && interval >= 1_000 ? interval : 10_000,
   };
 }
@@ -73,30 +88,36 @@ export function startTelemetry(config: TelemetryConfig, version = '0.0.0'): Tele
   const contextManager = new AsyncLocalStorageContextManager().enable();
   context.setGlobalContextManager(contextManager);
 
-  const tracerProvider = new TracerProvider({
-    resource,
-    sampler: new ParentBasedSampler({
-      root: new TraceIdRatioBasedSampler(config.sampleRatio),
-    }),
-    spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })],
-  });
-  trace.setGlobalTracerProvider(tracerProvider);
-
-  const meterProvider = new MeterProvider({
-    resource,
-    readers: [
-      new PeriodicExportingMetricReader({
-        exporter: new OTLPMetricExporter(),
-        exportIntervalMillis: config.metricIntervalMs,
+  const providers: Array<{ shutdown(): Promise<void> }> = [];
+  if (config.traces) {
+    const tracerProvider = new TracerProvider({
+      resource,
+      sampler: new ParentBasedSampler({
+        root: new TraceIdRatioBasedSampler(config.sampleRatio),
       }),
-    ],
-  });
-  metrics.setGlobalMeterProvider(meterProvider);
+      spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })],
+    });
+    trace.setGlobalTracerProvider(tracerProvider);
+    providers.push(tracerProvider);
+  }
+  if (config.metrics) {
+    const meterProvider = new MeterProvider({
+      resource,
+      readers: [
+        new PeriodicExportingMetricReader({
+          exporter: new OTLPMetricExporter(),
+          exportIntervalMillis: config.metricIntervalMs,
+        }),
+      ],
+    });
+    metrics.setGlobalMeterProvider(meterProvider);
+    providers.push(meterProvider);
+  }
 
   return {
     config,
     async shutdown() {
-      await Promise.allSettled([tracerProvider.shutdown(), meterProvider.shutdown()]);
+      await Promise.allSettled(providers.map((provider) => provider.shutdown()));
       contextManager.disable();
     },
   };
