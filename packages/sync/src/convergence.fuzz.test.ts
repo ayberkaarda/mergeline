@@ -1,18 +1,24 @@
 /// <reference types="node" />
 import { writeFileSync } from 'node:fs';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { SimulatedLink } from './memory-transport.js';
 import { SyncProvider } from './provider.js';
-import { MemoryUpdateLog, RoomHost } from './server.js';
-import { prng, waitFor } from './test-utils.js';
+import { MemoryUpdateLog, RoomHost, type RoomHostOptions } from './server.js';
+import { divergence, docState, prng, type DocState } from './test-utils.js';
 
 /**
  * Convergence fuzzing of the whole sync stack: N replicas, each a SyncProvider on its own
  * SimulatedLink to one RoomHost backed by a MemoryUpdateLog. A seed drives random text and
  * rich-text edits, partitions (cut and heal), latency, jitter, packet loss, room eviction with
- * compaction, and relay restarts. After every link is healed all replicas, and a late joiner
- * served from the relay's storage, must hold identical documents.
+ * compaction, and relay restarts. After every link is healed all replicas must hold the same
+ * state (state vector, delete set and content, with nothing pending); they edit once more and
+ * must converge again; a late joiner served by the relay and a document replayed from the
+ * relay's storage must match the converged state.
+ *
+ * Everything runs on a simulated clock and every random choice (edits, network, Yjs client ids,
+ * reconnect jitter) comes from the seed, so a failing seed replays exactly. Times in the summary
+ * are simulated milliseconds, except the total, which is wall time.
  *
  * FUZZ_SEEDS (default 24), FUZZ_SEED_START (default 1) and FUZZ_ROUNDS (default 14) size the
  * run; FUZZ_STATS_FILE writes the per-seed statistics as JSON.
@@ -21,7 +27,13 @@ import { prng, waitFor } from './test-utils.js';
 const SEEDS = envInt('FUZZ_SEEDS', 24);
 const SEED_START = envInt('FUZZ_SEED_START', 1);
 const ROUNDS = envInt('FUZZ_ROUNDS', 14);
-const CONVERGE_TIMEOUT_MS = 30_000;
+/** Simulated time the replicas get to converge after the heal, shared by every later wait. */
+const CONVERGE_BUDGET_MS = 30_000;
+/** Wall-clock budget of one seed before teardown; the test timeout leaves room for cleanup. */
+const SEED_WALL_BUDGET_MS = 40_000;
+const TEST_TIMEOUT_MS = 60_000;
+/** Simulated time advanced per polling step. */
+const STEP_MS = 5;
 const DOC = 'fuzz';
 
 interface SeedStats {
@@ -30,35 +42,65 @@ interface SeedStats {
   ops: number;
   partitions: number;
   evictions: number;
+  compactions: number;
   restarts: number;
   dropRate: number;
   framesDropped: number;
   storedUpdates: number;
+  /** Simulated ms from the heal until every replica held the same state. */
   convergeMs: number;
+  /** Simulated ms the whole seed took. */
+  simulatedMs: number;
+  /** Wall-clock ms the seed took. */
   runMs: number;
+  /** The converged document, for the replay check. */
+  final: DocState;
 }
 
 const stats: SeedStats[] = [];
+let suiteStarted = 0;
 
 describe('convergence fuzz', () => {
+  beforeAll(() => {
+    suiteStarted = performance.now();
+  });
+  beforeEach(() => {
+    // Timers and Date only: microtasks run as usual and performance.now() stays wall time.
+    vi.useFakeTimers({
+      now: 1_700_000_000_000,
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   afterAll(() => {
     if (stats.length === 0) return;
-    const summary = summarize(stats);
+    const summary = summarize(stats, performance.now() - suiteStarted);
     process.stdout.write(
       [
         `convergence fuzz: ${summary.seeds} seeds (${SEED_START}..${SEED_START + SEEDS - 1}), ` +
-          `${summary.ops} ops, ${summary.partitions} partitions, ${summary.evictions} evictions, ` +
-          `${summary.restarts} relay restarts, ${summary.framesDropped} frames dropped`,
-        `time to converge after heal: p50 ${summary.convergeP50} ms, p95 ${summary.convergeP95} ms, ` +
-          `max ${summary.convergeMax} ms; total ${summary.totalSeconds} s`,
+          `${summary.ops} ops, ${summary.partitions} partitions, ${summary.evictions} evictions ` +
+          `(${summary.compactions} compactions), ${summary.restarts} relay restarts, ` +
+          `${summary.framesDropped} frames dropped`,
+        `simulated time to converge after heal: p50 ${summary.convergeP50} ms, ` +
+          `p95 ${summary.convergeP95} ms, max ${summary.convergeMax} ms; ` +
+          `wall time ${summary.wallSeconds} s`,
       ].join('\n') + '\n',
     );
     const file = process.env.FUZZ_STATS_FILE;
     if (file) writeFileSync(file, JSON.stringify({ summary, seeds: stats }, null, 2));
   });
 
+  it(`seed ${SEED_START} replays identically`, { timeout: 2 * TEST_TIMEOUT_MS }, async () => {
+    const first = await runSeed(SEED_START);
+    const second = await runSeed(SEED_START);
+    const comparable = ({ runMs: _first, ...rest }: SeedStats) => rest;
+    expect(comparable(second)).toEqual(comparable(first));
+  });
+
   for (let seed = SEED_START; seed < SEED_START + SEEDS; seed++) {
-    it(`seed ${seed} converges`, { timeout: CONVERGE_TIMEOUT_MS + 30_000 }, async () => {
+    it(`seed ${seed} converges`, { timeout: TEST_TIMEOUT_MS }, async () => {
       stats.push(await runSeed(seed));
     });
   }
@@ -72,41 +114,93 @@ interface Replica {
   errors: string[];
 }
 
+/** What the fuzz compares: the plain text with its formatting and the rich-text fragment. */
+function content(doc: Y.Doc): string {
+  return `${JSON.stringify(doc.getText('text').toDelta())}\u0000${doc.getXmlFragment('rich').toString()}`;
+}
+
+/** Fails when the seed ran out of wall-clock time, so a hang still leaves time to clean up. */
+class WallDeadline {
+  readonly #until = performance.now() + SEED_WALL_BUDGET_MS;
+  check(what: string): void {
+    if (performance.now() > this.#until) {
+      throw new Error(`wall-clock budget exhausted waiting for ${what}`);
+    }
+  }
+}
+
+/** Advances the simulated clock until `condition` holds or `until` (simulated ms) has passed. */
+async function advanceUntil(
+  condition: () => boolean,
+  until: number,
+  what: string,
+  wall: WallDeadline,
+): Promise<void> {
+  while (!condition()) {
+    if (Date.now() > until) throw new Error(`timed out waiting for ${what}`);
+    wall.check(what);
+    await vi.advanceTimersByTimeAsync(STEP_MS);
+  }
+}
+
+/** Advances the simulated clock until `promise` settles. */
+async function settle<T>(promise: Promise<T>, what: string, wall: WallDeadline): Promise<T> {
+  let done = false;
+  const settled = promise.finally(() => (done = true));
+  settled.catch(() => undefined);
+  await advanceUntil(() => done, Date.now() + 10_000, what, wall);
+  return settled;
+}
+
 async function runSeed(seed: number): Promise<SeedStats> {
   const started = performance.now();
+  const simulatedStart = Date.now();
+  const wall = new WallDeadline();
   const random = prng(seed);
   const int = (n: number) => Math.floor(random() * n);
   const chance = (p: number) => random() < p;
+  // Separate streams, so adding a replica does not shift the edits and network of the others.
+  const nextClientId = uniqueIds(prng(seed ^ 0x2545f491));
 
   const log = new MemoryUpdateLog();
   const hostWarnings: string[] = [];
-  const hostOptions = {
-    log,
-    idleRoomMs: 5 + int(20),
-    compactAfterUpdates: 1 + int(12),
-    helloTimeoutMs: 2_000,
-    logger: (level: string, msg: string, fields?: object) => {
-      if (level === 'warn') hostWarnings.push(`${msg} ${JSON.stringify(fields)}`.slice(0, 200));
-    },
-  };
-  let host = new RoomHost(hostOptions);
-  const replicas: Replica[] = [];
   const result: SeedStats = {
     seed,
     replicas: 2 + int(3),
     ops: 0,
     partitions: 0,
     evictions: 0,
+    compactions: 0,
     restarts: 0,
     dropRate: chance(0.5) ? 0.02 + random() * 0.08 : 0,
     framesDropped: 0,
     storedUpdates: 0,
     convergeMs: 0,
+    simulatedMs: 0,
     runMs: 0,
+    final: { stateVector: '', deleteSet: '', content: '' },
   };
+  const hostOptions: RoomHostOptions = {
+    log,
+    idleRoomMs: 5 + int(20),
+    compactAfterUpdates: 1 + int(12),
+    helloTimeoutMs: 2_000,
+    logger: (level, msg, fields) => {
+      if (level === 'warn') hostWarnings.push(`${msg} ${JSON.stringify(fields)}`.slice(0, 200));
+    },
+    observer: {
+      compaction: ({ ok }) => {
+        if (ok) result.compactions++;
+      },
+    },
+  };
+  let host = new RoomHost(hostOptions);
+  const replicas: Replica[] = [];
+  let failure: unknown;
 
   const join = (index: number, linkSeed: number): Replica => {
     const doc = new Y.Doc();
+    doc.clientID = nextClientId();
     const link = new SimulatedLink({
       accept: (socket) => host.accept(DOC, socket, `replica-${index}`),
       random: prng(linkSeed),
@@ -115,9 +209,10 @@ async function runSeed(seed: number): Promise<SeedStats> {
       dropRate: result.dropRate,
     });
     const provider = new SyncProvider(doc, DOC, link.transport, {
-      backoff: { baseMs: 5, maxMs: 60 },
+      backoff: { baseMs: 5, maxMs: 60, random: prng(linkSeed ^ 0x5bd1e995) },
       ackTimeoutMs: 400,
       resyncIntervalMs: 300,
+      writerId: `replica-${index}`,
     });
     const errors: string[] = [];
     provider.on('error', (error) => {
@@ -146,11 +241,13 @@ async function runSeed(seed: number): Promise<SeedStats> {
         replica.link.setOnline(online);
         if (!online) result.partitions++;
       } else if (action < 0.45) {
-        // Everyone drops off: the room empties, is evicted and compacted, then rehydrated.
+        // Everyone drops off: the room empties, is evicted (and compacted when due), then
+        // rehydrated. A room that was not resident cannot be evicted.
+        const resident = host.roomCount > 0;
         for (const replica of replicas) replica.link.setOnline(false);
         result.partitions++;
-        await waitFor(() => host.roomCount === 0, 5_000, 'eviction');
-        result.evictions++;
+        await advanceUntil(() => host.roomCount === 0, Date.now() + 5_000, 'eviction', wall);
+        if (resident) result.evictions++;
         for (const replica of replicas) {
           if (chance(0.7)) replica.link.setOnline(true);
         }
@@ -160,7 +257,7 @@ async function runSeed(seed: number): Promise<SeedStats> {
         // owners.
         const online = replicas.map((replica) => replica.link.conditions.online);
         for (const replica of replicas) replica.link.setOnline(false);
-        await host.close();
+        await settle(host.close(), 'relay shutdown', wall);
         host = new RoomHost(hostOptions);
         result.restarts++;
         replicas.forEach((replica, i) => replica.link.setOnline(online[i]!));
@@ -169,56 +266,86 @@ async function runSeed(seed: number): Promise<SeedStats> {
         replicas[int(replicas.length)]!.link.set({ latencyMs: int(25), jitterMs: int(15) });
       }
 
-      await sleep(int(30));
+      await vi.advanceTimersByTimeAsync(int(30));
     }
 
-    // Heal: every cable back in, no more loss.
+    // Heal: every cable back in, no more loss. One simulated budget covers every wait from here.
     for (const replica of replicas) {
       replica.link.set({ dropRate: 0 });
       replica.link.setOnline(true);
     }
-    const healedAt = performance.now();
-    await waitFor(
-      () =>
-        replicas.every((r) => r.provider.synced && r.provider.pendingUpdates === 0) &&
-        allEqual(replicas.map((r) => r.doc)),
-      CONVERGE_TIMEOUT_MS,
-      `convergence of seed ${seed}`,
-    );
-    result.convergeMs = Math.round(performance.now() - healedAt);
+    const healedAt = Date.now();
+    const deadline = healedAt + CONVERGE_BUDGET_MS;
+    const converged = (docs: Replica[]) =>
+      docs.every((r) => r.provider.synced && r.provider.pendingUpdates === 0) &&
+      divergence(
+        docs.map((r) => r.doc),
+        content,
+      ) === undefined;
+    await advanceUntil(() => converged(replicas), deadline, `convergence of seed ${seed}`, wall);
+    result.convergeMs = Date.now() - healedAt;
+
+    // Equal-looking replicas could still disagree in ways only a later edit reveals: edit again
+    // on every replica and converge once more.
+    for (const replica of replicas) {
+      for (let i = 1 + int(3); i > 0; i--) {
+        randomEdit(replica.doc, random);
+        result.ops++;
+      }
+    }
+    await advanceUntil(() => converged(replicas), deadline, 'convergence after more edits', wall);
 
     // A late joiner is served from the relay alone (memory or, after eviction, storage).
     const late = join(result.replicas, seed * 1_000 + 999);
     replicas.push(late);
-    await waitFor(() => late.provider.synced, CONVERGE_TIMEOUT_MS, `late joiner of seed ${seed}`);
-    assertEqual(replicas.map((r) => r.doc));
+    await advanceUntil(() => converged(replicas), deadline, `late joiner of seed ${seed}`, wall);
+    result.final = docState(replicas[0]!.doc, content);
   } catch (error) {
-    const warnings = hostWarnings.slice(-3).join('\n');
-    throw new Error(
-      `seed ${seed} failed: ${String(error)}\n${describeState(replicas)}\n${warnings}`,
-      {
-        cause: error,
-      },
-    );
+    failure = error;
   } finally {
     result.framesDropped = replicas.reduce((sum, r) => sum + r.link.stats.dropped, 0);
-    await Promise.all(replicas.map((r) => r.provider.destroyAsync()));
-    for (const replica of replicas) replica.doc.destroy();
-    await host.close();
+    const teardown = Promise.all(replicas.map((r) => r.provider.destroyAsync())).then(async () => {
+      for (const replica of replicas) replica.doc.destroy();
+      await host.close();
+    });
+    await settle(teardown, 'teardown', new WallDeadline());
     result.storedUpdates = log.size(DOC);
   }
+  if (failure !== undefined) {
+    const warnings = hostWarnings.slice(-3).join('\n');
+    throw new Error(
+      `seed ${seed} failed: ${String(failure)}\n${describeState(replicas)}\n${warnings}`,
+      { cause: failure },
+    );
+  }
 
-  // After the final eviction the log replays to the same document.
+  // After the final eviction the log replays to exactly the converged document.
   const restored = new Y.Doc();
   const snapshot = await log.latestSnapshot(DOC);
   if (snapshot) Y.applyUpdate(restored, snapshot.bytes);
   const { updates } = await log.readUpdates(DOC, snapshot?.uptoSeq ?? 0, { limit: 1e9 });
   for (const { bytes } of updates) Y.applyUpdate(restored, bytes);
-  expect(restored.store.pendingStructs).toBeNull();
+  const replayed = divergence([restored], content, result.final);
   restored.destroy();
+  expect(replayed, `replay of seed ${seed}`).toBeUndefined();
 
+  result.simulatedMs = Date.now() - simulatedStart;
   result.runMs = Math.round(performance.now() - started);
   return result;
+}
+
+/** Distinct non-zero 32-bit Yjs client ids drawn from `random`. */
+function uniqueIds(random: () => number): () => number {
+  const used = new Set<number>();
+  return () => {
+    for (;;) {
+      const id = Math.floor(random() * 0xffffffff) + 1;
+      if (!used.has(id)) {
+        used.add(id);
+        return id;
+      }
+    }
+  };
 }
 
 /**
@@ -280,52 +407,36 @@ function randomWord(random: () => number): string {
   return WORDS[Math.floor(random() * WORDS.length)]!;
 }
 
-function fingerprint(doc: Y.Doc): string {
-  return `${doc.getText('text').toString()}\u0000${doc.getXmlFragment('rich').toString()}`;
-}
-
-function allEqual(docs: Y.Doc[]): boolean {
-  const first = fingerprint(docs[0]!);
-  const vector = Y.encodeStateVector(docs[0]!).join(',');
-  return docs.every(
-    (doc) => fingerprint(doc) === first && Y.encodeStateVector(doc).join(',') === vector,
-  );
-}
-
-function assertEqual(docs: Y.Doc[]): void {
-  const expected = fingerprint(docs[0]!);
-  for (const doc of docs) expect(fingerprint(doc)).toBe(expected);
-  const vector = Y.encodeStateVector(docs[0]!);
-  for (const doc of docs) expect(Y.encodeStateVector(doc)).toEqual(vector);
-}
-
 function describeState(replicas: Replica[]): string {
   return replicas
     .map(
       (r, i) =>
         `replica ${i}: ${r.provider.status} online=${r.link.conditions.online} ` +
         `pending=${r.provider.pendingUpdates} errors=${JSON.stringify(r.errors)} ` +
-        `text=${JSON.stringify(fingerprint(r.doc).slice(0, 60))}`,
+        `text=${JSON.stringify(content(r.doc).slice(0, 60))}`,
     )
     .join('\n');
 }
 
-function summarize(seeds: SeedStats[]) {
+function summarize(seeds: SeedStats[], wallMs: number) {
   const sorted = seeds.map((s) => s.convergeMs).sort((a, b) => a - b);
   const pick = (q: number) =>
     sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)]!;
-  const sum = (key: keyof SeedStats) => seeds.reduce((total, s) => total + s[key], 0);
+  const sum = (
+    key: 'ops' | 'partitions' | 'evictions' | 'compactions' | 'restarts' | 'framesDropped',
+  ) => seeds.reduce((total, s) => total + s[key], 0);
   return {
     seeds: seeds.length,
     ops: sum('ops'),
     partitions: sum('partitions'),
     evictions: sum('evictions'),
+    compactions: sum('compactions'),
     restarts: sum('restarts'),
     framesDropped: sum('framesDropped'),
     convergeP50: pick(0.5),
     convergeP95: pick(0.95),
     convergeMax: sorted.at(-1)!,
-    totalSeconds: Math.round(sum('runMs') / 100) / 10,
+    wallSeconds: Math.round(wallMs / 100) / 10,
   };
 }
 
@@ -335,8 +446,4 @@ function envInt(name: string, fallback: number): number {
   const value = Number(raw);
   if (!Number.isInteger(value) || value < 0) throw new Error(`Invalid ${name}: ${raw}`);
   return value;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
