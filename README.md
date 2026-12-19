@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the Lab page, where two to four simulated clients edit behind their own network cables and a badge reports convergence (P3); a convergence fuzz test in CI and nightly, relay telemetry through OpenTelemetry and a Grafana dashboard (P5); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The app itself still runs on Yjs; the own CRDT is not wired into the editor yet. Also on `main`: a timeline scrubber that replays a recorded lab run edit by edit (module M2), and presence with names, colours, live carets and selections (module M3). The OT vs CRDT page runs that comparison in the browser (module M6b, in review); the Benchmark page in the navigation is a placeholder. See [Project status](#project-status).
+> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the Lab page, where two to four simulated clients edit behind their own network cables and a badge reports convergence (P3); a convergence fuzz test in CI and nightly, relay telemetry through OpenTelemetry and a Grafana dashboard (P5); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The editor runs on Yjs; the own CRDT runs as the Lab's second, plain-text engine. Also on `main`: a timeline scrubber that replays a recorded lab run edit by edit (module M2), and presence with names, colours, live carets and selections (module M3). The OT vs CRDT page runs that comparison in the browser (module M6b). The Lab can switch its clients to the own CRDT, and the Benchmark page shows its published numbers against Yjs and runs a smaller trace in the browser (module M1b, in review). See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -21,7 +21,7 @@ English | [Türkçe](README.tr.md)
 - **A sync protocol that fits on one page.** Seven binary message types over one WebSocket per document. The handshake is a state-vector exchange: `Hello` carries the client's state vector, `Diff` returns exactly what the client is missing plus the relay's state vector, and the client answers with one `Update` that covers everything it edited offline, however long it was away ([Sync protocol](docs/protocol.md), [ADR 0002](docs/adr/0002-custom-sync-provider.md)).
 - **Persist, then apply.** The relay handles one update per room at a time: it integrates the update into a staging copy first, refuses it if that fails, acknowledges a duplicate without growing the log, and otherwise appends it to the log and only then applies, broadcasts and acknowledges it. Acks are per update, not cumulative, so a lossy link cannot confirm an update that was never stored ([Session](docs/protocol.md#session)).
 - **An outbound queue shared by every tab.** Unacknowledged updates are kept in IndexedDB, keyed by writer, so a reload or a second tab never loses or double-sends an edit; past 100 entries the queue is merged into one row that remembers which updates it covers. Reconnects use exponential backoff with full jitter (250 ms to 30 s), and a missing Diff or Ack triggers a reconnect after 15 s ([Session](docs/protocol.md#session), [Recovery](docs/protocol.md#recovery)).
-- **Own CRDT, 7 to 9x the throughput of Yjs.** `crates/mergeline-crdt` implements FugueMax, which never interleaves text typed concurrently at the same place, in Rust with `unsafe_code = "forbid"`, and ships it to the browser through `wasm-bindgen`. On the 259,778-operation automerge-paper trace it applies 1,514,775 local and 1,969,671 remote operations per second against 159,226 and 231,748 for Yjs; whole-document loads are slower and memory is higher, because items are per UTF-16 code unit ([Benchmarks](docs/benchmarks.md), [ADR 0004](docs/adr/0004-own-crdt-fugue.md)).
+- **Own CRDT, 7 to 8x the throughput of Yjs.** `crates/mergeline-crdt` implements FugueMax, which never interleaves text typed concurrently at the same place, in Rust with `unsafe_code = "forbid"`, and ships it to the browser through `wasm-bindgen`. On the 259,778-operation automerge-paper trace it applies 1,468,137 local and 2,005,543 remote operations per second against 179,014 and 277,919 for Yjs; whole-document loads are slower and memory is higher, because items are per UTF-16 code unit ([Benchmarks](docs/benchmarks.md), [ADR 0004](docs/adr/0004-own-crdt-fugue.md)).
 - **Checked against a naive reference.** Property tests run up to five replicas with random inserts and deletes, delivered in random order with duplicates or synced only through state vectors, and every replica must match a deliberately naive FugueMax implementation item for item. Updates that reference themselves or reuse known ids with different content are refused before anything changes ([ADR 0004](docs/adr/0004-own-crdt-fugue.md#consequences)).
 - **OT measured, not argued.** `packages/ot` is a complete OT system for plain text (operations with `transform`, `compose` and `invert`, a central server, the three-state Jupiter client) that plays the same scripted edits, network cuts and outages as the CRDT on a deterministic virtual-time network. In the server-outage scenario OT shows three different documents during the outage, while two CRDT clients with a direct link already agree ([OT vs CRDT](docs/ot-vs-crdt.md), [ADR 0001](docs/adr/0001-crdt-over-ot.md)).
 - **Bounded at every layer.** 1 MiB WebSocket frames with chunking for larger messages, 32 MiB reassembled messages at the relay, 8 MiB of outbound buffer per peer before a slow reader is dropped, 4 MiB of updates waiting for missing dependencies per room, 1000 resident rooms and a 10 s handshake deadline ([Chunking](docs/protocol.md#chunking), [Relay configuration](docs/protocol.md#relay-configuration)).
@@ -66,7 +66,7 @@ flowchart LR
   COMPACT --> STORE
 ```
 
-The own CRDT (`crates/mergeline-crdt`, `packages/crdt-wasm`) and the OT engine (`packages/ot`) are separate packages next to this path; neither is used by the app yet.
+The own CRDT (`crates/mergeline-crdt`, `packages/crdt-wasm`) and the OT engine (`packages/ot`) are separate packages next to this path: the app uses the CRDT as the Lab's second engine and on the Benchmark page, and the OT engine on the OT vs CRDT page.
 
 **Critical path: offline edits on two clients, then reconnect**
 
@@ -131,6 +131,13 @@ Optional modules built next to the core editor and sync path. Each one has its o
 `crates/mergeline-crdt-wasm` exposes it through `wasm-bindgen`, and `packages/crdt-wasm` wraps it as `WasmTextDoc` with random 32-bit replica ids, the same approach Yjs uses. The WebAssembly module is built in CI and by `pnpm test` when the toolchain is present; it is not committed.
 
 Design, encoding and tests: [ADR 0004](docs/adr/0004-own-crdt-fugue.md). Numbers: [docs/benchmarks.md](docs/benchmarks.md).
+
+In the app (module M1b), the Lab's **Yjs | Mergeline CRDT** switch runs the same scenarios, simulated links, fuzzer and convergence badge on the own CRDT: each client is its own WebAssembly replica in a plain text field, synced through an in-page relay that carries the CRDT's update and state-vector bytes in the same frames as the Yjs relay. The engine is plain text only (no formatting, undo or presence), and its inspector lists the items with their origins and tombstones and every state vector. The **Benchmark** page (`/benchmark`) shows the published run from `packages/crdt-wasm/bench/results.json` as cards, a cumulative replay-time chart and every run, and **Run in this browser** replays a 20,000-edit trace against both engines in a Web Worker, shown apart as that browser's numbers.
+
+<p>
+<img src="docs/images/app/lab-mergeline-dark.png" alt="Lab on the Mergeline CRDT engine in the dark theme after the same-sentence scenario: both plain-text clients read 'Ship the signed tested release by Friday.' with each client's words tinted in its colour, the relay lane between them, a Converged badge, and the inspector listing the items of Client A in runs with ids, origins and one tombstone" width="900">
+<img src="docs/images/app/benchmark-dark.png" alt="Benchmark page in the dark theme for the automerge-paper trace: cards for replay throughput (1.47 M against 179 k operations per second, 8.2x faster), memory after replay and encoded size, a cumulative replay-time chart where Yjs reaches 1,451 ms and Mergeline 177 ms, and a table of the three runs" width="900">
+</p>
 
 ### OT engine and comparison (M6)
 
@@ -223,19 +230,20 @@ Grafana is on http://127.0.0.1:3000 and Prometheus on http://127.0.0.1:9090. The
 
 ## Benchmarks
 
-The own CRDT, compiled to WebAssembly, against Yjs 13.6.33 on two editing traces. Measured on an AMD Ryzen 5 7600 (6 cores), 31 GiB RAM, Windows 11, Node 22. Times are medians of 5 runs (synthetic) or 3 runs (automerge-paper), each implementation and trace in its own Node process.
+The own CRDT, compiled to WebAssembly, against Yjs 13.6.33 on two editing traces, run on 2026-12-19. Measured on an AMD Ryzen 5 7600 (6 cores), 31 GiB RAM, Windows 11, Node 22. Times are medians of 5 runs (synthetic) or 3 runs (automerge-paper), each implementation and trace in its own Node process.
 
 | Trace           | Implementation        |     Ops | Local ops/s | Remote ops/s | Load state | Encoded state |                       Memory |
 | --------------- | --------------------- | ------: | ----------: | -----------: | ---------: | ------------: | ---------------------------: |
-| synthetic       | mergeline-crdt (Wasm) | 100,000 |   1,419,499 |    1,886,365 |    12.2 ms |     371.5 KiB |  6.4 MiB linear + 0.1 MiB JS |
-| synthetic       | Yjs                   | 100,000 |     175,890 |      266,513 |    10.7 ms |     242.7 KiB |                   5.7 MiB JS |
-| automerge-paper | mergeline-crdt (Wasm) | 259,778 |   1,514,775 |    1,969,671 |     9.5 ms |     266.6 KiB | 12.4 MiB linear + 0.1 MiB JS |
-| automerge-paper | Yjs                   | 259,778 |     159,226 |      231,748 |     4.9 ms |     218.2 KiB |                   3.7 MiB JS |
+| synthetic       | mergeline-crdt (Wasm) | 100,000 |   1,378,379 |    1,948,786 |    12.1 ms |     371.5 KiB |  6.4 MiB linear + 0.1 MiB JS |
+| synthetic       | Yjs                   | 100,000 |     175,785 |      266,420 |    11.1 ms |     242.7 KiB |                   5.1 MiB JS |
+| automerge-paper | mergeline-crdt (Wasm) | 259,778 |   1,468,137 |    2,005,543 |     9.3 ms |     266.6 KiB | 12.4 MiB linear + 0.1 MiB JS |
+| automerge-paper | Yjs                   | 259,778 |     179,014 |      277,919 |     4.8 ms |     218.2 KiB |                   3.4 MiB JS |
 
-Throughput is where the WebAssembly CRDT wins: about 9x on local edits and 7 to 8.5x on remote updates. Loading a whole document is slower and memory is higher on the long trace, because Yjs stores runs of characters as one item while this CRDT stores one item per code unit; run-length items are the next step.
+Throughput is where the WebAssembly CRDT wins: about 8x on local edits and 7x on remote updates. Loading a whole document is slower and memory is higher on the long trace, because Yjs stores runs of characters as one item while this CRDT stores one item per code unit; run-length items are the next step.
 
 ```sh
-pnpm --filter @mergeline/crdt-wasm bench
+pnpm --filter @mergeline/crdt-wasm bench           # prints the table
+pnpm --filter @mergeline/crdt-wasm bench:publish   # also writes the JSON the Benchmark page reads
 ```
 
 **OT vs CRDT.** `compareScenario` on the built-in scenarios, in virtual milliseconds:
@@ -308,7 +316,8 @@ Optional modules ([Modules](#modules)):
 | M6     | OT engine, scenario runner and OT vs CRDT comparison ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Done      |
 | M2     | Timeline scrubber: replay of a recorded lab run with per-client attribution                     | Done      |
 | M3     | Presence: names, colours, live carets and selections, faces in the doc toolbar                  | Done      |
-| M6b    | OT vs CRDT page: both runs step by step, in sync by virtual time, with a measurement table      | In review |
+| M6b    | OT vs CRDT page: both runs step by step, in sync by virtual time, with a measurement table      | Done      |
+| M1b    | Own CRDT as the Lab's second engine; Benchmark page with published and in-browser runs          | In review |
 | M4     | End-to-end encryption                                                                           | Planned   |
 
 ### Known limitations
@@ -316,7 +325,7 @@ Optional modules ([Modules](#modules)):
 - **Demo-grade access control.** There are no user accounts; with the demo token endpoint on, knowing a document id is enough to open it (see [Security notes](#security-notes)).
 - **One relay per database.** A second relay on the same Postgres database refuses to start ([ADR 0003](docs/adr/0003-single-relay-instance.md)).
 - **Deletion does not reach the relay.** Deleting on the relay is not part of the protocol yet.
-- **The editor still runs on Yjs.** The own CRDT covers plain text only; rich-text marks, undo and garbage collection of tombstones are out of scope for it, and it is not used by the app yet.
+- **The editor still runs on Yjs.** The own CRDT covers plain text only; rich-text marks, undo and garbage collection of tombstones are out of scope for it, so it runs only in the Lab and on the Benchmark page.
 - **Per-character items.** The own CRDT stores one item per UTF-16 code unit and keeps the content of deleted characters in encoded state, so long documents load slower and use more memory than with Yjs ([Benchmarks](docs/benchmarks.md#reading-the-numbers)).
 - **Very large offline deltas.** An offline delta larger than the relay's 32 MiB message limit cannot be delivered in one handshake.
 
