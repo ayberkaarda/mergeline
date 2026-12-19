@@ -1,0 +1,336 @@
+/* OT vs CRDT page (page layout classes sc-page*, sc-step, sc-result and sc-table are in screens.css). */
+
+.cmp {
+  overflow-y: auto;
+}
+
+.cmp__inner {
+  gap: var(--space-5);
+}
+
+.cmp__intro {
+  flex: 1;
+  min-width: 0;
+}
+
+.cmp__intro p {
+  max-width: 760px;
+}
+
+.cmp__base {
+  color: var(--ink-1);
+  white-space: pre-wrap;
+}
+
+/* Scenario picker on the left, step control on the right; wraps on narrow screens. */
+.cmp__bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-6);
+}
+
+.cmp__picker {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-4);
+  min-width: 0;
+}
+
+.cmp__seg {
+  flex-wrap: wrap;
+}
+
+.cmp__seg .ml-seg__opt {
+  height: 28px;
+  padding: 0 10px;
+  font: var(--type-caption);
+}
+
+.cmp__seed {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cmp__seed .ml-field {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--space-2);
+}
+
+.cmp__seed .ml-input {
+  width: 120px;
+}
+
+.cmp__seed .ml-field__hint {
+  flex-basis: 100%;
+}
+
+.cmp__steps {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.cmp__range {
+  width: 340px;
+}
+
+.cmp__range .ml-range__value {
+  min-width: 17ch;
+  text-align: right;
+  font: var(--type-mono-sm);
+  color: var(--ink-1);
+}
+
+/* Columns */
+.cmp-col {
+  gap: var(--space-2);
+}
+
+.cmp-col__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.cmp-col__title {
+  margin: 0;
+  font: var(--type-heading);
+  color: var(--ink-1);
+}
+
+.cmp-col__tag {
+  border-style: solid;
+}
+
+.cmp-col__count {
+  font: var(--type-mono-sm);
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.cmp-col__blurb {
+  margin: 0;
+  font: var(--type-small);
+  color: var(--ink-2);
+}
+
+.cmp-col__list {
+  margin: 0;
+  padding: 0 var(--space-1) 0 0;
+  list-style: none;
+  border-top: 1px solid var(--line-1);
+  max-height: 520px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.cmp-col__list:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.cmp-col__none {
+  padding: var(--space-4) 0;
+  font: var(--type-small);
+  color: var(--ink-3);
+}
+
+/* A step: number, sentence with op notation, virtual time. */
+.cmp-step {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.cmp-step .sc-step__n {
+  width: auto;
+  min-width: 22px;
+  padding: 0 5px;
+}
+
+.cmp-step .sc-step__code {
+  overflow-wrap: anywhere;
+}
+
+.cmp-step__msgs {
+  display: block;
+  margin-top: 2px;
+  font: var(--type-mono-xs);
+  font-weight: 400;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.cmp-step__lost {
+  color: var(--fail);
+}
+
+.cmp-step__time {
+  font: var(--type-mono-xs);
+  font-weight: 400;
+  color: var(--ink-3);
+  white-space: nowrap;
+  padding-top: 3px;
+}
+
+.cmp-flag--wait {
+  color: var(--wait);
+}
+
+.cmp-flag--fail {
+  color: var(--fail);
+}
+
+/* Result box */
+.cmp-result {
+  margin-top: var(--space-2);
+}
+
+.cmp-result__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.cmp-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cmp-text--empty {
+  color: var(--ink-3);
+  font-style: italic;
+}
+
+.cmp-result__rows {
+  margin: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.cmp-result__row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-3);
+}
+
+.cmp-result__row dt {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+}
+
+.cmp-result__row dd {
+  margin: 0;
+  min-width: 0;
+}
+
+.cmp-result__srv {
+  font: var(--type-label);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.cmp-result__note {
+  font: 400 12px/16px var(--font-sans);
+}
+
+/* Measurements */
+.cmp-table {
+  padding: 4px 4px 0;
+}
+
+.cmp-table__caption {
+  caption-side: top;
+  text-align: left;
+  padding: 10px 12px 6px;
+  font: var(--type-label);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.cmp-table .sc-table th[scope='row'] {
+  width: 34%;
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line-1);
+  font: 500 13px/18px var(--font-sans);
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--ink-1);
+  vertical-align: top;
+}
+
+.cmp-table tbody tr:last-child th,
+.cmp-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.cmp-table__measure {
+  width: 34%;
+}
+
+.cmp-table__hint {
+  display: block;
+  font: 400 12px/16px var(--font-sans);
+  color: var(--ink-3);
+}
+
+.cmp-table .sc-table td {
+  color: var(--ink-1);
+}
+
+.cmp-table .sc-table td:first-child {
+  font-weight: 400;
+}
+
+.cmp-table__num {
+  font: var(--type-mono);
+}
+
+.cmp-table__note {
+  font: 400 12px/16px var(--font-sans);
+  color: var(--ink-3);
+}
+
+@media (max-width: 900px) {
+  .cmp__steps {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .cmp__steps {
+    flex-wrap: wrap;
+  }
+
+  .cmp__steps .ml-btn--primary {
+    margin-left: auto;
+  }
+
+  /* The slider gets its own row under the buttons. */
+  .cmp__range {
+    order: 1;
+    flex-basis: 100%;
+    width: auto;
+    min-width: 0;
+  }
+
+  .cmp__range .ml-range__value {
+    min-width: 0;
+  }
+
+  .cmp-col__list {
+    max-height: 420px;
+  }
+}
