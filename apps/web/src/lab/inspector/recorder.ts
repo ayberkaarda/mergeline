@@ -59,6 +59,7 @@ export class MirroredUpdateLog extends MemoryUpdateLog {
  */
 export class InspectorRecorder {
   readonly #listeners = new Set<() => void>();
+  readonly #relayListeners = new Set<(update: Uint8Array, peerId: string | undefined) => void>();
   readonly #logs = new Map<PartyKey, OpLog>();
   readonly #attached = new Map<Slot, Attached>();
   /** Slots of clients that have left, so their ids still get a colour. */
@@ -100,6 +101,17 @@ export class InspectorRecorder {
     };
   };
 
+  /**
+   * Calls `listener` with every update the relay commits for the room, once it is in
+   * {@link relayDoc}, and the id of the connection that sent it. Returns a function that stops it.
+   */
+  onRelayCommit(listener: (update: Uint8Array, peerId: string | undefined) => void): () => void {
+    this.#relayListeners.add(listener);
+    return () => {
+      this.#relayListeners.delete(listener);
+    };
+  }
+
   /** Starts over for a new scenario in `room`: empty logs and an empty relay. */
   reset(room: string): void {
     for (const attached of this.#attached.values()) attached.detach();
@@ -138,6 +150,7 @@ export class InspectorRecorder {
         doc.off('afterTransaction', collect);
       }
       this.#add('relay', ops, 'remote', this.#peerLabel(peerId), undefined);
+      for (const listener of [...this.#relayListeners]) listener(update, peerId);
     });
   }
 

@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the Lab page, where two to four simulated clients edit behind their own network cables and a badge reports convergence (P3); a convergence fuzz test in CI and nightly, relay telemetry through OpenTelemetry and a Grafana dashboard (P5); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The app itself still runs on Yjs; the own CRDT is not wired into the editor yet. The Timeline, Benchmark and OT vs CRDT pages in the navigation are placeholders. See [Project status](#project-status).
+> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the Lab page, where two to four simulated clients edit behind their own network cables and a badge reports convergence (P3); a convergence fuzz test in CI and nightly, relay telemetry through OpenTelemetry and a Grafana dashboard (P5); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The app itself still runs on Yjs; the own CRDT is not wired into the editor yet. A timeline scrubber replays a recorded lab run edit by edit (module M2, in review). The Benchmark and OT vs CRDT pages in the navigation are placeholders. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -146,6 +146,14 @@ ot.converged; // all clients and the server ended with the same text
 ```
 
 Implementation, network model and measured results: [docs/ot-vs-crdt.md](docs/ot-vs-crdt.md).
+
+### Timeline scrubber (M2)
+
+The Lab records every update each client makes, exactly as Yjs emitted it and in the order it was made, with its time, its author, cable cuts and the moment it reached the relay from that client. **Open in timeline** hands the recording to `/timeline`, which replays it update by update at their own times, so a word appears keystroke by keystroke and any point is a state Yjs can show; runs of keystrokes are grouped into operations only to step through them and to name them in the side card. Every character is underlined in the colour of the client that typed it, bold and italic are kept, deleted text is struck through with its deleter (text that went with a deleted block is credited to whoever deleted the block), and the operation at the playhead is flagged. The scrubber has one lane per client with a tick per operation, hatched spans while a cable was cut (edits made offline still tick inside them) and a dashed line where those edits reached the relay; it steps by operation or by sync, plays at 1×, 4× or 16× and works from the keyboard. Checkpoints every 64 updates, within a byte budget, keep scrubbing a 5,000-update history at about a millisecond per step. Any point can be saved as a new document.
+
+<p>
+<img src="docs/images/app/timeline-dark.png" alt="Timeline in the dark theme: the replayed release checklist with text underlined in each client's colour, a struck-through deletion and Client B's offline sentence flagged as op 6, a side card naming that operation and when it reached the relay, and the scrubber with lanes for Client A and Client B, one hatched offline span on each and two dashed sync lines" width="900">
+</p>
 
 ### Presence (M3)
 
@@ -292,7 +300,7 @@ Optional modules ([Modules](#modules)):
 | ------ | ----------------------------------------------------------------------------------------------- | --------- |
 | M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly, benchmarked against Yjs (ADR 0004)          | Done      |
 | M6     | OT engine, scenario runner and OT vs CRDT comparison ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Done      |
-| M2     | Timeline scrubber                                                                               | Planned   |
+| M2     | Timeline scrubber: replay of a recorded lab run with per-client attribution                     | Done      |
 | M3     | Presence: names, colours, live carets and selections, faces in the doc toolbar                  | In review |
 | M4     | End-to-end encryption                                                                           | Planned   |
 

@@ -15,6 +15,9 @@ const EditorPage = lazy(() =>
 const LabPage = lazy(() =>
   import('./pages/LabPage').then((module) => ({ default: module.LabPage })),
 );
+const TimelinePage = lazy(() =>
+  import('./pages/TimelinePage').then((module) => ({ default: module.TimelinePage })),
+);
 
 interface NavItem {
   readonly label: string;
@@ -37,7 +40,12 @@ const NAV: readonly NavItem[] = [
     path: routePath({ name: 'lab' }),
     matches: (route) => route.name === 'lab',
   },
-  { label: 'Timeline', icon: 'timeline' },
+  {
+    label: 'Timeline',
+    icon: 'timeline',
+    path: routePath({ name: 'timeline' }),
+    matches: (route) => route.name === 'timeline',
+  },
   { label: 'Benchmark', icon: 'benchmark' },
   { label: 'OT vs CRDT', icon: 'compare' },
 ];
@@ -95,6 +103,10 @@ export function App() {
               <LabPage />
             </Suspense>
           </div>
+        ) : route.name === 'timeline' ? (
+          <Suspense fallback={<p className="app-status">Loading the timeline…</p>}>
+            <TimelinePage />
+          </Suspense>
         ) : (
           <Workspace route={route} />
         )}

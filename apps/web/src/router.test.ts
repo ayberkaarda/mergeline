@@ -17,6 +17,12 @@ describe('parseRoute', () => {
     expect(routePath({ name: 'lab' })).toBe('/lab');
   });
 
+  it('maps the timeline', () => {
+    expect(parseRoute('/timeline')).toEqual({ name: 'timeline' });
+    expect(parseRoute('/timeline/')).toEqual({ name: 'timeline' });
+    expect(routePath({ name: 'timeline' })).toBe('/timeline');
+  });
+
   it('rejects unexpected paths and ids', () => {
     expect(parseRoute('/d/')).toEqual({ name: 'not-found', path: '/d/' });
     expect(parseRoute('/d/a%2Fb')).toEqual({ name: 'not-found', path: '/d/a%2Fb' });

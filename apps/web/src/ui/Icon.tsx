@@ -134,6 +134,9 @@ const PATHS = {
     </>
   ),
   play: <path d="M5 3.5v9l7.5-4.5z" />,
+  pause: <path d="M5.5 3.5v9M10.5 3.5v9" />,
+  stepBack: <path d="M4 3.5v9M12 3.5L6.5 8 12 12.5z" />,
+  stepForward: <path d="M12 3.5v9M4 3.5L9.5 8 4 12.5z" />,
   moon: <path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z" />,
 } satisfies Record<string, ReactNode>;
 

@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); iki ila dört simüle istemcinin kendi ağ kabloları arkasında düzenleme yaptığı ve bir rozetin yakınsamayı bildirdiği Lab sayfası (P3); CI'da ve her gece çalışan bir yakınsama fuzz testi, OpenTelemetry ile relay telemetrisi ve bir Grafana panosu (P5); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Uygulamanın kendisi hâlâ Yjs ile çalışıyor; kendi CRDT'miz henüz editöre bağlanmadı. Gezinme çubuğundaki Timeline, Benchmark ve OT vs CRDT sayfaları şimdilik yer tutucu. Bkz. [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); iki ila dört simüle istemcinin kendi ağ kabloları arkasında düzenleme yaptığı ve bir rozetin yakınsamayı bildirdiği Lab sayfası (P3); CI'da ve her gece çalışan bir yakınsama fuzz testi, OpenTelemetry ile relay telemetrisi ve bir Grafana panosu (P5); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Uygulamanın kendisi hâlâ Yjs ile çalışıyor; kendi CRDT'miz henüz editöre bağlanmadı. Bir zaman çizelgesi kaydırıcısı, kaydedilmiş bir Lab çalıştırmasını düzenleme düzenleme yeniden oynatır (M2 modülü, incelemede). Gezinme çubuğundaki Benchmark ve OT vs CRDT sayfaları şimdilik yer tutucu. Bkz. [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -146,6 +146,14 @@ ot.converged; // all clients and the server ended with the same text
 ```
 
 Gerçekleştirme, ağ modeli ve ölçülen sonuçlar: [docs/ot-vs-crdt.md](docs/ot-vs-crdt.md).
+
+### Zaman çizelgesi kaydırıcısı (M2)
+
+Lab, her istemcinin yaptığı her güncellemeyi Yjs'in ürettiği hâliyle ve yapıldığı sırayla; zamanı, yazarı, kablo kesintileri ve o istemciden relay'e ulaştığı anla birlikte kaydeder. **Open in timeline** kaydı `/timeline` sayfasına verir ve sayfa onu güncelleme güncelleme, her birini kendi zamanında yeniden oynatır: bir kelime tuş tuş belirir ve her an Yjs'in gösterebileceği bir durumdur; tuş vuruşu dizileri yalnızca adım adım ilerlemek ve yan kartta adlandırmak için işlemlere gruplanır. Her karakter onu yazan istemcinin rengiyle altı çizili gösterilir, kalın ve italik korunur, silinen metin silenin adıyla üstü çizili gösterilir (silinen bir blokla birlikte giden metin bloğu silene yazılır) ve imleçteki işlem bayrakla işaretlenir. Kaydırıcıda istemci başına bir şerit ve işlem başına bir çentik vardır; kablonun kesik olduğu aralıklar taranmıştır (çevrimdışı yapılan düzenlemeler de içinde çentik bırakır) ve bu düzenlemelerin relay'e ulaştığı an kesikli bir çizgiyle gösterilir. İşlem işlem ya da senkronizasyon senkronizasyon ilerler, 1×, 4× veya 16× hızla oynar ve klavyeyle kullanılabilir. Bayt bütçesiyle sınırlı, her 64 güncellemede bir alınan ara durumlar sayesinde 5.000 güncellemelik bir geçmişte her adım yaklaşık bir milisaniye sürer. Herhangi bir an yeni bir belge olarak kaydedilebilir.
+
+<p>
+<img src="docs/images/app/timeline-dark.png" alt="Koyu temada zaman çizelgesi: her istemcinin rengiyle altı çizili yeniden oynatılan sürüm kontrol listesi, üstü çizili bir silme ve B istemcisinin çevrimdışı yazdığı, op 6 olarak bayraklanan cümle; o işlemi ve relay'e ulaştığı anı gösteren yan kart; A ve B istemcileri için şeritleri, her birinde bir taralı çevrimdışı aralık ve iki kesikli senkronizasyon çizgisi olan kaydırıcı" width="900">
+</p>
 
 ### Varlık bilgisi (M3)
 
@@ -292,7 +300,7 @@ Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
 | ----- | ---------------------------------------------------------------------------------------------------------- | ---------- |
 | M1    | Rust'ta kendi FugueMax CRDT'miz, WebAssembly'ye derlenmiş, Yjs'e karşı benchmark'lanmış (ADR 0004)         | Tamamlandı |
 | M6    | OT motoru, senaryo çalıştırıcısı ve OT ile CRDT karşılaştırması ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Tamamlandı |
-| M2    | Zaman çizelgesi kaydırıcısı                                                                                | Planlandı  |
+| M2    | Zaman çizelgesi kaydırıcısı: kaydedilmiş bir Lab çalıştırmasının istemci renkleriyle yeniden oynatılması   | Tamamlandı |
 | M3    | Varlık bilgisi (presence): adlar, renkler, canlı imleçler ve seçimler, belge araç çubuğunda yüzler         | İncelemede |
 | M4    | Uçtan uca şifreleme                                                                                        | Planlandı  |
 
