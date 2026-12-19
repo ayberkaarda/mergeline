@@ -343,6 +343,63 @@ describe('RoomHost', () => {
     expect(b.of(MessageType.Awareness)).toEqual([]);
     states.destroy();
   });
+
+  it('reports handshakes, commits, duplicates, compaction and rejections to the observer', async () => {
+    const events: Array<[string, Record<string, unknown>]> = [];
+    const spans: string[] = [];
+    const record = (name: string) => (event: object) =>
+      events.push([name, event as Record<string, unknown>]);
+    const host = makeHost({
+      compactAfterUpdates: 1,
+      observer: {
+        handshake: record('handshake'),
+        updateCommitted: record('commit'),
+        updateDuplicate: record('duplicate'),
+        append: record('append'),
+        roomLoaded: record('load'),
+        compaction: record('compaction'),
+        rejected: (reason) => events.push(['rejected', { reason }]),
+        span: (name, _attributes, work) => {
+          spans.push(name);
+          return work();
+        },
+      },
+    });
+    const a = peer(host);
+    const b = peer(host);
+    a.hello();
+    b.hello();
+    await waitFor(() => b.of(MessageType.Diff).length === 1);
+    const update = textUpdate('hello');
+    a.send({ type: MessageType.Update, ref: 1, update });
+    a.send({ type: MessageType.Update, ref: 2, update });
+    await waitFor(() => a.of(MessageType.Ack).length === 2);
+    b.send({ type: MessageType.Ack, ref: 1 });
+    a.handle.closed();
+    await waitFor(() => host.roomCount === 0);
+    await waitFor(() => events.some(([name]) => name === 'compaction'));
+
+    const of = (name: string) => events.filter(([n]) => n === name).map(([, event]) => event);
+    expect(of('load')).toEqual([expect.objectContaining({ docId: DOC, bytes: 0, updates: 0 })]);
+    expect(of('handshake')).toHaveLength(2);
+    expect(of('handshake')[0]).toMatchObject({ docId: DOC, rejoin: false });
+    expect(of('commit')).toEqual([{ docId: DOC, bytes: update.length, recipients: 1 }]);
+    expect(of('duplicate')).toEqual([{ docId: DOC, bytes: update.length }]);
+    expect(of('append')).toEqual([expect.objectContaining({ docId: DOC, ok: true })]);
+    expect(of('rejected')).toEqual([{ reason: 'bad_message' }]);
+    const [compaction] = of('compaction');
+    expect(compaction).toMatchObject({ ok: true, pruned: 1, bytesBefore: update.length });
+    expect(compaction!.bytesAfter).toBeGreaterThan(0);
+    expect(spans).toEqual(
+      expect.arrayContaining([
+        'room.load',
+        'sync.handshake',
+        'sync.update',
+        'storage.append',
+        'room.compact',
+      ]),
+    );
+  });
 });
 
 /** Copies an update log's methods so single ones can be overridden in a spread. */

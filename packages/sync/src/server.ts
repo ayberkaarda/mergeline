@@ -55,6 +55,51 @@ export interface PeerHandle {
 export type HostLogger = (level: 'info' | 'warn', msg: string, fields?: object) => void;
 
 /**
+ * Hooks for metrics and tracing. The host reports what happened; the relay turns it into
+ * OpenTelemetry instruments. Every hook is optional and must not throw.
+ */
+export interface HostObserver {
+  /** A Hello was answered: `ms` from receiving the Hello to handing the whole Diff to the socket. */
+  handshake?(event: { docId: string; ms: number; diffBytes: number; rejoin: boolean }): void;
+  /** A client update was committed and broadcast to `recipients` other members. */
+  updateCommitted?(event: { docId: string; bytes: number; recipients: number }): void;
+  /** An update that changed nothing was acknowledged without being stored. */
+  updateDuplicate?(event: { docId: string; bytes: number }): void;
+  /** One append to the update log finished (or failed). */
+  append?(event: { docId: string; ms: number; ok: boolean }): void;
+  /** A room was hydrated from storage. */
+  roomLoaded?(event: { docId: string; ms: number; bytes: number; updates: number }): void;
+  /**
+   * A room was compacted on eviction. `bytesBefore` is the previous snapshot plus the updates it
+   * replaced, `bytesAfter` the new snapshot.
+   */
+  compaction?(event: {
+    docId: string;
+    ms: number;
+    ok: boolean;
+    pruned: number;
+    bytesBefore: number;
+    bytesAfter: number;
+  }): void;
+  /** A message or connection was refused; `reason` is a snake_case error name. */
+  rejected?(reason: string): void;
+  /** Runs `work` inside a trace span. Without it the work simply runs. */
+  span?<T>(name: string, attributes: SpanAttributes, work: () => Promise<T>): Promise<T>;
+}
+
+export type SpanAttributes = Record<string, string | number | boolean>;
+
+const ERROR_NAMES = new Map<number, string>(
+  Object.entries(ErrorCode).map(([name, code]) => [
+    code,
+    name.replace(/[A-Z]/g, (c, i: number) => (i === 0 ? c.toLowerCase() : `_${c.toLowerCase()}`)),
+  ]),
+);
+
+/** snake_case name of an error code, e.g. `bad_message`, used as a metric label. */
+export const errorName = (code: ErrorCode): string => ERROR_NAMES.get(code) ?? `code_${code}`;
+
+/**
  * Result of checking a room token: `false` to refuse, `true` for a session without expiry, or the
  * time (ms since the epoch) at which the session must end unless a new Hello renews it.
  */
@@ -92,6 +137,7 @@ export interface RoomHostOptions {
   /** On eviction, compact the log into a snapshot once this many updates follow the last one. */
   compactAfterUpdates?: number;
   logger?: HostLogger;
+  observer?: HostObserver;
 }
 
 /** WebSocket close code used for protocol errors: 4000 + {@link ErrorCode}. */
@@ -118,6 +164,8 @@ interface Room {
   awarenessOwners: Map<number, Peer>;
   lastSeq: number;
   sinceSnapshot: number;
+  /** Bytes of the snapshot plus every update after it: what a compaction replaces. */
+  storedBytes: number;
   /**
    * Copy of `doc` that every incoming update is integrated into first. An update that fails to
    * integrate there never reaches the log; one that changes nothing there is a duplicate.
@@ -129,12 +177,13 @@ interface Room {
   failed: boolean;
 }
 
-type ResolvedOptions = Required<Omit<RoomHostOptions, 'authorize' | 'logger'>> &
+type ResolvedOptions = Required<Omit<RoomHostOptions, 'authorize' | 'logger' | 'observer'>> &
   Pick<RoomHostOptions, 'authorize'>;
 
 export class RoomHost {
   readonly #options: ResolvedOptions;
   readonly #logger: HostLogger;
+  readonly #observer: HostObserver;
   readonly #rooms = new Map<string, Promise<Room>>();
   /** The loaded room behind each settled entry of `#rooms`. */
   readonly #loaded = new Map<string, Room>();
@@ -160,6 +209,7 @@ export class RoomHost {
       ...options,
     };
     this.#logger = options.logger ?? (() => undefined);
+    this.#observer = options.observer ?? {};
   }
 
   get roomCount(): number {
@@ -202,6 +252,16 @@ export class RoomHost {
   }
 
   /** @internal */
+  get observer(): HostObserver {
+    return this.#observer;
+  }
+
+  /** @internal Runs `work` in a trace span when the observer traces. */
+  span<T>(name: string, attributes: SpanAttributes, work: () => Promise<T>): Promise<T> {
+    return this.#observer.span ? this.#observer.span(name, attributes, work) : work();
+  }
+
+  /** @internal */
   forget(peer: Peer): void {
     this.#peers.delete(peer);
   }
@@ -216,7 +276,9 @@ export class RoomHost {
     // A document that is still being evicted is reopened only after its compaction finished, so
     // the new room never reads a snapshot and log that are halfway through being rewritten.
     const eviction = this.#evictions.get(docId) ?? Promise.resolve();
-    room = eviction.then(() => this.#hydrate(docId));
+    room = eviction.then(() =>
+      this.span('room.load', { 'mergeline.doc_id': docId }, () => this.#hydrate(docId)),
+    );
     this.#rooms.set(docId, room);
     room.then(
       // Nobody may be left to join (the peer that asked hung up during hydration): make sure
@@ -234,6 +296,7 @@ export class RoomHost {
 
   async #hydrate(docId: string): Promise<Room> {
     const { log } = this.#options;
+    const started = performance.now();
     const doc = new Y.Doc({ gc: true });
     const room: Room = {
       docId,
@@ -243,6 +306,7 @@ export class RoomHost {
       awarenessOwners: new Map(),
       lastSeq: 0,
       sinceSnapshot: 0,
+      storedBytes: 0,
       staging: new Y.Doc(),
       lock: Promise.resolve(),
       evictTimer: undefined,
@@ -257,6 +321,7 @@ export class RoomHost {
       if (snapshot) {
         Y.applyUpdate(doc, snapshot.bytes);
         room.lastSeq = snapshot.uptoSeq;
+        room.storedBytes = snapshot.bytes.length;
       }
       for (;;) {
         const page = await log.readUpdates(docId, room.lastSeq);
@@ -270,6 +335,7 @@ export class RoomHost {
           }
           room.lastSeq = seq;
           room.sinceSnapshot++;
+          room.storedBytes += bytes.length;
         }
         if (!page.hasMore || page.updates.length === 0) break;
       }
@@ -280,6 +346,12 @@ export class RoomHost {
       throw error;
     }
     restage(room);
+    this.#observer.roomLoaded?.({
+      docId,
+      ms: performance.now() - started,
+      bytes: room.storedBytes,
+      updates: room.sinceSnapshot,
+    });
     return room;
   }
 
@@ -388,7 +460,9 @@ export class RoomHost {
     clearTimeout(room.evictTimer);
     room.evictTimer = undefined;
     if (!this.#unregister(room) || this.#evictions.has(room.docId)) return;
-    const eviction = this.#compact(room).finally(() => {
+    const eviction = this.span('room.compact', { 'mergeline.doc_id': room.docId }, () =>
+      this.#compact(room),
+    ).finally(() => {
       room.awareness.destroy();
       room.staging.destroy();
       room.doc.destroy();
@@ -409,19 +483,40 @@ export class RoomHost {
     await room.lock;
     if (room.failed || room.sinceSnapshot < this.#options.compactAfterUpdates) return;
     const { log } = this.#options;
-    const started = Date.now();
+    const started = performance.now();
+    const bytesBefore = room.storedBytes;
     try {
       // The room doc holds exactly the committed updates up to lastSeq, so the snapshot covers
       // lastSeq and the covered log can go.
-      await log.putSnapshot(room.docId, room.lastSeq, Y.encodeStateAsUpdate(room.doc));
+      const snapshot = Y.encodeStateAsUpdate(room.doc);
+      await log.putSnapshot(room.docId, room.lastSeq, snapshot);
       const pruned = await log.pruneUpdates(room.docId, room.lastSeq);
+      const ms = performance.now() - started;
+      this.#observer.compaction?.({
+        docId: room.docId,
+        ms,
+        ok: true,
+        pruned,
+        bytesBefore,
+        bytesAfter: snapshot.length,
+      });
       this.#logger('info', 'compacted document', {
         docId: room.docId,
         uptoSeq: room.lastSeq,
         pruned,
-        ms: Date.now() - started,
+        bytesBefore,
+        bytesAfter: snapshot.length,
+        ms: Math.round(ms),
       });
     } catch (error) {
+      this.#observer.compaction?.({
+        docId: room.docId,
+        ms: performance.now() - started,
+        ok: false,
+        pruned: 0,
+        bytesBefore,
+        bytesAfter: bytesBefore,
+      });
       this.#logger('warn', 'compaction failed', { docId: room.docId, error: String(error) });
     }
   }
@@ -492,8 +587,9 @@ class Peer {
       this.socket.pause();
     }
     const current = message;
+    const receivedAt = performance.now();
     this.#queue = this.#queue
-      .then(() => (this.#closed ? undefined : this.#handle(current)))
+      .then(() => (this.#closed ? undefined : this.#handle(current, receivedAt)))
       .catch((error: unknown) => {
         this.host.logger('warn', 'message handling failed', {
           docId: this.docId,
@@ -511,12 +607,18 @@ class Peer {
       });
   }
 
-  async #handle(message: Message): Promise<void> {
+  async #handle(message: Message, receivedAt: number): Promise<void> {
     switch (message.type) {
       case MessageType.Hello:
-        return this.#hello(message.docId, message.token, message.stateVector);
+        return this.host.span('sync.handshake', { 'mergeline.doc_id': this.docId }, () =>
+          this.#hello(message.docId, message.token, message.stateVector, receivedAt),
+        );
       case MessageType.Update:
-        return this.#update(message.ref, message.update);
+        return this.host.span(
+          'sync.update',
+          { 'mergeline.doc_id': this.docId, 'mergeline.update_bytes': message.update.length },
+          () => this.#update(message.ref, message.update),
+        );
       case MessageType.Awareness:
         return this.#awareness(message.update);
       default:
@@ -524,7 +626,12 @@ class Peer {
     }
   }
 
-  async #hello(docId: string, token: string, stateVector: Uint8Array): Promise<void> {
+  async #hello(
+    docId: string,
+    token: string,
+    stateVector: Uint8Array,
+    receivedAt: number,
+  ): Promise<void> {
     if (docId !== this.docId) {
       this.fail(ErrorCode.BadMessage, 'Hello is for a different document than the URL');
       return;
@@ -547,6 +654,7 @@ class Peer {
     this.#setExpiry(authorization === true ? undefined : authorization.expiresAt);
 
     let room = this.#room;
+    const rejoin = room !== undefined;
     if (!room) {
       try {
         room = await this.host.room(docId);
@@ -570,11 +678,19 @@ class Peer {
       this.host.joined(room);
     }
     const diff = Y.encodeStateAsUpdate(room.doc, stateVector);
-    await this.#sendPaced({
+    const sent = await this.#sendPaced({
       type: MessageType.Diff,
       update: diff,
       stateVector: Y.encodeStateVector(room.doc),
     });
+    if (sent) {
+      this.host.observer.handshake?.({
+        docId,
+        ms: performance.now() - receivedAt,
+        diffBytes: diff.length,
+        rejoin,
+      });
+    }
     if (room.awareness.getStates().size > 0) {
       const ids = [...room.awareness.getStates().keys()];
       this.send({
@@ -617,6 +733,7 @@ class Peer {
       if (!changed) {
         // Nothing new (e.g. a resend after a lost Ack, or a duplicate of an update still waiting
         // for its dependencies): acknowledge without growing the log.
+        this.host.observer.updateDuplicate?.({ docId: room.docId, bytes: update.length });
         this.send({ type: MessageType.Ack, ref });
         return;
       }
@@ -626,20 +743,42 @@ class Peer {
         return;
       }
       let seq: number;
+      const appendStarted = performance.now();
       try {
-        seq = await this.host.options.log.appendUpdate(room.docId, update, this.id);
+        seq = await this.host.span('storage.append', { 'mergeline.doc_id': room.docId }, () =>
+          this.host.options.log.appendUpdate(room.docId, update, this.id),
+        );
       } catch (error) {
+        this.host.observer.append?.({
+          docId: room.docId,
+          ms: performance.now() - appendStarted,
+          ok: false,
+        });
         this.host.fail(room, error);
         return;
       }
+      this.host.observer.append?.({
+        docId: room.docId,
+        ms: performance.now() - appendStarted,
+        ok: true,
+      });
       if (room.failed) return;
       // Committed: only now does the update become part of the room's state.
       Y.applyUpdate(room.doc, update);
       room.lastSeq = Math.max(room.lastSeq, seq);
       room.sinceSnapshot++;
+      room.storedBytes += update.length;
+      let recipients = 0;
       for (const member of room.members) {
-        if (member !== this) member.send({ type: MessageType.Update, ref: seq, update });
+        if (member === this) continue;
+        member.send({ type: MessageType.Update, ref: seq, update });
+        recipients++;
       }
+      this.host.observer.updateCommitted?.({
+        docId: room.docId,
+        bytes: update.length,
+        recipients,
+      });
       this.send({ type: MessageType.Ack, ref });
     });
   }
@@ -657,14 +796,15 @@ class Peer {
     // A connection may only speak for client ids it owns (or newly claims, up to a limit), so
     // nobody can overwrite or remove someone else's presence.
     // One message speaks for each client id at most once; anything else is ambiguous.
-    if (new Set(ids).size !== ids.length) return;
+    const refuse = () => this.host.observer.rejected?.('awareness_not_owned');
+    if (new Set(ids).size !== ids.length) return refuse();
     let claims = 0;
     for (const id of ids) {
       const owner = room.awarenessOwners.get(id);
-      if (owner && owner !== this) return;
+      if (owner && owner !== this) return refuse();
       if (!owner) claims++;
     }
-    if (this.awarenessIds.size + claims > this.host.options.maxAwarenessClients) return;
+    if (this.awarenessIds.size + claims > this.host.options.maxAwarenessClients) return refuse();
     try {
       applyAwarenessUpdate(room.awareness, update, this);
     } catch {
@@ -683,23 +823,28 @@ class Peer {
     for (const frame of frames) this.socket.send(frame);
   }
 
-  /** Sends a possibly large message frame by frame, waiting while the socket buffer is full. */
-  async #sendPaced(message: Message): Promise<void> {
+  /**
+   * Sends a possibly large message frame by frame, waiting while the socket buffer is full.
+   * Resolves `false` when the connection closed before everything was handed to the socket.
+   */
+  async #sendPaced(message: Message): Promise<boolean> {
     const frames = encodeFrames(message, this.host.options.maxFrameBytes, () => ++this.#transferId);
     const buffered = this.socket.bufferedAmount;
     for (const frame of frames) {
       while (buffered && buffered.call(this.socket) > this.host.options.paceBytes) {
-        if (this.#closed) return;
+        if (this.#closed) return false;
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
-      if (this.#closed) return;
+      if (this.#closed) return false;
       this.socket.send(frame);
     }
+    return true;
   }
 
   /** Sends an Error and closes the connection. */
   fail(code: ErrorCode, message: string): void {
     if (this.#closed) return;
+    this.host.observer.rejected?.(errorName(code));
     this.send({ type: MessageType.Error, code, message });
     this.socket.close(closeCodeFor(code), message);
     this.closed();
