@@ -12,7 +12,14 @@ import {
   sealedAwarenessEnvelope,
   type EnvelopeHeader,
 } from './e2e.js';
-import { decodeMessage, ErrorCode, isEmptyUpdate, MessageType, ProtocolError } from './protocol.js';
+import {
+  AckStatus,
+  decodeMessage,
+  ErrorCode,
+  isEmptyUpdate,
+  MessageType,
+  ProtocolError,
+} from './protocol.js';
 import type { Message, SealedDiffMessage, SealedEntry } from './protocol.js';
 
 /**
@@ -55,9 +62,21 @@ export interface UpdateLog {
   claimRoomKey?(docId: string, verifier: Uint8Array): Promise<boolean>;
   /**
    * In one transaction: replaces the key (only if it is still at `fromEpoch`), stores the
-   * snapshot, deletes older snapshots and the updates it covers. Returns whether it did.
+   * snapshot as the new recovery base, deletes older snapshots and the updates it covers.
+   * Returns whether it did.
    */
   rotateRoomKey?(docId: string, rotation: KeyRotation): Promise<boolean>;
+  /** The snapshot stored for exactly `uptoSeq`, if any (encrypted documents' recovery base). */
+  snapshotAt?(
+    docId: string,
+    uptoSeq: number,
+  ): Promise<{ uptoSeq: number; bytes: Uint8Array } | undefined>;
+  /**
+   * In one transaction, and only while the key is at `checkpoint.epoch`: stores the snapshot,
+   * makes `baseSeq` the recovery base, deletes every other snapshot and the updates up to the
+   * base. Returns whether it did.
+   */
+  putSealedSnapshot?(docId: string, checkpoint: SealedCheckpoint): Promise<boolean>;
 }
 
 /** What the relay knows about an encrypted document's key: never the key itself. */
@@ -66,6 +85,20 @@ export interface RoomKey {
   epoch: number;
   /** SHA-256 of the access proof derived from the document secret. */
   verifier: Uint8Array;
+  /**
+   * The recovery base: the oldest checkpoint kept (0 = the start of the log). Every update after
+   * it is kept, so the document can be rebuilt without trusting any newer snapshot.
+   */
+  baseSeq: number;
+}
+
+/** A client snapshot of an encrypted document, as the relay stores it. */
+export interface SealedCheckpoint {
+  epoch: number;
+  /** The checkpoint kept as the recovery base. */
+  baseSeq: number;
+  uptoSeq: number;
+  snapshot: Uint8Array;
 }
 
 export interface KeyRotation {
@@ -198,6 +231,22 @@ export interface RoomHostOptions {
   paceBytes?: number;
   /** On eviction, compact the log into a snapshot once this many updates follow the last one. */
   compactAfterUpdates?: number;
+  /**
+   * Encrypted rooms: bytes of stored ciphertext (checkpoints and updates) a room may hold.
+   * Updates beyond it are refused until a client snapshot frees space.
+   */
+  maxSealedRoomBytes?: number;
+  /** Encrypted rooms: entries of one SealedDiff page, in bytes (the first entry always fits). */
+  sealedPageBytes?: number;
+  /** Encrypted rooms: a client snapshot must cover at least this many updates past its base. */
+  minSnapshotUpdates?: number;
+  /** Encrypted rooms: at least this long between two stored client snapshots. */
+  minSnapshotIntervalMs?: number;
+  /**
+   * Encrypted rooms: snapshot bytes a room may store per hour (a token bucket that starts full),
+   * so a client cannot make the relay rewrite a large document over and over.
+   */
+  snapshotBytesPerHour?: number;
   logger?: HostLogger;
   observer?: HostObserver;
 }
@@ -217,13 +266,32 @@ class HostError extends Error {
   }
 }
 
-/** The relay's view of an end-to-end encrypted room: ciphertext it stores but cannot read. */
+interface Checkpoint {
+  uptoSeq: number;
+  bytes: Uint8Array;
+}
+
+/**
+ * The relay's view of an end-to-end encrypted room: ciphertext it stores but cannot read. It
+ * keeps a recovery base (the older checkpoint) and every update after it, plus the newest
+ * checkpoint. Late joiners rebuild from the base and the updates, never from a snapshot the
+ * relay cannot check, and check the newest checkpoint against them before compacting on it.
+ */
 interface SealedState {
   epoch: number;
   verifier: Uint8Array;
-  snapshot: { uptoSeq: number; bytes: Uint8Array } | undefined;
-  /** Every stored update after the snapshot, in sequence order. */
+  baseSeq: number;
+  /** The snapshot at `baseSeq`; undefined when the base is the start of the log. */
+  base: Checkpoint | undefined;
+  /** The newest checkpoint, when newer than the base. */
+  latest: Checkpoint | undefined;
+  /** Every stored update after the base, in sequence order. */
   entries: SealedEntry[];
+  /** When the last client snapshot was stored (`performance.now()`), for the rate limit. */
+  snapshotAt: number;
+  /** Snapshot bytes the room may still store before its budget refills. */
+  snapshotBudget: number;
+  budgetAt: number;
 }
 
 interface Room {
@@ -290,6 +358,11 @@ export class RoomHost {
       maxPendingBytes: 4 * 1024 * 1024,
       paceBytes: 1024 * 1024,
       compactAfterUpdates: 200,
+      maxSealedRoomBytes: 256 * 1024 * 1024,
+      sealedPageBytes: 4 * 1024 * 1024,
+      minSnapshotUpdates: 50,
+      minSnapshotIntervalMs: 10_000,
+      snapshotBytesPerHour: 512 * 1024 * 1024,
       ...options,
     };
     this.#logger = options.logger ?? (() => undefined);
@@ -452,29 +525,30 @@ export class RoomHost {
     return room;
   }
 
-  /** Loads an encrypted room: the ciphertext snapshot and log, as stored. */
+  /** Loads an encrypted room: its checkpoints and the log after the base, as stored. */
   async #hydrateSealed(room: Room, key: RoomKey): Promise<void> {
     const { log } = this.#options;
-    const snapshot = await log.latestSnapshot(room.docId);
-    const sealed: SealedState = {
-      epoch: key.epoch,
-      verifier: key.verifier,
-      snapshot: snapshot && { uptoSeq: snapshot.uptoSeq, bytes: snapshot.bytes },
-      entries: [],
-    };
-    room.lastSeq = snapshot?.uptoSeq ?? 0;
-    room.storedBytes = snapshot?.bytes.length ?? 0;
+    const latest = await log.latestSnapshot(room.docId);
+    const base =
+      latest?.uptoSeq === key.baseSeq ? latest : await log.snapshotAt?.(room.docId, key.baseSeq);
+    const sealed = newSealedState(key, this.#options.snapshotBytesPerHour);
+    sealed.base = base && { uptoSeq: base.uptoSeq, bytes: base.bytes };
+    sealed.latest =
+      latest && latest.uptoSeq > key.baseSeq
+        ? { uptoSeq: latest.uptoSeq, bytes: latest.bytes }
+        : undefined;
+    room.lastSeq = Math.max(key.baseSeq, latest?.uptoSeq ?? 0);
     for (;;) {
-      const page = await log.readUpdates(room.docId, room.lastSeq);
+      const after = sealed.entries.at(-1)?.seq ?? key.baseSeq;
+      const page = await log.readUpdates(room.docId, after);
       for (const { seq, bytes } of page.updates) {
         sealed.entries.push({ seq, bytes });
-        room.lastSeq = seq;
-        room.storedBytes += bytes.length;
+        room.lastSeq = Math.max(room.lastSeq, seq);
       }
       if (!page.hasMore || page.updates.length === 0) break;
     }
-    room.sinceSnapshot = sealed.entries.length;
     room.sealed = sealed;
+    updateSealedSize(room, sealed);
   }
 
   /**
@@ -495,7 +569,10 @@ export class RoomHost {
     }
     if (room.failed) return 'failed';
     if (!claimed) return 'refused';
-    room.sealed = { epoch: 0, verifier, snapshot: undefined, entries: [] };
+    room.sealed = newSealedState(
+      { epoch: 0, verifier, baseSeq: 0 },
+      this.#options.snapshotBytesPerHour,
+    );
     for (const member of [...room.members]) {
       if (member.mode !== 'sealed') {
         member.fail(ErrorCode.KeyRequired, 'document is now end-to-end encrypted');
@@ -889,7 +966,12 @@ class Peer {
           ),
         );
       case MessageType.SealedSnapshot:
-        return this.#sealedSnapshot(message.ref, message.uptoSeq, message.snapshot);
+        return this.#sealedSnapshot(
+          message.ref,
+          message.uptoSeq,
+          message.baseSeq,
+          message.snapshot,
+        );
       case MessageType.Rotate:
         return this.#rotate(message);
       default:
@@ -985,13 +1067,16 @@ class Peer {
     this.mode = 'sealed';
     this.#join(room);
     // Computed in the same turn as joining: every later commit is broadcast to this member.
-    const diff = sealedDiff(room, sealed, afterSeq);
+    const diff = sealedDiff(room, sealed, afterSeq, this.host.options.sealedPageBytes);
     const sent = await this.#sendPaced(diff);
     if (sent) {
       this.host.observer.handshake?.({
         docId,
         ms: performance.now() - receivedAt,
-        diffBytes: diff.snapshot.length + diff.entries.reduce((sum, e) => sum + e.bytes.length, 0),
+        diffBytes:
+          diff.snapshot.length +
+          diff.check.length +
+          diff.entries.reduce((sum, e) => sum + e.bytes.length, 0),
         rejoin,
       });
     }
@@ -1040,21 +1125,26 @@ class Peer {
         this.fail(ErrorCode.KeyRejected, 'update sealed under another key');
         return;
       }
+      if (room.storedBytes + update.length > this.host.options.maxSealedRoomBytes) {
+        // The room is full: the client keeps the update queued and compacts first.
+        this.host.observer.rejected?.('sealed_room_quota');
+        this.send({ type: MessageType.SealedAck, ref, seq: 0, status: AckStatus.Refused });
+        return;
+      }
       // The relay cannot read the update, so it cannot tell a duplicate: a resend after a lost
       // Ack is stored again, and clients ignore it when they apply it.
       const seq = await this.#append(room, update);
       if (seq === undefined) return;
       sealed.entries.push({ seq, bytes: update });
       room.lastSeq = Math.max(room.lastSeq, seq);
-      room.sinceSnapshot++;
-      room.storedBytes += update.length;
+      updateSealedSize(room, sealed);
       let recipients = 0;
       for (const member of room.members) {
         if (member === this) continue;
         if (member.send({ type: MessageType.Update, ref: seq, update })) recipients++;
       }
       this.host.observer.updateCommitted?.({ docId: room.docId, bytes: update.length, recipients });
-      this.send({ type: MessageType.SealedAck, ref, seq });
+      this.send({ type: MessageType.SealedAck, ref, seq, status: AckStatus.Stored });
     });
   }
 
@@ -1083,8 +1173,19 @@ class Peer {
     return room.failed ? undefined : seq;
   }
 
-  /** A client's encrypted snapshot: stored if it covers more than the current one. */
-  async #sealedSnapshot(ref: number, uptoSeq: number, snapshot: Uint8Array): Promise<void> {
+  /**
+   * A client's encrypted snapshot. The relay cannot read it, so it never lets it replace history
+   * it cannot rebuild: the checkpoint the client names as its base (the current base or the
+   * newest checkpoint) and every update after it stay stored, and only older ones go. Stored
+   * only for the current key epoch, within the log, and within the room's snapshot rate and
+   * byte budget.
+   */
+  async #sealedSnapshot(
+    ref: number,
+    uptoSeq: number,
+    baseSeq: number,
+    snapshot: Uint8Array,
+  ): Promise<void> {
     const room = this.#requireSealedRoom();
     if (!room) return;
     const header = this.#envelope(snapshot, SealedKind.Snapshot);
@@ -1092,36 +1193,71 @@ class Peer {
     await this.host.withLock(room, async () => {
       if (room.failed || this.#closed) return;
       const sealed = room.sealed!;
-      const covered = sealed.snapshot?.uptoSeq ?? 0;
-      if (header.epoch !== sealed.epoch || uptoSeq <= covered || uptoSeq > room.lastSeq) {
-        this.send({ type: MessageType.SealedAck, ref, seq: 0 });
+      const ack = (status: AckStatus, seq = 0) =>
+        this.send({ type: MessageType.SealedAck, ref, seq, status });
+      const knownBase = baseSeq === sealed.baseSeq || baseSeq === sealed.latest?.uptoSeq;
+      if (
+        header.epoch !== sealed.epoch ||
+        !knownBase ||
+        uptoSeq <= baseSeq ||
+        uptoSeq > room.lastSeq
+      ) {
+        ack(AckStatus.Stale);
         return;
       }
-      const { log } = this.host.options;
-      const started = performance.now();
+      const { options } = this.host;
+      const now = performance.now();
+      refillSnapshotBudget(sealed, now, options.snapshotBytesPerHour);
+      if (
+        uptoSeq - baseSeq < options.minSnapshotUpdates ||
+        now - sealed.snapshotAt < options.minSnapshotIntervalMs ||
+        snapshot.length > sealed.snapshotBudget
+      ) {
+        this.host.observer.rejected?.('sealed_snapshot_throttled');
+        ack(AckStatus.Refused);
+        return;
+      }
+      const { log } = options;
+      if (!log.putSealedSnapshot) {
+        ack(AckStatus.Refused);
+        return;
+      }
       const bytesBefore = room.storedBytes;
-      let pruned: number;
+      let stored: boolean;
       try {
-        await log.putSnapshot(room.docId, uptoSeq, snapshot);
-        pruned = await log.pruneUpdates(room.docId, uptoSeq);
+        stored = await log.putSealedSnapshot(room.docId, {
+          epoch: sealed.epoch,
+          baseSeq,
+          uptoSeq,
+          snapshot,
+        });
       } catch (error) {
         this.host.fail(room, error);
         return;
       }
-      sealed.snapshot = { uptoSeq, bytes: snapshot };
-      sealed.entries = sealed.entries.filter((entry) => entry.seq > uptoSeq);
-      room.sinceSnapshot = sealed.entries.length;
-      room.storedBytes =
-        snapshot.length + sealed.entries.reduce((sum, entry) => sum + entry.bytes.length, 0);
+      if (room.failed) return;
+      if (!stored) {
+        ack(AckStatus.Stale);
+        return;
+      }
+      const base = baseSeq === sealed.baseSeq ? sealed.base : sealed.latest;
+      const before = sealed.entries.length;
+      sealed.baseSeq = baseSeq;
+      sealed.base = base;
+      sealed.latest = { uptoSeq, bytes: snapshot };
+      sealed.entries = sealed.entries.filter((entry) => entry.seq > baseSeq);
+      sealed.snapshotAt = now;
+      sealed.snapshotBudget -= snapshot.length;
+      updateSealedSize(room, sealed);
       this.host.observer.compaction?.({
         docId: room.docId,
-        ms: performance.now() - started,
+        ms: performance.now() - now,
         ok: true,
-        pruned,
+        pruned: before - sealed.entries.length,
         bytesBefore,
         bytesAfter: room.storedBytes,
       });
-      this.send({ type: MessageType.SealedAck, ref, seq: uptoSeq });
+      ack(AckStatus.Stored, uptoSeq);
     });
   }
 
@@ -1146,14 +1282,15 @@ class Peer {
       if (room.failed || this.#closed) return;
       const sealed = room.sealed!;
       const { log } = this.host.options;
+      const ack = (status: AckStatus, seq = 0) =>
+        this.send({ type: MessageType.SealedAck, ref, seq, status });
+      if (!log.rotateRoomKey) {
+        ack(AckStatus.Refused);
+        return;
+      }
       // Refused unless the snapshot covers everything stored: the client catches up and retries.
-      if (
-        epoch !== sealed.epoch + 1 ||
-        header.epoch !== epoch ||
-        uptoSeq !== room.lastSeq ||
-        !log.rotateRoomKey
-      ) {
-        this.send({ type: MessageType.SealedAck, ref, seq: 0 });
+      if (epoch !== sealed.epoch + 1 || header.epoch !== epoch || uptoSeq !== room.lastSeq) {
+        ack(AckStatus.Stale);
         return;
       }
       let rotated: boolean;
@@ -1171,17 +1308,22 @@ class Peer {
       }
       if (room.failed) return;
       if (!rotated) {
-        this.send({ type: MessageType.SealedAck, ref, seq: 0 });
+        ack(AckStatus.Stale);
         return;
       }
-      room.sealed = { epoch, verifier, snapshot: { uptoSeq, bytes: snapshot }, entries: [] };
-      room.sinceSnapshot = 0;
-      room.storedBytes = snapshot.length;
+      const next = newSealedState(
+        { epoch, verifier, baseSeq: uptoSeq },
+        this.host.options.snapshotBytesPerHour,
+      );
+      next.base = { uptoSeq, bytes: snapshot };
+      room.sealed = next;
+      updateSealedSize(room, next);
       for (const member of [...room.members]) {
         if (member !== this) member.fail(ErrorCode.KeyRejected, 'document key was rotated');
       }
       this.host.logger('info', 'document key rotated', { docId: room.docId, epoch });
-      this.send({ type: MessageType.SealedAck, ref, seq: uptoSeq });
+      // Explicit status: in an empty room the rotation covers sequence number 0.
+      ack(AckStatus.Stored, uptoSeq);
     });
   }
 
@@ -1440,22 +1582,82 @@ const CLIENT_MESSAGES = new Set<number>([
   MessageType.Rotate,
 ]);
 
-/** The SealedDiff for a client that has applied everything up to `afterSeq`. */
-function sealedDiff(room: Room, sealed: SealedState, afterSeq: number): SealedDiffMessage {
+/**
+ * The SealedDiff for a client that has applied everything up to `afterSeq`. A client that is
+ * new (or behind the recovery base) rebuilds from the base and every update after it, and gets
+ * the newest checkpoint to check. Entries stop at `pageBytes` (at least one is always sent);
+ * `more` tells the client to ask for the rest.
+ */
+function sealedDiff(
+  room: Room,
+  sealed: SealedState,
+  afterSeq: number,
+  pageBytes: number,
+): SealedDiffMessage {
   // A client ahead of the relay (its storage was reset) starts over.
   let from = afterSeq > room.lastSeq ? 0 : afterSeq;
-  const snapshot =
-    sealed.snapshot && (from === 0 || from < sealed.snapshot.uptoSeq) ? sealed.snapshot : undefined;
-  if (snapshot) from = Math.max(from, snapshot.uptoSeq);
+  const rebuild = from === 0 || from < sealed.baseSeq;
+  const base = rebuild ? sealed.base : undefined;
+  const check = rebuild ? sealed.latest : undefined;
+  if (rebuild) from = sealed.baseSeq;
+  let budget = pageBytes - (base?.bytes.length ?? 0) - (check?.bytes.length ?? 0);
+  const entries: SealedEntry[] = [];
+  let more = false;
+  for (const entry of sealed.entries) {
+    if (entry.seq <= from) continue;
+    if (entries.length > 0 && entry.bytes.length > budget) {
+      more = true;
+      break;
+    }
+    entries.push(entry);
+    budget -= entry.bytes.length;
+  }
+  const newest = sealed.latest?.uptoSeq ?? sealed.baseSeq;
   return {
     type: MessageType.SealedDiff,
     epoch: sealed.epoch,
     lastSeq: room.lastSeq,
-    sinceSnapshot: sealed.entries.length,
-    snapshotSeq: snapshot?.uptoSeq ?? 0,
-    snapshot: snapshot?.bytes ?? new Uint8Array(),
-    entries: sealed.entries.filter((entry) => entry.seq > from),
+    sinceSnapshot: sealed.entries.filter((entry) => entry.seq > newest).length,
+    snapshotSeq: base?.uptoSeq ?? 0,
+    snapshot: base?.bytes ?? new Uint8Array(),
+    checkSeq: check?.uptoSeq ?? 0,
+    check: check?.bytes ?? new Uint8Array(),
+    entries,
+    more,
   };
+}
+
+function newSealedState(key: RoomKey, snapshotBytesPerHour: number): SealedState {
+  return {
+    epoch: key.epoch,
+    verifier: key.verifier,
+    baseSeq: key.baseSeq,
+    base: undefined,
+    latest: undefined,
+    entries: [],
+    snapshotAt: Number.NEGATIVE_INFINITY,
+    snapshotBudget: snapshotBytesPerHour,
+    budgetAt: performance.now(),
+  };
+}
+
+function refillSnapshotBudget(sealed: SealedState, now: number, perHour: number): void {
+  const refill = ((now - sealed.budgetAt) / 3_600_000) * perHour;
+  sealed.snapshotBudget = Math.min(perHour, sealed.snapshotBudget + refill);
+  sealed.budgetAt = now;
+}
+
+/** Recomputes what an encrypted room stores and how many updates follow its newest checkpoint. */
+function updateSealedSize(room: Room, sealed: SealedState): void {
+  const newest = sealed.latest?.uptoSeq ?? sealed.baseSeq;
+  let bytes = (sealed.base?.bytes.length ?? 0) + (sealed.latest?.bytes.length ?? 0);
+  let since = 0;
+  for (const entry of sealed.entries) {
+    bytes += entry.bytes.length;
+    if (entry.seq > newest) since++;
+  }
+  room.storedBytes = bytes;
+  room.sinceSnapshot = since;
 }
 
 function isSealedEntry(entry: AwarenessEntry): boolean {
@@ -1613,14 +1815,15 @@ export class MemoryUpdateLog implements UpdateLog {
     {
       lastSeq: number;
       updates: Array<{ seq: number; bytes: Uint8Array }>;
-      snapshot?: { uptoSeq: number; bytes: Uint8Array };
+      /** In ascending `uptoSeq` order. */
+      snapshots: Array<{ uptoSeq: number; bytes: Uint8Array }>;
     }
   >();
 
   #doc(docId: string) {
     let doc = this.#docs.get(docId);
     if (!doc) {
-      doc = { lastSeq: 0, updates: [] };
+      doc = { lastSeq: 0, updates: [], snapshots: [] };
       this.#docs.set(docId, doc);
     }
     return doc;
@@ -1641,11 +1844,15 @@ export class MemoryUpdateLog implements UpdateLog {
   }
 
   latestSnapshot(docId: string) {
-    return Promise.resolve(this.#doc(docId).snapshot);
+    return Promise.resolve(this.#doc(docId).snapshots.at(-1));
+  }
+
+  snapshotAt(docId: string, uptoSeq: number) {
+    return Promise.resolve(this.#doc(docId).snapshots.find((s) => s.uptoSeq === uptoSeq));
   }
 
   putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void> {
-    this.#doc(docId).snapshot = { uptoSeq, bytes: bytes.slice() };
+    this.#doc(docId).snapshots = [{ uptoSeq, bytes: bytes.slice() }];
     return Promise.resolve();
   }
 
@@ -1659,30 +1866,52 @@ export class MemoryUpdateLog implements UpdateLog {
   readonly #keys = new Map<string, RoomKey>();
 
   roomKey(docId: string): Promise<RoomKey | undefined> {
-    return Promise.resolve(this.#keys.get(docId));
+    const key = this.#keys.get(docId);
+    return Promise.resolve(key && { ...key });
   }
 
   claimRoomKey(docId: string, verifier: Uint8Array): Promise<boolean> {
     const doc = this.#doc(docId);
-    if (this.#keys.has(docId) || doc.lastSeq > 0 || doc.snapshot) return Promise.resolve(false);
-    this.#keys.set(docId, { epoch: 0, verifier: verifier.slice() });
+    if (this.#keys.has(docId) || doc.lastSeq > 0 || doc.snapshots.length > 0) {
+      return Promise.resolve(false);
+    }
+    this.#keys.set(docId, { epoch: 0, verifier: verifier.slice(), baseSeq: 0 });
     return Promise.resolve(true);
   }
 
   rotateRoomKey(docId: string, rotation: KeyRotation): Promise<boolean> {
     const key = this.#keys.get(docId);
     if (key?.epoch !== rotation.fromEpoch) return Promise.resolve(false);
-    this.#keys.set(docId, { epoch: rotation.epoch, verifier: rotation.verifier.slice() });
+    this.#keys.set(docId, {
+      epoch: rotation.epoch,
+      verifier: rotation.verifier.slice(),
+      baseSeq: rotation.uptoSeq,
+    });
     const doc = this.#doc(docId);
-    doc.snapshot = { uptoSeq: rotation.uptoSeq, bytes: rotation.snapshot.slice() };
+    doc.snapshots = [{ uptoSeq: rotation.uptoSeq, bytes: rotation.snapshot.slice() }];
     doc.updates = doc.updates.filter((update) => update.seq > rotation.uptoSeq);
     return Promise.resolve(true);
   }
 
-  /** Every stored byte string of a document: its snapshot and its updates. */
+  putSealedSnapshot(docId: string, checkpoint: SealedCheckpoint): Promise<boolean> {
+    const key = this.#keys.get(docId);
+    if (key?.epoch !== checkpoint.epoch) return Promise.resolve(false);
+    key.baseSeq = checkpoint.baseSeq;
+    const doc = this.#doc(docId);
+    doc.snapshots = [
+      ...doc.snapshots.filter(
+        (s) => s.uptoSeq === checkpoint.baseSeq && s.uptoSeq !== checkpoint.uptoSeq,
+      ),
+      { uptoSeq: checkpoint.uptoSeq, bytes: checkpoint.snapshot.slice() },
+    ].sort((a, b) => a.uptoSeq - b.uptoSeq);
+    doc.updates = doc.updates.filter((update) => update.seq > checkpoint.baseSeq);
+    return Promise.resolve(true);
+  }
+
+  /** Every stored byte string of a document: its snapshots and its updates. */
   storedBytes(docId: string): Uint8Array[] {
     const doc = this.#doc(docId);
-    return [...(doc.snapshot ? [doc.snapshot.bytes] : []), ...doc.updates.map((u) => u.bytes)];
+    return [...doc.snapshots.map((s) => s.bytes), ...doc.updates.map((u) => u.bytes)];
   }
 
   /** Number of stored updates for a document (after pruning). */
