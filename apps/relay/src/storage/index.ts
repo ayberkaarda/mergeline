@@ -20,13 +20,14 @@ export { SqliteStorage } from './sqlite.js';
  */
 export async function openStorage(
   config: Pick<RelayConfig, 'databaseUrl' | 'sqlitePath'>,
+  onOwnershipLost: (error: Error) => void = () => undefined,
 ): Promise<Storage> {
   const postgres = config.databaseUrl
     ? new PostgresStorage(config.databaseUrl, { onIdleError: logIdleError })
     : undefined;
   const storage = postgres ?? new SqliteStorage(config.sqlitePath);
   try {
-    await postgres?.claimSingleWriter();
+    await postgres?.claimSingleWriter(onOwnershipLost);
     await storage.migrate();
   } catch (error) {
     await storage.close();

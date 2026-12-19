@@ -3,7 +3,12 @@ import { createRelayServer } from './server.js';
 import { openStorage } from './storage/index.js';
 
 const config = loadConfig();
-const storage = await openStorage(config);
+// Losing the database lock means another relay may now own the data: stop serving at once and
+// let the supervisor (Compose `restart: on-failure`) start a fresh instance.
+const storage = await openStorage(config, (error) => {
+  log('warn', 'lost exclusive ownership of the database; exiting', { error: error.message });
+  process.exit(1);
+});
 const server = createRelayServer({
   storage,
   tokenSecret: config.tokenSecret,

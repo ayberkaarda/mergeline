@@ -31,6 +31,8 @@ export class PostgresStorage implements Storage {
   readonly kind = 'postgres';
   readonly #pool: pg.Pool;
   #writerLock: pg.PoolClient | undefined;
+  #releaseLock: (() => void) | undefined;
+  #ownershipLost: Error | undefined;
 
   constructor(connectionString: string, options: PostgresStorageOptions = {}) {
     this.#pool = new pg.Pool({ connectionString, max: 10 });
@@ -64,6 +66,7 @@ export class PostgresStorage implements Storage {
   }
 
   appendUpdate(docId: string, bytes: Uint8Array, clientId: string): Promise<number> {
+    if (this.#ownershipLost) return Promise.reject(this.#ownershipLost);
     return this.#withTransaction(async (client) => {
       // The counter row stays locked until commit, serializing appends to the same document.
       const { rows } = await client.query<{ last_seq: string }>(NEXT_SEQ_SQL('$1'), [docId]);
@@ -135,9 +138,22 @@ export class PostgresStorage implements Storage {
    * dedicated connection until {@link close}. A second relay pointed at the same database fails
    * to start instead of compacting rooms whose updates it has not seen (ADR 0003).
    */
-  async claimSingleWriter(): Promise<void> {
+  async claimSingleWriter(onLost: (error: Error) => void = () => undefined): Promise<void> {
     if (this.#writerLock) return;
     const client = await this.#pool.connect();
+    // Without a listener a dropped lock connection is an uncaught error. Losing it also means
+    // losing the lock, so from then on this instance refuses every write.
+    const lost = (error: Error) => {
+      if (this.#writerLock !== client) return;
+      this.#writerLock = undefined;
+      this.#ownershipLost = error;
+      client.off('end', ended);
+      client.release(error);
+      onLost(error);
+    };
+    const ended = () => lost(new Error('database connection holding the relay lock ended'));
+    client.on('error', lost);
+    client.on('end', ended);
     try {
       const { rows } = await client.query<{ locked: boolean }>(
         'SELECT pg_try_advisory_lock($1) AS locked',
@@ -147,10 +163,17 @@ export class PostgresStorage implements Storage {
         throw new Error('another relay instance is already using this database');
       }
     } catch (error) {
+      client.off('error', lost);
+      client.off('end', ended);
       client.release();
       throw error;
     }
     this.#writerLock = client;
+    this.#releaseLock = () => {
+      client.off('end', ended);
+      client.off('error', lost);
+      client.release();
+    };
   }
 
   async latestSnapshot(docId: string): Promise<SnapshotRecord | undefined> {
@@ -163,7 +186,7 @@ export class PostgresStorage implements Storage {
   }
 
   async close(): Promise<void> {
-    this.#writerLock?.release();
+    if (this.#writerLock) this.#releaseLock?.();
     this.#writerLock = undefined;
     await this.#pool.end();
   }

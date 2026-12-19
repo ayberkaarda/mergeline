@@ -1,3 +1,4 @@
+import pg from 'pg';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -147,6 +148,30 @@ describe.skipIf(!postgresUrl)('postgres single writer', () => {
     } finally {
       await first.close().catch(() => undefined);
       await second.close();
+    }
+  });
+});
+
+describe.skipIf(!postgresUrl)('postgres lock loss', () => {
+  it('reports losing the lock and refuses further writes', async () => {
+    const storage = new PostgresStorage(postgresUrl ?? '');
+    await storage.migrate();
+    let lost: Error | undefined;
+    await storage.claimSingleWriter((error) => (lost = error));
+    try {
+      // Kill the backend that holds the advisory lock.
+      const client = new pg.Client({ connectionString: postgresUrl });
+      await client.connect();
+      await client.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_locks
+         WHERE locktype = 'advisory' AND objid = 4242002 AND pid <> pg_backend_pid()`,
+      );
+      await client.end();
+      for (let i = 0; i < 100 && !lost; i++) await new Promise((done) => setTimeout(done, 20));
+      expect(lost).toBeDefined();
+      await expect(storage.appendUpdate('lock-lost', Uint8Array.of(1), 'c')).rejects.toThrow();
+    } finally {
+      await storage.close();
     }
   });
 });
