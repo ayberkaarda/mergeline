@@ -9,7 +9,7 @@ import {
   SyncProvider,
   type SyncStatus,
 } from '@mergeline/sync';
-import { MemoryUpdateLog, RoomHost } from '@mergeline/sync/server';
+import { type MemoryUpdateLog, RoomHost } from '@mergeline/sync/server';
 import * as Y from 'yjs';
 import {
   addListItemAfter,
@@ -20,6 +20,7 @@ import {
   type TextSpot,
 } from './content';
 import { canonicalState, stateHash, verdict, type Verdict } from './convergence';
+import { InspectorRecorder } from './inspector/recorder';
 import { prng } from './random';
 import {
   DEFAULT_NETWORK,
@@ -193,12 +194,14 @@ export interface LabSessionOptions {
  * its own Yjs document, sync provider and network link; nothing is stored outside this object.
  */
 export class LabSession {
+  /** What the inspector reads: per-party operation logs and the relay's committed state. */
+  readonly inspector = new InspectorRecorder();
   readonly #random: () => number;
   readonly #notifyDelayMs: number;
   readonly #listeners = new Set<() => void>();
   #replicas: ReplicaEntry[] = [];
   #packets: MutablePacket[] = [];
-  #log = new MemoryUpdateLog();
+  #log: MemoryUpdateLog = this.inspector.createRelayLog();
   #host: RoomHost;
   #scenario: Scenario = DEFAULT_SCENARIO;
   #baseline: ReadonlyMap<number, number> = new Map();
@@ -281,7 +284,8 @@ export class LabSession {
     this.#scenario = scenario;
     for (const replica of this.#replicas.splice(0)) this.#dispose(replica);
     void this.#host.close();
-    this.#log = new MemoryUpdateLog();
+    this.inspector.reset(scenario.room);
+    this.#log = this.inspector.createRelayLog();
     this.#host = this.#createHost();
     this.#packets = [];
     this.#opened.clear();
@@ -289,22 +293,28 @@ export class LabSession {
     this.#nextId = FIRST_JOINER_ID;
 
     const docs = SLOTS.slice(0, scenario.clients).map((slot) => {
-      const doc = new Y.Doc();
+      const doc = labDoc();
       doc.clientID = DEFAULT_CLIENT_IDS[slot];
       this.#usedIds.add(doc.clientID);
       return { slot, doc };
     });
     const author = docs[0];
+    let seed: Uint8Array | undefined;
     if (author) {
       writeBlocks(author.doc, scenario.content);
-      const seed = Y.encodeStateAsUpdate(author.doc);
+      seed = Y.encodeStateAsUpdate(author.doc);
       for (const { doc } of docs.slice(1)) Y.applyUpdate(doc, seed);
       void this.#log.appendUpdate(this.room, seed);
       this.#baseline = Y.decodeStateVector(Y.encodeStateVector(author.doc));
     }
     for (const { slot, doc } of docs) {
       this.#replicas.push(
-        this.#createReplica(slot, doc, { ...DEFAULT_NETWORK, ...scenario.network[slot] }),
+        this.#createReplica(
+          slot,
+          doc,
+          { ...DEFAULT_NETWORK, ...scenario.network[slot] },
+          seed && { update: seed, local: doc === author?.doc },
+        ),
       );
     }
     this.#changed();
@@ -347,7 +357,7 @@ export class LabSession {
     }
     while (this.#replicas.length < target) {
       const slot = SLOTS[this.#replicas.length] as Slot;
-      const doc = new Y.Doc();
+      const doc = labDoc();
       doc.clientID = this.#freshId();
       this.#replicas.push(
         this.#createReplica(slot, doc, { ...DEFAULT_NETWORK, ...this.#scenario.network[slot] }),
@@ -360,7 +370,7 @@ export class LabSession {
   setConnected(slot: Slot, connected: boolean): void {
     const replica = this.#find(slot);
     if (!replica) return;
-    replica.link.setOnline(connected);
+    this.#setOnline(replica, connected);
     // A plugged cable is noticed at the next reconnect attempt, as with a real network.
     this.#changed();
   }
@@ -375,7 +385,7 @@ export class LabSession {
 
   /** Plugs every cable back in. */
   healAll(): void {
-    for (const replica of this.#replicas) replica.link.setOnline(true);
+    for (const replica of this.#replicas) this.#setOnline(replica, true);
     this.#changed();
   }
 
@@ -410,7 +420,7 @@ export class LabSession {
             text.delete(at, Math.min(1 + Math.floor(random() * 4), text.length - at));
           }
         } else if (roll < 0.9) {
-          replica.link.setOnline(!replica.link.conditions.online);
+          this.#setOnline(replica, !replica.link.conditions.online);
         }
         this.#fuzz = { done: step + 1, total: steps };
         this.#changed();
@@ -446,11 +456,27 @@ export class LabSession {
     return id;
   }
 
+  /** Plugs or cuts a cable; a change is logged with that client. */
+  #setOnline(replica: ReplicaEntry, online: boolean): void {
+    const changed = replica.link.conditions.online !== online;
+    replica.link.setOnline(online);
+    if (!changed) return;
+    this.inspector.network(
+      replica.slot,
+      online ? `cable plugged on ${replica.letter}` : `cable cut on ${replica.letter}`,
+    );
+  }
+
   #find(slot: Slot): ReplicaEntry | undefined {
     return this.#replicas.find((replica) => replica.slot === slot);
   }
 
-  #createReplica(slot: Slot, doc: Y.Doc, network: NetworkSettings): ReplicaEntry {
+  #createReplica(
+    slot: Slot,
+    doc: Y.Doc,
+    network: NetworkSettings,
+    seed?: { readonly update: Uint8Array; readonly local: boolean },
+  ): ReplicaEntry {
     const room = this.room;
     const host = this.#host;
     const letter = letterOf(slot);
@@ -475,6 +501,7 @@ export class LabSession {
       color: '#808080',
       slot,
     });
+    this.inspector.attach(slot, letter, doc, provider, seed);
     const onChange = () => this.#changed();
     provider.on('status', onChange);
     provider.on('pending', onChange);
@@ -498,6 +525,7 @@ export class LabSession {
 
   #dispose(replica: ReplicaEntry): void {
     replica.stopListening();
+    this.inspector.detach(replica.slot);
     this.#opened.delete(`${replica.slot}:Hello`);
     this.#opened.delete(`${replica.slot}:Diff`);
     this.#packets = this.#packets.filter((packet) => packet.slot !== replica.slot);
@@ -704,6 +732,12 @@ export class LabSession {
     };
   }
 }
+
+/**
+ * A lab client's document. Deleted content is kept (no garbage collection) so the inspector can
+ * show tombstones with their text; the relay collects it, as a real relay does.
+ */
+const labDoc = () => new Y.Doc({ gc: false });
 
 function linkConditions(network: NetworkSettings) {
   return {
