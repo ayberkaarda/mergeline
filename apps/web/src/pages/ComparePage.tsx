@@ -32,17 +32,22 @@ const PLAY_INTERVAL_MS = 700;
  */
 export function ComparePage() {
   const [choice, setChoice] = useState<Choice>(() => choiceFromSearch(window.location.search));
-  const [seedText, setSeedText] = useState(() =>
-    String('seed' in choice ? choice.seed : DEFAULT_SEED),
-  );
-  const seed = parseSeed(seedText);
+  // The seed that runs: the field may hold something invalid meanwhile, and coming back to Random
+  // from another scenario shows this seed again.
+  const [lastSeed, setLastSeed] = useState(() => ('seed' in choice ? choice.seed : DEFAULT_SEED));
+  const [seedText, setSeedText] = useState(() => String(lastSeed));
+  const seedValid = parseSeed(seedText) !== null;
 
   const choose = (next: Choice) => {
     setChoice(next);
+    if ('seed' in next) setLastSeed(next.seed);
     window.history.replaceState(null, '', `${routePath({ name: 'compare' })}${searchOf(next)}`);
   };
-  const pick = (id: string) =>
-    choose(id === RANDOM ? { id: RANDOM, seed: seed ?? DEFAULT_SEED } : { id });
+  const pick = (id: string) => {
+    if (id !== RANDOM) return choose({ id });
+    setSeedText(String(lastSeed));
+    choose({ id: RANDOM, seed: lastSeed });
+  };
   const typeSeed = (text: string) => {
     setSeedText(text);
     const parsed = parseSeed(text);
@@ -101,7 +106,11 @@ export function ComparePage() {
                     spellCheck={false}
                     value={seedText}
                     onChange={(event) => typeSeed(event.target.value)}
-                    error={seed === null ? `A whole number from 1 to ${MAX_SEED}` : undefined}
+                    error={
+                      seedValid
+                        ? undefined
+                        : `A whole number from 1 to ${MAX_SEED}. Seed ${lastSeed} is still shown.`
+                    }
                   />
                   <Button variant="ghost" size="sm" icon="refresh" onClick={rollSeed}>
                     New seed
