@@ -1,9 +1,9 @@
 import type { CrdtItem } from '@mergeline/crdt-wasm';
-import { useEffect, useMemo, useRef } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import { PaneShell } from '../ClientPane';
 import type { Slot } from '../scenarios';
 import type { CrdtLabSession, CrdtReplicaSnapshot } from './session';
-import { diffText, mapOffset } from './text';
+import { usePlainTextBinding } from './binding';
 
 export interface CrdtClientPaneProps {
   readonly session: CrdtLabSession;
@@ -44,30 +44,15 @@ function attributionRuns(
  */
 export function CrdtClientPane({ session, snapshot, compact, baseline }: CrdtClientPaneProps) {
   const { replica } = snapshot;
-  const field = useRef<HTMLTextAreaElement>(null);
   const layer = useRef<HTMLDivElement>(null);
-
-  // Keep the field equal to the document after every change, whoever made it.
-  useEffect(() => {
-    const element = field.current;
-    if (!element) return;
-    const sync = () => {
-      const text = replica.doc.text();
-      if (element.value === text) return;
-      const change = diffText(element.value, text);
-      const focused = element.ownerDocument.activeElement === element;
-      const { selectionStart, selectionEnd } = element;
-      element.value = text;
-      if (focused) {
-        element.setSelectionRange(
-          mapOffset(selectionStart, change),
-          mapOffset(selectionEnd, change),
-        );
-      }
-    };
-    sync();
-    return replica.doc.onUpdate(sync);
-  }, [replica]);
+  const edit = useCallback(
+    (at: number, removed: number, inserted: string) =>
+      session.edit(replica.slot, at, removed, inserted),
+    [session, replica.slot],
+  );
+  const field = useRef<HTMLTextAreaElement>(null);
+  // The field follows the document after every change, whoever made it.
+  const onInput = usePlainTextBinding(field, replica.doc, edit);
 
   const runs = useMemo(
     () => attributionRuns(snapshot.items, baseline, (id) => session.slotOf(id)),
@@ -101,11 +86,7 @@ export function CrdtClientPane({ session, snapshot, compact, baseline }: CrdtCli
           aria-label={`${replica.name} document`}
           spellCheck={false}
           defaultValue={snapshot.text}
-          onInput={(event) => {
-            const element = event.currentTarget;
-            const change = diffText(replica.doc.text(), element.value);
-            if (change) session.edit(replica.slot, change.at, change.removed, change.inserted);
-          }}
+          onInput={onInput}
           onScroll={(event) => {
             if (layer.current) layer.current.scrollTop = event.currentTarget.scrollTop;
           }}
