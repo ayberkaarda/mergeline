@@ -3,6 +3,8 @@ export { ChunkAssembler, encodeFrames, type ChunkAssemblerOptions } from './chun
 export {
   SimulatedLink,
   type AcceptFn,
+  type FrameOutcome,
+  type LinkFrame,
   type LinkConditions,
   type LinkStats,
   type SimulatedLinkOptions,
