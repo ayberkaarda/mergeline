@@ -86,15 +86,19 @@ export function App() {
         <ThemeToggle />
       </header>
       <UpdateBanner />
-      {route.name === 'lab' ? (
-        <div className="sc-body app-body lab-body">
-          <Suspense fallback={<p className="app-status">Loading the lab…</p>}>
-            <LabPage />
-          </Suspense>
-        </div>
-      ) : (
-        <Workspace route={route} />
-      )}
+      {/* The store outlives page changes, so an editor leaving for the lab can still save its
+          pending title and content before anything closes. */}
+      <StoreProvider>
+        {route.name === 'lab' ? (
+          <div className="sc-body app-body lab-body">
+            <Suspense fallback={<p className="app-status">Loading the lab…</p>}>
+              <LabPage />
+            </Suspense>
+          </div>
+        ) : (
+          <Workspace route={route} />
+        )}
+      </StoreProvider>
     </div>
   );
 }
@@ -102,30 +106,28 @@ export function App() {
 /** Documents list and the editor, which share the document store. */
 function Workspace({ route }: { readonly route: Route }) {
   return (
-    <StoreProvider>
-      <div className="sc-body app-body" data-view={viewOf(route)}>
-        <DocumentListPage currentId={route.name === 'editor' ? route.id : undefined} />
-        <main className="sc-main app-main">
-          {route.name === 'documents' && <NoDocumentOpen />}
-          {route.name === 'editor' && (
-            <Suspense fallback={<p className="app-status">Loading editor…</p>}>
-              <EditorPage id={route.id} />
-            </Suspense>
-          )}
-          {route.name === 'not-found' && (
-            <section className="notice not-found">
-              <h1 className="notice__title">Page not found</h1>
-              <p className="notice__text">Nothing lives at this address.</p>
-              <div className="notice__actions">
-                <Link to="/" className="button">
-                  Back to documents
-                </Link>
-              </div>
-            </section>
-          )}
-        </main>
-      </div>
-    </StoreProvider>
+    <div className="sc-body app-body" data-view={viewOf(route)}>
+      <DocumentListPage currentId={route.name === 'editor' ? route.id : undefined} />
+      <main className="sc-main app-main">
+        {route.name === 'documents' && <NoDocumentOpen />}
+        {route.name === 'editor' && (
+          <Suspense fallback={<p className="app-status">Loading editor…</p>}>
+            <EditorPage id={route.id} />
+          </Suspense>
+        )}
+        {route.name === 'not-found' && (
+          <section className="notice not-found">
+            <h1 className="notice__title">Page not found</h1>
+            <p className="notice__text">Nothing lives at this address.</p>
+            <div className="notice__actions">
+              <Link to="/" className="button">
+                Back to documents
+              </Link>
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
   );
 }
 
