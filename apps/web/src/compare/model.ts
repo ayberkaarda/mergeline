@@ -162,7 +162,8 @@ function peerName(engine: EngineName, actor: string): string {
   return actor === SERVER ? `the ${actorName(engine, actor).toLowerCase()}` : actor;
 }
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const plural = (n: number, word: string) =>
+  `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
 
 function sentence(text: string): string {
   const trimmed = text.trim();
@@ -371,6 +372,24 @@ export function buildSteps(result: RunResult): Step[] {
     drafts.push(draft);
   }
   return drafts.map((draft, i) => ({ ...draft, n: i + 1 }));
+}
+
+/** Local edits the run applied: one per typed character, none for a delete with nothing left. */
+export const appliedEdits = (run: RunResult) =>
+  run.timeline.filter((event) => event.kind === 'edit').length;
+
+/**
+ * What a random scenario's script turned into. Its summary counts scripted actions, and a typed
+ * run or a skipped delete makes the applied edits differ from that, possibly per engine.
+ */
+export function appliedEditsNote(comparison: Comparison): string {
+  const ot = appliedEdits(comparison.ot);
+  const crdt = appliedEdits(comparison.crdt);
+  const counts =
+    ot === crdt
+      ? `${plural(ot, 'edit')} in both engines`
+      : `${plural(ot, 'edit')} in OT and ${crdt.toLocaleString('en-US')} in the CRDT`;
+  return `They applied ${counts}: typing is one edit per character, and a delete with nothing left to remove is skipped.`;
 }
 
 // Replica texts at a moment --------------------------------------------------------------------

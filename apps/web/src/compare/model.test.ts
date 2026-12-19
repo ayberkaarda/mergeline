@@ -11,6 +11,8 @@ import {
 } from '@mergeline/ot';
 import { describe, expect, it } from 'vitest';
 import {
+  appliedEdits,
+  appliedEditsNote,
   buildSteps,
   choiceFromSearch,
   compareRows,
@@ -141,6 +143,20 @@ describe('steps', () => {
     expect(times).toEqual([...new Set(times)].sort((a, b) => a - b));
     expect(times[0]).toBe(0);
     expect(times.at(-1)).toBe(Math.max(ot.endTime, crdt.endTime));
+  });
+});
+
+describe('applied edits', () => {
+  it('count what the runs applied, not what the script listed', () => {
+    const seed42 = compareScenario(randomScenario(42));
+    expect(randomScenario(42).summary).toBe('3 clients, 40 scripted edit actions and outages.');
+    expect(appliedEdits(seed42.ot)).toBe(50);
+    expect(appliedEditsNote(seed42)).toBe(
+      'They applied 50 edits in both engines: typing is one edit per character, and a delete with nothing left to remove is skipped.',
+    );
+    // A delete can find nothing left to remove in one engine and not in the other.
+    const seed246 = compareScenario(randomScenario(246));
+    expect(appliedEditsNote(seed246)).toMatch(/^They applied 49 edits in OT and 50 in the CRDT:/);
   });
 });
 

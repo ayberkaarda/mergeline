@@ -1,6 +1,13 @@
-import { compareScenario, SERVER, type RunResult, type Scenario } from '@mergeline/ot';
+import {
+  compareScenario,
+  SERVER,
+  type Comparison as ComparisonResult,
+  type RunResult,
+  type Scenario,
+} from '@mergeline/ot';
 import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  appliedEditsNote,
   buildSteps,
   choiceFromSearch,
   compareRows,
@@ -60,6 +67,7 @@ export function ComparePage() {
   };
 
   const scenario = useMemo(() => scenarioOf(choice), [choice]);
+  const comparison = useMemo(() => compareScenario(scenario), [scenario]);
   const random = choice.id === RANDOM;
 
   return (
@@ -80,12 +88,14 @@ export function ComparePage() {
               )}
               , both engines run the same script on the same simulated network, here in your
               browser.
+              {random && ` ${appliedEditsNote(comparison)}`}
             </p>
           </div>
         </div>
 
         <Comparison
           scenario={scenario}
+          comparison={comparison}
           picker={
             <div className="cmp__picker">
               <Segmented
@@ -127,12 +137,13 @@ export function ComparePage() {
 
 function Comparison({
   scenario,
+  comparison,
   picker,
 }: {
   readonly scenario: Scenario;
+  readonly comparison: ComparisonResult;
   readonly picker: ReactNode;
 }) {
-  const comparison = useMemo(() => compareScenario(scenario), [scenario]);
   const otSteps = useMemo(() => buildSteps(comparison.ot), [comparison]);
   const crdtSteps = useMemo(() => buildSteps(comparison.crdt), [comparison]);
   const times = useMemo(() => stepTimes(otSteps, crdtSteps), [otSteps, crdtSteps]);
