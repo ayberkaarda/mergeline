@@ -23,6 +23,7 @@ export {
 export * from './protocol.js';
 export {
   SyncProvider,
+  type LockReason,
   type SyncError,
   type SyncProviderEvents,
   type SyncProviderOptions,

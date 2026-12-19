@@ -86,8 +86,12 @@ export function readEnvelope(bytes: Uint8Array): EnvelopeHeader {
 const utf8 = new TextEncoder();
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
 
-function subtle(): SubtleCrypto {
-  const api = (globalThis as { crypto?: Crypto }).crypto;
+/** WebCrypto types, spelled so that they resolve with the DOM library and with Node's. */
+type Subtle = typeof globalThis.crypto.subtle;
+type CryptoKey = Awaited<ReturnType<Subtle['deriveKey']>>;
+
+function subtle(): Subtle {
+  const api = (globalThis as { crypto?: typeof globalThis.crypto }).crypto;
   if (!api?.subtle) {
     throw new Error('WebCrypto is not available (end-to-end encryption needs a secure context)');
   }
