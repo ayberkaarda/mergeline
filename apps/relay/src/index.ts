@@ -9,6 +9,7 @@ const server = createRelayServer({
   tokenSecret: config.tokenSecret,
   tokenTtlSeconds: config.tokenTtlSeconds,
   allowedOrigins: config.allowedOrigins,
+  demoTokens: config.demoTokens,
   logger: (level, msg, fields) => log(level, msg, { ...fields }),
 });
 const port = await server.listen(config.port, config.host);
@@ -21,6 +22,7 @@ log('info', 'relay listening', {
   port,
   storage: storage.kind,
   allowedOrigins: config.allowedOrigins,
+  demoTokens: config.demoTokens,
 });
 
 let shuttingDown = false;

@@ -34,6 +34,7 @@ describe('relay server', () => {
       storage,
       tokenSecret: SECRET,
       allowedOrigins: [ALLOWED],
+      demoTokens: true,
       maxPayloadBytes: MAX_PAYLOAD,
       maxBufferedBytes: MAX_BUFFERED,
       rooms: { helloTimeoutMs: 300 },
@@ -90,10 +91,37 @@ describe('relay server', () => {
 
     it('rejects other origins, bad bodies and invalid document ids', async () => {
       expect((await postToken({ docId: 'doc-1' }, 'http://evil.test')).status).toBe(403);
-      expect((await postToken({ docId: '../x' })).status).toBe(400);
-      expect((await postToken('not json')).status).toBe(400);
-      expect((await postToken({ docId: 'x'.repeat(10_000) })).status).toBe(413);
-      expect((await fetch(`http://${base}/token`)).status).toBe(405);
+      expect((await postToken({ docId: 'doc-1' })).status).toBe(403);
+      expect((await postToken({ docId: '../x' }, ALLOWED)).status).toBe(400);
+      expect((await postToken('not json', ALLOWED)).status).toBe(400);
+      expect((await postToken({ docId: 'x'.repeat(10_000) }, ALLOWED)).status).toBe(413);
+      expect((await fetch(`http://${base}/token`, { headers: { origin: ALLOWED } })).status).toBe(
+        405,
+      );
+    });
+
+    it('is not served when demo issuance is off', async () => {
+      const locked = createRelayServer({ storage, tokenSecret: SECRET, allowedOrigins: [ALLOWED] });
+      const lockedPort = await locked.listen(0, '127.0.0.1');
+      const res = await fetch(`http://127.0.0.1:${lockedPort}/token`, {
+        method: 'POST',
+        headers: { origin: ALLOWED },
+        body: JSON.stringify({ docId: 'doc-1' }),
+      });
+      expect(res.status).toBe(404);
+      await locked.close();
+    });
+
+    it('survives a client that aborts mid-request', async () => {
+      const socket = connectTcp(port, '127.0.0.1');
+      socket.write(
+        'POST /token HTTP/1.1\r\nHost: relay\r\nOrigin: http://app.test\r\n' +
+          'Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{"doc',
+      );
+      await delay(20);
+      socket.destroy();
+      await delay(20);
+      await expectHealthy();
     });
   });
 

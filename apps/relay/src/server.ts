@@ -24,6 +24,11 @@ export interface RelayServerOptions {
   /** HMAC secret for room tokens. */
   tokenSecret: string;
   tokenTtlSeconds?: number;
+  /**
+   * Serve `POST /token` to any allowed browser origin (development and demo only). When off,
+   * the endpoint answers 404 and tokens must come from elsewhere.
+   */
+  demoTokens?: boolean;
   /** Browser origins allowed to open rooms and request tokens; `*` allows any. */
   allowedOrigins?: readonly string[];
   /** Largest accepted WebSocket frame, in bytes. Larger messages arrive as protocol chunks. */
@@ -52,6 +57,7 @@ export function createRelayServer({
   storage,
   tokenSecret,
   tokenTtlSeconds = 3600,
+  demoTokens = false,
   allowedOrigins = [],
   maxPayloadBytes = 1024 * 1024,
   maxMessageBytes = 32 * 1024 * 1024,
@@ -61,14 +67,24 @@ export function createRelayServer({
 }: RelayServerOptions): RelayServer {
   const host = new RoomHost({
     log: storage,
-    authorize: (docId, token) => verifyRoomToken(tokenSecret, token, docId),
+    authorize: (docId, token) => {
+      const expiresAt = verifyRoomToken(tokenSecret, token, docId);
+      return expiresAt === undefined ? false : { expiresAt };
+    },
     // Leave room for the chunk header so every frame we send fits the client's limit too.
     maxFrameBytes: Math.min(256 * 1024, maxPayloadBytes),
     maxMessageBytes,
     logger,
     ...rooms,
   });
-  const http = createServer((req, res) => void handleHttp(req, res));
+  const http = createServer((req, res) => {
+    // A failing handler must never become an unhandled rejection that stops the process.
+    handleHttp(req, res).catch((error: unknown) => {
+      logger('warn', 'http handler failed', { error: String(error) });
+      if (!res.headersSent) sendJson(res, 500, { error: 'internal' });
+      else res.destroy();
+    });
+  });
   const wss = new WebSocketServer({ noServer: true, maxPayload: maxPayloadBytes });
 
   async function handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -91,7 +107,7 @@ export function createRelayServer({
       }
       return;
     }
-    if (path === '/token') {
+    if (path === '/token' && demoTokens) {
       await handleToken(req, res);
       return;
     }
@@ -100,7 +116,9 @@ export function createRelayServer({
 
   async function handleToken(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const origin = req.headers.origin;
-    if (!isOriginAllowed(origin, allowedOrigins)) {
+    // Demo issuance serves browsers on allowed origins only; a request without an Origin
+    // header (curl, scripts) gets nothing.
+    if (origin === undefined || !isOriginAllowed(origin, allowedOrigins)) {
       sendJson(res, 403, { error: 'origin_not_allowed' });
       return;
     }
@@ -177,6 +195,9 @@ export function createRelayServer({
         close(code, reason) {
           ws.close(code, reason);
         },
+        bufferedAmount: () => ws.bufferedAmount,
+        pause: () => ws.pause(),
+        resume: () => ws.resume(),
       },
       randomUUID(),
     );
@@ -241,6 +262,7 @@ function readBody(req: IncomingMessage, limit: number): Promise<string | undefin
     req.on('data', onData);
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
+    req.on('aborted', () => reject(new Error('request aborted')));
   });
 }
 

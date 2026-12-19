@@ -37,6 +37,8 @@ describe.each(backends)('sync over WebSocket (%s)', (_name, createStorage, enabl
     server = createRelayServer({
       storage,
       tokenSecret: SECRET,
+      allowedOrigins: ['http://app.test'],
+      demoTokens: true,
       rooms: { idleRoomMs: 50, ...rooms },
     });
     port = await server.listen(listenPort, '127.0.0.1');
@@ -149,10 +151,22 @@ describe.each(backends)('sync over WebSocket (%s)', (_name, createStorage, enabl
     expect(await storage.lastSeq(docId)).toBe(0);
   });
 
+  it('ends a session when its token expires and resumes with a fresh one', async () => {
+    let issued = 0;
+    const a = client(() => {
+      issued++;
+      return issueRoomToken(SECRET, docId, 1).token;
+    });
+    await a.provider.whenSynced();
+    await until(() => a.errors.some((error) => error.code === ErrorCode.Unauthorized), 3_000);
+    await until(() => issued >= 2 && a.provider.synced, 3_000);
+  });
+
   it('uses tokens from the HTTP endpoint', async () => {
     const fetchToken = async () => {
       const res = await fetch(`http://127.0.0.1:${port}/token`, {
         method: 'POST',
+        headers: { origin: 'http://app.test' },
         body: JSON.stringify({ docId }),
       });
       return ((await res.json()) as { token: string }).token;
