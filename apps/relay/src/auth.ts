@@ -30,28 +30,32 @@ export function issueRoomToken(
   return { token: `${payload}.${sign(secret, payload)}`, expiresAt: expires * 1000 };
 }
 
-/** True when `token` is a valid, unexpired token for exactly `docId`. */
+/**
+ * Checks that `token` is a valid, unexpired token for exactly `docId` and returns its expiry
+ * (milliseconds since the epoch), or `undefined` when it is not.
+ */
 export function verifyRoomToken(
   secret: string,
   token: string,
   docId: string,
   now = Date.now(),
-): boolean {
-  if (token.length === 0 || token.length > MAX_TOKEN_LENGTH) return false;
+): number | undefined {
+  if (token.length === 0 || token.length > MAX_TOKEN_LENGTH) return undefined;
   const [payload, signature, ...rest] = token.split('.');
-  if (!payload || !signature || rest.length > 0) return false;
+  if (!payload || !signature || rest.length > 0) return undefined;
   const expected = Buffer.from(sign(secret, payload));
   const actual = Buffer.from(signature);
-  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return false;
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return undefined;
   let claims: unknown;
   try {
     claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
   } catch {
-    return false;
+    return undefined;
   }
-  if (typeof claims !== 'object' || claims === null) return false;
+  if (typeof claims !== 'object' || claims === null) return undefined;
   const { d, e } = claims as { d?: unknown; e?: unknown };
-  return d === docId && typeof e === 'number' && e * 1000 > now;
+  if (d !== docId || typeof e !== 'number' || e * 1000 <= now) return undefined;
+  return e * 1000;
 }
 
 function sign(secret: string, payload: string): string {
