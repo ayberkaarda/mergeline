@@ -84,49 +84,62 @@ interface OneRun {
 /**
  * One run, as the Node harness does it: replay every patch into a sending replica, apply every
  * per-edit update to a second replica, load the whole state into a third. Every replica must end
- * with the trace's final text.
+ * with the trace's final text. Each replica is freed even when the run fails.
  */
 export function runOnce(engine: BenchEngine, trace: Trace, now: () => number): OneRun {
   const ops = trace.patches.length;
   const every = Math.max(1, Math.ceil(ops / CHECKPOINTS));
-  const sender = engine.create(1, true);
-  const updates: Uint8Array[] = [];
-  const curve: CurvePoint[] = [];
-  let start = now();
-  for (let i = 0; i < ops; i++) {
-    const [pos, del, ins] = trace.patches[i] as Trace['patches'][number];
-    if (del > 0) {
-      const update = sender.delete(pos, del);
-      if (update) updates.push(update);
-    }
-    if (ins !== '') {
-      const update = sender.insert(pos, ins);
-      if (update) updates.push(update);
-    }
-    if ((i + 1) % every === 0 || i + 1 === ops) curve.push([i + 1, now() - start]);
-  }
-  const localMs = now() - start;
   const check = (doc: BenchDoc, where: string) => {
     if (doc.text() !== trace.endContent) throw new Error(`${engine.name}: wrong ${where} result`);
   };
-  check(sender, 'local');
-  const state = sender.encodeState();
+  const updates: Uint8Array[] = [];
+  const curve: CurvePoint[] = [];
+  let localMs: number;
+  let state: Uint8Array;
+  const sender = engine.create(1, true);
+  try {
+    const start = now();
+    for (let i = 0; i < ops; i++) {
+      const [pos, del, ins] = trace.patches[i] as Trace['patches'][number];
+      if (del > 0) {
+        const update = sender.delete(pos, del);
+        if (update) updates.push(update);
+      }
+      if (ins !== '') {
+        const update = sender.insert(pos, ins);
+        if (update) updates.push(update);
+      }
+      if ((i + 1) % every === 0 || i + 1 === ops) curve.push([i + 1, now() - start]);
+    }
+    localMs = now() - start;
+    check(sender, 'local');
+    state = sender.encodeState();
+  } finally {
+    sender.free();
+  }
 
+  let remoteMs: number;
   const remote = engine.create(2, false);
-  start = now();
-  for (const update of updates) remote.apply(update);
-  const remoteMs = now() - start;
-  check(remote, 'remote');
+  try {
+    const start = now();
+    for (const update of updates) remote.apply(update);
+    remoteMs = now() - start;
+    check(remote, 'remote');
+  } finally {
+    remote.free();
+  }
 
+  let loadMs: number;
   const loaded = engine.create(3, false);
-  start = now();
-  loaded.apply(state);
-  const loadMs = now() - start;
-  check(loaded, 'loaded');
+  try {
+    const start = now();
+    loaded.apply(state);
+    loadMs = now() - start;
+    check(loaded, 'loaded');
+  } finally {
+    loaded.free();
+  }
 
-  sender.free();
-  remote.free();
-  loaded.free();
   return {
     localMs,
     remoteMs,
@@ -137,20 +150,44 @@ export function runOnce(engine: BenchEngine, trace: Trace, now: () => number): O
   };
 }
 
-/** `runs` measured runs after one discarded warm-up run. */
-export function runEngine(
-  engine: BenchEngine,
+/** Called after every measured run: which engine, which trial, and how far the whole job is. */
+export type RunProgress = (
+  engine: BenchEngine['name'],
+  trial: number,
+  done: number,
+  total: number,
+) => void;
+
+/**
+ * `runs` measured trials after one discarded warm-up run per engine. Every trial runs each
+ * engine once, and the order alternates from trial to trial, so whatever the first engine leaves
+ * behind in the shared worker (garbage, JIT state, a warmer CPU) does not always land on the
+ * same one.
+ */
+export function runEngines(
+  engines: readonly BenchEngine[],
   trace: Trace,
   runs: number,
-  onRun: (run: number) => void = () => undefined,
+  onRun: RunProgress = () => undefined,
   now: () => number = () => performance.now(),
-): EngineResult {
-  runOnce(engine, trace, now);
-  const results: OneRun[] = [];
-  for (let run = 1; run <= runs; run++) {
-    results.push(runOnce(engine, trace, now));
-    onRun(run);
+): EngineResult[] {
+  for (const engine of engines) runOnce(engine, trace, now);
+  const results = engines.map((): OneRun[] => []);
+  const total = runs * engines.length;
+  let done = 0;
+  for (let trial = 1; trial <= runs; trial++) {
+    const order = engines.map((_, index) => index);
+    if (trial % 2 === 0) order.reverse();
+    for (const index of order) {
+      const engine = engines[index] as BenchEngine;
+      results[index]?.push(runOnce(engine, trace, now));
+      onRun(engine.name, trial, ++done, total);
+    }
   }
+  return results.map(summarize);
+}
+
+function summarize(results: readonly OneRun[]): EngineResult {
   const localMs = results.map((result) => result.localMs);
   const medianRun = results[localMs.indexOf(median(localMs))] ?? results[0];
   if (!medianRun) throw new Error('No runs');
@@ -162,4 +199,23 @@ export function runEngine(
     updateBytes: medianRun.updateBytes,
     curve: medianRun.curve,
   };
+}
+
+/**
+ * The smallest step of `now` seen over a few ticks: browsers coarsen `performance.now()`, to
+ * 0.1 ms or (with fingerprinting protection) much more. 0 when no step shows up in time.
+ */
+export function timerResolution(now: () => number = () => performance.now()): number {
+  let smallest = Infinity;
+  let last = now();
+  const deadline = Date.now() + 200;
+  for (let steps = 0; steps < 10 && Date.now() < deadline;) {
+    const value = now();
+    if (value > last) {
+      smallest = Math.min(smallest, value - last);
+      last = value;
+      steps++;
+    }
+  }
+  return Number.isFinite(smallest) ? smallest : 0;
 }

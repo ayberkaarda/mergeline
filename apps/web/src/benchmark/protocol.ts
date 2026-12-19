@@ -1,5 +1,5 @@
 import { syntheticTrace } from '@mergeline/crdt-wasm/synthetic';
-import { type BenchEngine, mergelineEngine, runEngine, yjsEngine } from './live';
+import { type BenchEngine, mergelineEngine, runEngines, timerResolution, yjsEngine } from './live';
 import type { EngineResult } from './results';
 
 /** Limits of a run in this browser: small enough to finish in seconds. */
@@ -18,6 +18,8 @@ export interface LiveRun {
   readonly runs: number;
   readonly mergeline: EngineResult;
   readonly yjs: EngineResult;
+  /** Smallest step of the worker's clock, in ms; a run must last many of them to be timed. */
+  readonly timerResolutionMs: number;
   /** When the run finished, ISO 8601. */
   readonly finishedAt: string;
 }
@@ -26,9 +28,13 @@ export interface LiveRun {
 export type BenchResponse =
   | {
       readonly type: 'progress';
+      /** The engine that just finished a run, and in which trial. */
       readonly engine: BenchEngine['name'];
       readonly run: number;
       readonly runs: number;
+      /** Measured runs done out of all of them, both engines together. */
+      readonly done: number;
+      readonly total: number;
     }
   | { readonly type: 'done'; readonly result: LiveRun }
   | { readonly type: 'error'; readonly message: string };
@@ -54,7 +60,8 @@ export function parseRequest(value: unknown): RunRequest {
 
 /**
  * Runs a request and reports through `post`: progress after every measured run, then the result
- * or the error. `loadCrdt` loads the WebAssembly module and says whether this build has it.
+ * or the error. The engines take turns within every trial (see `runEngines`). `loadCrdt` loads
+ * the WebAssembly module and says whether this build has it.
  */
 export async function handleRequest(
   message: unknown,
@@ -65,12 +72,15 @@ export async function handleRequest(
     const request = parseRequest(message);
     if (!(await loadCrdt())) throw new Error('This build does not include the Mergeline CRDT');
     const trace = syntheticTrace(request.ops);
-    const run = (engine: BenchEngine) =>
-      runEngine(engine, trace, request.runs, (done) =>
-        post({ type: 'progress', engine: engine.name, run: done, runs: request.runs }),
-      );
-    const mergeline = run(mergelineEngine);
-    const yjs = run(yjsEngine);
+    const timerResolutionMs = timerResolution();
+    const [mergeline, yjs] = runEngines(
+      [mergelineEngine, yjsEngine],
+      trace,
+      request.runs,
+      (engine, run, done, total) =>
+        post({ type: 'progress', engine, run, runs: request.runs, done, total }),
+    );
+    if (!mergeline || !yjs) throw new Error('No results');
     post({
       type: 'done',
       result: {
@@ -79,6 +89,7 @@ export async function handleRequest(
         runs: request.runs,
         mergeline,
         yjs,
+        timerResolutionMs,
         finishedAt: new Date().toISOString(),
       },
     });

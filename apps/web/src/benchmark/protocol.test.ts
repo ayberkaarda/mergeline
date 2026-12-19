@@ -2,7 +2,14 @@ import { existsSync } from 'node:fs';
 import { initCrdt } from '@mergeline/crdt-wasm';
 import { syntheticTrace } from '@mergeline/crdt-wasm/synthetic';
 import { describe, expect, it } from 'vitest';
-import { mergelineEngine, runEngine, yjsEngine } from './live';
+import {
+  type BenchEngine,
+  mergelineEngine,
+  runEngines,
+  runOnce,
+  timerResolution,
+  yjsEngine,
+} from './live';
 import { type BenchResponse, handleRequest, parseRequest } from './protocol';
 import { parseEngine } from './results';
 
@@ -57,19 +64,20 @@ describe('handleRequest', () => {
   });
 
   it.skipIf(!built)(
-    'runs both engines, reports progress per run, then a result the page can read',
+    'runs both engines in alternating order, reports progress per run, then a readable result',
     async () => {
       const posted: BenchResponse[] = [];
       await handleRequest({ type: 'run', ops: 800, runs: 2 }, (r) => posted.push(r), load);
       expect(posted.slice(0, 4)).toEqual([
-        { type: 'progress', engine: 'mergeline', run: 1, runs: 2 },
-        { type: 'progress', engine: 'mergeline', run: 2, runs: 2 },
-        { type: 'progress', engine: 'yjs', run: 1, runs: 2 },
-        { type: 'progress', engine: 'yjs', run: 2, runs: 2 },
+        { type: 'progress', engine: 'mergeline', run: 1, runs: 2, done: 1, total: 4 },
+        { type: 'progress', engine: 'yjs', run: 1, runs: 2, done: 2, total: 4 },
+        { type: 'progress', engine: 'yjs', run: 2, runs: 2, done: 3, total: 4 },
+        { type: 'progress', engine: 'mergeline', run: 2, runs: 2, done: 4, total: 4 },
       ]);
       const done = posted[4];
       if (done?.type !== 'done') throw new Error(`expected a result, got ${JSON.stringify(done)}`);
       expect(done.result.runs).toBe(2);
+      expect(done.result.timerResolutionMs).toBeGreaterThanOrEqual(0);
       // The page parses results with the same checks as the published ones.
       for (const engine of [done.result.mergeline, done.result.yjs]) {
         const parsed = parseEngine(structuredClone(engine), 'live');
@@ -81,14 +89,65 @@ describe('handleRequest', () => {
   );
 });
 
-describe.skipIf(!built)('runEngine', () => {
+/** An engine whose documents count their frees and can be made to end with the wrong text. */
+function countingEngine(wrongText: boolean) {
+  const freed: number[] = [];
+  const engine: BenchEngine = {
+    name: 'yjs',
+    create(replica) {
+      return {
+        insert: () => undefined,
+        delete: () => undefined,
+        text: () => (wrongText ? 'wrong' : ''),
+        encodeState: () => new Uint8Array(),
+        apply: () => undefined,
+        free: () => freed.push(replica),
+      };
+    },
+  };
+  return { engine, freed };
+}
+
+describe('runOnce', () => {
+  const trace = { name: 'empty', patches: [], endContent: '' };
+
+  it('frees every document it created', () => {
+    const { engine, freed } = countingEngine(false);
+    runOnce(engine, trace, () => 0);
+    expect(freed).toEqual([1, 2, 3]);
+  });
+
+  it('frees the document whose check failed', () => {
+    const { engine, freed } = countingEngine(true);
+    expect(() => runOnce(engine, trace, () => 0)).toThrow('wrong local result');
+    expect(freed).toEqual([1]);
+  });
+});
+
+describe('timerResolution', () => {
+  it('finds the smallest step of a coarse clock', () => {
+    let value = 0;
+    expect(timerResolution(() => (value += 0.25) - (value % 1))).toBe(1);
+  });
+});
+
+describe.skipIf(!built)('runEngines', () => {
   it('replays a trace to its final text on both engines, with comparable update sizes', async () => {
     await load();
     const trace = syntheticTrace(1500, 7);
     let tick = 0;
     const clock = () => tick++;
-    const own = runEngine(mergelineEngine, trace, 1, undefined, clock);
-    const yjs = runEngine(yjsEngine, trace, 1, undefined, clock);
+    const order: string[] = [];
+    const [own, yjs] = runEngines(
+      [mergelineEngine, yjsEngine],
+      trace,
+      3,
+      (engine, trial) => order.push(`${trial} ${engine}`),
+      clock,
+    );
+    if (!own || !yjs) throw new Error('no results');
+    expect(order).toEqual(['1 mergeline', '1 yjs', '2 yjs', '2 mergeline', '3 mergeline', '3 yjs']);
+    expect(own.localMs).toHaveLength(3);
     expect(own.curve).toHaveLength(40);
     // Both send roughly one small update per edit.
     expect(own.updateBytes / yjs.updateBytes).toBeGreaterThan(0.5);
