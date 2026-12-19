@@ -37,7 +37,11 @@ export interface UpdateLog {
 
 /** The host's view of one connection. */
 export interface PeerSocket {
-  send(frame: Uint8Array): void;
+  /**
+   * Hands a frame to the connection. Returning `false` means the frame was not taken (e.g. the
+   * connection is closing or was dropped as too slow); any other return value counts as sent.
+   */
+  send(frame: Uint8Array): boolean | void;
   close(code: number, reason: string): void;
   /** Bytes queued for sending, used to pace large Diffs. */
   bufferedAmount?(): number;
@@ -61,7 +65,10 @@ export type HostLogger = (level: 'info' | 'warn', msg: string, fields?: object) 
 export interface HostObserver {
   /** A Hello was answered: `ms` from receiving the Hello to handing the whole Diff to the socket. */
   handshake?(event: { docId: string; ms: number; diffBytes: number; rejoin: boolean }): void;
-  /** A client update was committed and broadcast to `recipients` other members. */
+  /**
+   * A client update was committed and broadcast; `recipients` counts the other members whose
+   * socket took it.
+   */
   updateCommitted?(event: { docId: string; bytes: number; recipients: number }): void;
   /** An update that changed nothing was acknowledged without being stored. */
   updateDuplicate?(event: { docId: string; bytes: number }): void;
@@ -460,9 +467,7 @@ export class RoomHost {
     clearTimeout(room.evictTimer);
     room.evictTimer = undefined;
     if (!this.#unregister(room) || this.#evictions.has(room.docId)) return;
-    const eviction = this.span('room.compact', { 'mergeline.doc_id': room.docId }, () =>
-      this.#compact(room),
-    ).finally(() => {
+    const eviction = this.#compact(room).finally(() => {
       room.awareness.destroy();
       room.staging.destroy();
       room.doc.destroy();
@@ -481,32 +486,36 @@ export class RoomHost {
 
   async #compact(room: Room): Promise<void> {
     await room.lock;
+    // Only eligible rooms get a span: a skipped compaction did no work worth tracing.
     if (room.failed || room.sinceSnapshot < this.#options.compactAfterUpdates) return;
     const { log } = this.#options;
     const started = performance.now();
     const bytesBefore = room.storedBytes;
     try {
-      // The room doc holds exactly the committed updates up to lastSeq, so the snapshot covers
-      // lastSeq and the covered log can go.
-      const snapshot = Y.encodeStateAsUpdate(room.doc);
-      await log.putSnapshot(room.docId, room.lastSeq, snapshot);
-      const pruned = await log.pruneUpdates(room.docId, room.lastSeq);
-      const ms = performance.now() - started;
-      this.#observer.compaction?.({
-        docId: room.docId,
-        ms,
-        ok: true,
-        pruned,
-        bytesBefore,
-        bytesAfter: snapshot.length,
-      });
-      this.#logger('info', 'compacted document', {
-        docId: room.docId,
-        uptoSeq: room.lastSeq,
-        pruned,
-        bytesBefore,
-        bytesAfter: snapshot.length,
-        ms: Math.round(ms),
+      // The span sees the failure (and marks itself as failed) before it is handled here.
+      await this.span('room.compact', { 'mergeline.doc_id': room.docId }, async () => {
+        // The room doc holds exactly the committed updates up to lastSeq, so the snapshot covers
+        // lastSeq and the covered log can go.
+        const snapshot = Y.encodeStateAsUpdate(room.doc);
+        await log.putSnapshot(room.docId, room.lastSeq, snapshot);
+        const pruned = await log.pruneUpdates(room.docId, room.lastSeq);
+        const ms = performance.now() - started;
+        this.#observer.compaction?.({
+          docId: room.docId,
+          ms,
+          ok: true,
+          pruned,
+          bytesBefore,
+          bytesAfter: snapshot.length,
+        });
+        this.#logger('info', 'compacted document', {
+          docId: room.docId,
+          uptoSeq: room.lastSeq,
+          pruned,
+          bytesBefore,
+          bytesAfter: snapshot.length,
+          ms: Math.round(ms),
+        });
       });
     } catch (error) {
       this.#observer.compaction?.({
@@ -771,8 +780,7 @@ class Peer {
       let recipients = 0;
       for (const member of room.members) {
         if (member === this) continue;
-        member.send({ type: MessageType.Update, ref: seq, update });
-        recipients++;
+        if (member.send({ type: MessageType.Update, ref: seq, update })) recipients++;
       }
       this.host.observer.updateCommitted?.({
         docId: room.docId,
@@ -817,10 +825,15 @@ class Peer {
     return this.#room;
   }
 
-  send(message: Message): void {
-    if (this.#closed) return;
+  /** Sends `message`; `true` when every frame was handed to the socket. */
+  send(message: Message): boolean {
+    if (this.#closed) return false;
     const frames = encodeFrames(message, this.host.options.maxFrameBytes, () => ++this.#transferId);
-    for (const frame of frames) this.socket.send(frame);
+    let sent = true;
+    for (const frame of frames) {
+      if (this.#closed || this.socket.send(frame) === false) sent = false;
+    }
+    return sent;
   }
 
   /**

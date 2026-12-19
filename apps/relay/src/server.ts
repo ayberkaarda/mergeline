@@ -203,14 +203,15 @@ export function createRelayServer({
       docId,
       {
         send(frame) {
-          if (ws.readyState !== WebSocket.OPEN) return;
+          if (ws.readyState !== WebSocket.OPEN) return false;
           if (ws.bufferedAmount > maxBufferedBytes) {
             instrumentation.rejected('slow_consumer');
             ws.terminate();
-            return;
+            return false;
           }
           instrumentation.frameOut(frame.length);
           ws.send(frame);
+          return true;
         },
         close(code, reason) {
           ws.close(code, reason);

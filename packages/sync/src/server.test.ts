@@ -35,13 +35,18 @@ describe('RoomHost', () => {
   }
 
   /** A connection driven by hand: frames in, decoded messages out. */
-  function peer(host: RoomHost, docId = DOC) {
+  function peer(host: RoomHost, docId = DOC, options: { refuseUpdates?: boolean } = {}) {
     const received: Message[] = [];
     let closeCode: number | undefined;
     const handle = host.accept(
       docId,
       {
-        send: (frame) => received.push(decodeMessage(frame)),
+        send: (frame) => {
+          const message = decodeMessage(frame);
+          // A socket that refuses a frame, as the relay does for a consumer that is too slow.
+          if (options.refuseUpdates && message.type === MessageType.Update) return false;
+          received.push(message);
+        },
         close: (code) => (closeCode = code),
       },
       `peer-${Math.random()}`,
@@ -449,6 +454,76 @@ describe('RoomHost', () => {
         'room.compact',
       ]),
     );
+  });
+
+  it('counts only recipients whose socket took the update', async () => {
+    const commits: number[] = [];
+    const host = makeHost({
+      observer: { updateCommitted: ({ recipients }) => commits.push(recipients) },
+    });
+    const a = peer(host);
+    const b = peer(host);
+    const slow = peer(host, DOC, { refuseUpdates: true });
+    for (const p of [a, b, slow]) p.hello();
+    await waitFor(() => slow.of(MessageType.Diff).length === 1);
+    a.send({ type: MessageType.Update, ref: 1, update: textUpdate('hello') });
+    await waitFor(() => a.of(MessageType.Ack).length === 1);
+    expect(b.of(MessageType.Update)).toHaveLength(1);
+    expect(commits).toEqual([1]);
+  });
+
+  it('traces only compactions that run, and marks failed ones', async () => {
+    const spans: Array<{ name: string; failed: boolean }> = [];
+    const compactions: boolean[] = [];
+    const log = new MemoryUpdateLog();
+    let failSnapshot = false;
+    const host = makeHost({
+      log: {
+        ...bind(log),
+        putSnapshot: (docId, uptoSeq, bytes) =>
+          failSnapshot
+            ? Promise.reject(new Error('disk full'))
+            : log.putSnapshot(docId, uptoSeq, bytes),
+      },
+      compactAfterUpdates: 2,
+      observer: {
+        compaction: ({ ok }) => compactions.push(ok),
+        span: async (name, _attributes, work) => {
+          try {
+            const result = await work();
+            spans.push({ name, failed: false });
+            return result;
+          } catch (error) {
+            spans.push({ name, failed: true });
+            throw error;
+          }
+        },
+      },
+    });
+    const visit = async (updates: number) => {
+      const a = peer(host);
+      a.hello();
+      await waitFor(() => a.of(MessageType.Diff).length === 1);
+      for (let i = 0; i < updates; i++) {
+        a.send({ type: MessageType.Update, ref: i + 1, update: textUpdate(`x${i}`) });
+      }
+      await waitFor(() => a.of(MessageType.Ack).length === updates);
+      a.handle.closed();
+      await waitFor(() => host.roomCount === 0);
+    };
+    const compacts = () => spans.filter((span) => span.name === 'room.compact');
+
+    // One update is below the threshold: the eviction skips compaction and traces nothing.
+    await visit(1);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(compacts()).toEqual([]);
+    expect(compactions).toEqual([]);
+
+    failSnapshot = true;
+    await visit(1);
+    await waitFor(() => compactions.length === 1);
+    expect(compactions).toEqual([false]);
+    expect(compacts()).toEqual([{ name: 'room.compact', failed: true }]);
   });
 });
 
