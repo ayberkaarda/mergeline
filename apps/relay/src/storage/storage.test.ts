@@ -117,12 +117,68 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
     expect(Array.from(snapshot!.bytes)).toEqual([5, 5]);
   });
 
+  it('keeps the latest snapshot only', async () => {
+    const id = doc('retention');
+    await storage.putSnapshot(id, 2, Uint8Array.of(2));
+    await storage.putSnapshot(id, 7, Uint8Array.of(7));
+    // Pretend the newest one is gone: no older snapshot may be left behind.
+    await storage.putSnapshot(id, 1, Uint8Array.of(1));
+    expect((await storage.latestSnapshot(id))?.uptoSeq).toBe(7);
+  });
+
   it('serializes concurrent appends', async () => {
     const id = doc('concurrent');
     const seqs = await Promise.all(
       Array.from({ length: 10 }, (_, i) => storage.appendUpdate(id, Uint8Array.of(i), 'c')),
     );
     expect([...seqs].sort((x, y) => x - y)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  });
+});
+
+describe.skipIf(!postgresUrl)('postgres single writer', () => {
+  it('lets only one relay claim a database at a time', async () => {
+    const first = new PostgresStorage(postgresUrl ?? '');
+    const second = new PostgresStorage(postgresUrl ?? '');
+    try {
+      await first.claimSingleWriter();
+      await expect(second.claimSingleWriter()).rejects.toThrow(/another relay/);
+      await first.close();
+      await expect(second.claimSingleWriter()).resolves.toBeUndefined();
+    } finally {
+      await first.close().catch(() => undefined);
+      await second.close();
+    }
+  });
+});
+
+describe('sqlite migration to v3', () => {
+  it('starts the sequence counter after a snapshot whose updates were pruned', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mergeline-'));
+    const path = join(dir, 'v2.db');
+    try {
+      const v2 = new DatabaseSync(path);
+      v2.exec(MIGRATIONS_TABLE_SQL);
+      for (const migration of sqliteMigrations.slice(0, 2)) {
+        v2.exec(migration.sql);
+        v2.prepare('INSERT INTO schema_migrations VALUES (?, ?, 0)').run(
+          migration.version,
+          migration.name,
+        );
+      }
+      v2.prepare('INSERT INTO snapshot VALUES (?, ?, ?)').run('pruned', 5, Uint8Array.of(1));
+      v2.prepare('INSERT INTO snapshot VALUES (?, ?, ?)').run('mixed', 3, Uint8Array.of(1));
+      v2.prepare('INSERT INTO doc VALUES (?, ?)').run('mixed', 9);
+      v2.close();
+
+      const storage = new SqliteStorage(path);
+      await storage.migrate();
+      expect(await storage.lastSeq('pruned')).toBe(5);
+      expect(await storage.appendUpdate('pruned', Uint8Array.of(6), 'c')).toBe(6);
+      expect(await storage.lastSeq('mixed')).toBe(9);
+      await storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

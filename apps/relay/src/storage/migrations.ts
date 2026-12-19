@@ -7,6 +7,8 @@ export interface Migration {
 interface Dialect {
   blob: string;
   bigint: string;
+  /** Two-argument maximum: `MAX` in SQLite, `GREATEST` in Postgres. */
+  greatest: string;
 }
 
 /**
@@ -50,17 +52,31 @@ function migrations(types: Dialect): Migration[] {
           ON CONFLICT (doc_id) DO NOTHING;
       `,
     },
+    {
+      // A document whose covered updates were pruned may have no update rows left: its counter
+      // must start after the snapshot, or new updates would get numbers hydration skips.
+      version: 3,
+      name: 'doc_sequence_counter_from_snapshots',
+      sql: `
+        INSERT INTO doc (doc_id, last_seq)
+          SELECT doc_id, MAX(upto_seq) FROM snapshot WHERE true GROUP BY doc_id
+          ON CONFLICT (doc_id) DO UPDATE
+            SET last_seq = ${types.greatest}(doc.last_seq, excluded.last_seq);
+      `,
+    },
   ];
 }
 
 export const sqliteMigrations: readonly Migration[] = migrations({
   blob: 'BLOB',
   bigint: 'INTEGER',
+  greatest: 'MAX',
 });
 
 export const postgresMigrations: readonly Migration[] = migrations({
   blob: 'BYTEA',
   bigint: 'BIGINT',
+  greatest: 'GREATEST',
 });
 
 export const MIGRATIONS_TABLE_SQL = `

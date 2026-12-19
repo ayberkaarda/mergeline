@@ -16,6 +16,9 @@ import {
 // BIGINT columns hold sequence numbers and millisecond timestamps, both safe as JS numbers.
 const toNumber = (value: string | number): number => Number(value);
 
+/** Advisory lock key held by the relay that owns the database. */
+const SINGLE_WRITER_LOCK = 4242002;
+
 const READ_PAGE = READ_PAGE_SQL({ doc: '$1', after: '$2', limit: '$3', bytes: '$4' });
 
 export interface PostgresStorageOptions {
@@ -27,6 +30,7 @@ export interface PostgresStorageOptions {
 export class PostgresStorage implements Storage {
   readonly kind = 'postgres';
   readonly #pool: pg.Pool;
+  #writerLock: pg.PoolClient | undefined;
 
   constructor(connectionString: string, options: PostgresStorageOptions = {}) {
     this.#pool = new pg.Pool({ connectionString, max: 10 });
@@ -112,11 +116,41 @@ export class PostgresStorage implements Storage {
   }
 
   async putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void> {
-    await this.#pool.query(
-      `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES ($1, $2, $3)
-       ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
-      [docId, uptoSeq, Buffer.from(bytes)],
-    );
+    await this.#withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES ($1, $2, $3)
+         ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
+        [docId, uptoSeq, Buffer.from(bytes)],
+      );
+      // Only the newest snapshot is ever read; older ones are dead weight.
+      await client.query('DELETE FROM snapshot WHERE doc_id = $1 AND upto_seq < $2', [
+        docId,
+        uptoSeq,
+      ]);
+    });
+  }
+
+  /**
+   * Claims this database for the current process: a session-level advisory lock held on a
+   * dedicated connection until {@link close}. A second relay pointed at the same database fails
+   * to start instead of compacting rooms whose updates it has not seen (ADR 0003).
+   */
+  async claimSingleWriter(): Promise<void> {
+    if (this.#writerLock) return;
+    const client = await this.#pool.connect();
+    try {
+      const { rows } = await client.query<{ locked: boolean }>(
+        'SELECT pg_try_advisory_lock($1) AS locked',
+        [SINGLE_WRITER_LOCK],
+      );
+      if (!rows[0]?.locked) {
+        throw new Error('another relay instance is already using this database');
+      }
+    } catch (error) {
+      client.release();
+      throw error;
+    }
+    this.#writerLock = client;
   }
 
   async latestSnapshot(docId: string): Promise<SnapshotRecord | undefined> {
@@ -129,6 +163,8 @@ export class PostgresStorage implements Storage {
   }
 
   async close(): Promise<void> {
+    this.#writerLock?.release();
+    this.#writerLock = undefined;
     await this.#pool.end();
   }
 

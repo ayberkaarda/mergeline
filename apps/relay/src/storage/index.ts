@@ -14,14 +14,19 @@ export type {
 export { PostgresStorage } from './postgres.js';
 export { SqliteStorage } from './sqlite.js';
 
-/** Picks Postgres when a database URL is configured, SQLite otherwise, and migrates it. */
+/**
+ * Picks Postgres when a database URL is configured, SQLite otherwise, migrates it, and claims it
+ * for this process (one relay per database, see ADR 0003).
+ */
 export async function openStorage(
   config: Pick<RelayConfig, 'databaseUrl' | 'sqlitePath'>,
 ): Promise<Storage> {
-  const storage = config.databaseUrl
+  const postgres = config.databaseUrl
     ? new PostgresStorage(config.databaseUrl, { onIdleError: logIdleError })
-    : new SqliteStorage(config.sqlitePath);
+    : undefined;
+  const storage = postgres ?? new SqliteStorage(config.sqlitePath);
   try {
+    await postgres?.claimSingleWriter();
     await storage.migrate();
   } catch (error) {
     await storage.close();

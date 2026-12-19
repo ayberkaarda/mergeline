@@ -110,12 +110,18 @@ export class SqliteStorage implements Storage {
   }
 
   putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void> {
-    this.#db
-      .prepare(
-        `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES (?, ?, ?)
-         ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
-      )
-      .run(docId, uptoSeq, bytes);
+    this.#transaction(() => {
+      this.#db
+        .prepare(
+          `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES (?, ?, ?)
+           ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
+        )
+        .run(docId, uptoSeq, bytes);
+      // Only the newest snapshot is ever read; older ones are dead weight.
+      this.#db
+        .prepare('DELETE FROM snapshot WHERE doc_id = ? AND upto_seq < ?')
+        .run(docId, uptoSeq);
+    });
     return Promise.resolve();
   }
 
