@@ -69,11 +69,11 @@ fn state_vector_sync_sends_only_missing_parts() {
     let (doc, updates) = replay();
     let mut peer = Doc::new(8);
     for u in &updates[..4] {
-        peer.apply_update(u);
+        peer.apply_update(u).unwrap();
     }
     let full = doc.encode_state_as_update().encode().len();
     let delta = doc.encode_update_since(&peer.state_vector());
     assert!(delta.encode().len() < full);
-    peer.apply_update(&delta);
+    peer.apply_update(&delta).unwrap();
     assert_eq!(peer.text(), END);
 }
