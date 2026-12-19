@@ -1,11 +1,11 @@
 # Status
 
-| Field          | Value                                                                    |
-| -------------- | ------------------------------------------------------------------------ |
-| Current phase  | Optional modules                                                         |
-| Open PR        | M3 presence (`feat/presence`)                                            |
-| Last CI result | Green on `main`                                                          |
-| Next step      | OT vs CRDT page, engine toggle and benchmark page, end-to-end encryption |
+| Field          | Value                                                   |
+| -------------- | ------------------------------------------------------- |
+| Current phase  | Optional modules                                        |
+| Open PR        | M6b OT vs CRDT page (`feat/ot-compare`)                 |
+| Last CI result | Green on `main`                                         |
+| Next step      | Engine toggle and benchmark page, end-to-end encryption |
 
 ## Phases
 
@@ -25,7 +25,8 @@
 | M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done      |
 | M6     | OT engine, scenario runner and OT vs CRDT comparison | Done      |
 | M2     | Timeline scrubber                                    | Done      |
-| M3     | Presence: names, colours, carets and selections      | In review |
+| M3     | Presence: names, colours, carets and selections      | Done      |
+| M6b    | OT vs CRDT page in the web app                       | In review |
 
 ## P1 — Local-only editor
 
@@ -225,3 +226,28 @@
   timeout). Playwright with two browser profiles for names, carets, selection, rename and colour
   change, departure on close and on going offline, plus two tabs of one profile renaming at once,
   document switches, `pagehide`/`pageshow` and expiry under a controlled clock.
+
+## M6b — OT vs CRDT page
+
+- `/compare` (nav "OT vs CRDT") runs a scenario through `@mergeline/ot`'s OT engine and through
+  Yjs on the same simulated network, in the browser, with `compareScenario`. Nothing on the page
+  is typed in by hand: the steps, texts and table come from that run. A run takes a few
+  milliseconds, so it happens on the main thread.
+- Scenario picker: the five built-in scenarios and "Random" with a seed (a radio group: one tab
+  stop, arrow keys, Home and End). The choice and the seed are kept in the query string, so a
+  link reproduces the run.
+- Two columns, one per engine, list the run as numbered steps with op notation (`ins(10,"very ")`,
+  `del(4,12)`, `T(ins(10,"very "), r1) = ins(4,"very ") → r2` for a server transform), the frames
+  each step sent, and the virtual time. Each column ends with a result box: the text on every
+  replica, or each client's and the server's text when they differ, and when the run converged.
+- A step control (previous, next, a slider over the moments of both runs, Replay) reveals both
+  columns up to the same virtual time; the result boxes then show the texts at that moment.
+- The table below lists messages, bytes, server transforms and operations, client transforms,
+  connections, dropped frames, when each run converged and whether the final texts match.
+- The OT engine now records the operation it applied (and the one it received, when it had to be
+  transformed) and the revision on its timeline events; edit events carry their position.
+- Tests: Vitest for op notation, step building (every event and every frame accounted for once,
+  in time order), replica texts at any moment against the run's final texts and checkpoints, the
+  table against `RunResult`, seed parsing and determinism per seed. Playwright: the table against
+  `compareScenario` for every scenario and for a seed before and after a reload, keyboard use of
+  the picker, stepping both columns in sync.

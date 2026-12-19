@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the Lab page, where two to four simulated clients edit behind their own network cables and a badge reports convergence (P3); a convergence fuzz test in CI and nightly, relay telemetry through OpenTelemetry and a Grafana dashboard (P5); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The app itself still runs on Yjs; the own CRDT is not wired into the editor yet. A timeline scrubber replays a recorded lab run edit by edit (module M2, in review). The Benchmark and OT vs CRDT pages in the navigation are placeholders. See [Project status](#project-status).
+> **Pre-release.** On `main`: the workspace, relay, Docker Compose stack and CI (P0); a local-only editor with TipTap, IndexedDB persistence and an installable offline PWA (P1); a custom binary sync protocol with relay rooms over WebSocket, an append-only update log in SQLite or Postgres and compaction into snapshots (P2); the Lab page, where two to four simulated clients edit behind their own network cables and a badge reports convergence (P3); a convergence fuzz test in CI and nightly, relay telemetry through OpenTelemetry and a Grafana dashboard (P5); the design system with dark and light themes; an own FugueMax text CRDT in Rust, compiled to WebAssembly and benchmarked against Yjs (module M1); and an operational transformation engine with a scenario runner that measures OT against the CRDT on the same simulated network (module M6). The app itself still runs on Yjs; the own CRDT is not wired into the editor yet. A timeline scrubber replays a recorded lab run edit by edit (module M2, in review). The OT vs CRDT page runs that comparison in the browser (module M6b, in review); the Benchmark page in the navigation is a placeholder. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -146,6 +146,12 @@ ot.converged; // all clients and the server ended with the same text
 ```
 
 Implementation, network model and measured results: [docs/ot-vs-crdt.md](docs/ot-vs-crdt.md).
+
+The **OT vs CRDT** page (`/compare`, module M6b) runs `compareScenario` in the browser for one of the five built-in scenarios or a random seed. Both runs sit side by side as numbered steps with op notation, such as `T(ins(10,"very "), r1) = ins(4,"very ") → r2` when the server transforms a late insert, each with a result box that shows every replica's text and when it converged. A step control reveals both columns up to the same virtual time, and a table compares messages, bytes, server and client transforms, connections, dropped frames and convergence time. Every value comes from the run; a link with the seed reproduces it.
+
+<p>
+<img src="docs/images/app/compare-dark.png" alt="OT vs CRDT page in the dark theme, server-outage scenario stepped to 2,500 ms: two columns of numbered steps with op notation for OT and the CRDT, each ending at the checkpoint taken while the server is down; the OT result box shows three different client texts, the CRDT one shows clients A and B already agreeing over their direct link" width="900">
+</p>
 
 ### Timeline scrubber (M2)
 
@@ -301,7 +307,8 @@ Optional modules ([Modules](#modules)):
 | M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly, benchmarked against Yjs (ADR 0004)          | Done      |
 | M6     | OT engine, scenario runner and OT vs CRDT comparison ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Done      |
 | M2     | Timeline scrubber: replay of a recorded lab run with per-client attribution                     | Done      |
-| M3     | Presence: names, colours, live carets and selections, faces in the doc toolbar                  | In review |
+| M3     | Presence: names, colours, live carets and selections, faces in the doc toolbar                  | Done      |
+| M6b    | OT vs CRDT page: both runs step by step, in sync by virtual time, with a measurement table      | In review |
 | M4     | End-to-end encryption                                                                           | Planned   |
 
 ### Known limitations
