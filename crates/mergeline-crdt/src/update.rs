@@ -43,6 +43,26 @@ pub struct InsertRun {
     pub content: Vec<u16>,
 }
 
+impl InsertRun {
+    /// Structural checks that need no document: the run has content, its
+    /// counters fit in 32 bits, and its origins could have existed before it
+    /// (neither is the run itself or a later item of the same replica, and the
+    /// two origins differ).
+    pub fn is_valid(&self) -> bool {
+        let Ok(len) = u32::try_from(self.content.len()) else {
+            return false;
+        };
+        if len == 0 || self.id.seq.checked_add(len).is_none() {
+            return false;
+        }
+        let earlier =
+            |o: Option<Id>| o.is_none_or(|o| o.replica != self.id.replica || o.seq < self.id.seq);
+        earlier(self.left)
+            && earlier(self.right)
+            && (self.left.is_none() || self.left != self.right)
+    }
+}
+
 /// A range of deleted items of one replica: counters `start..start + len`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DeleteRange {

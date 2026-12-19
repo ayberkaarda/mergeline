@@ -32,6 +32,33 @@ const FLAG_LEFT_IS_PREV: u8 = 4;
 const FLAG_RAW_UTF16: u8 = 8;
 const KNOWN_FLAGS: u8 = FLAG_LEFT | FLAG_RIGHT | FLAG_LEFT_IS_PREV | FLAG_RAW_UTF16;
 
+/// Maximum number of replicas in one message. The decoder limits keep a hostile
+/// message from requesting allocations that abort the process (on wasm32 the
+/// whole address space is 4 GiB).
+pub const MAX_REPLICAS: usize = 1 << 16;
+/// Maximum number of insert runs in one update.
+pub const MAX_RUNS: usize = 1 << 21;
+/// Maximum number of UTF-16 code units in one update.
+pub const MAX_UNITS: usize = 1 << 26;
+/// Maximum number of delete ranges in one update.
+pub const MAX_DELETE_RANGES: usize = 1 << 22;
+/// Capacity reserved up front for any list; larger lists grow as they are read.
+const PREALLOC: usize = 1024;
+
+fn push<T>(list: &mut Vec<T>, value: T) -> Result<(), DecodeError> {
+    list.try_reserve(1).map_err(|_| DecodeError::TooLarge)?;
+    list.push(value);
+    Ok(())
+}
+
+fn reserve_units(n: usize) -> Result<Vec<u16>, DecodeError> {
+    let mut units = Vec::new();
+    units
+        .try_reserve_exact(n)
+        .map_err(|_| DecodeError::TooLarge)?;
+    Ok(units)
+}
+
 /// Why a byte sequence could not be decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeError {
@@ -51,6 +78,8 @@ pub enum DecodeError {
     InvalidUtf8,
     /// Bytes remain after the message.
     TrailingBytes,
+    /// The message declares more entries than the decoder accepts.
+    TooLarge,
 }
 
 impl fmt::Display for DecodeError {
@@ -64,6 +93,7 @@ impl fmt::Display for DecodeError {
             Self::MalformedRun => write!(f, "malformed insert run"),
             Self::InvalidUtf8 => write!(f, "content is not valid UTF-8"),
             Self::TrailingBytes => write!(f, "trailing bytes after message"),
+            Self::TooLarge => write!(f, "message exceeds the decoder limits"),
         }
     }
 }
@@ -287,9 +317,12 @@ pub(crate) fn decode_update(bytes: &[u8]) -> Result<Update, DecodeError> {
         return Err(DecodeError::BadTag(tag));
     }
     let n_replicas = r.count(1)?;
-    let mut replicas = Vec::with_capacity(n_replicas);
+    if n_replicas > MAX_REPLICAS {
+        return Err(DecodeError::TooLarge);
+    }
+    let mut replicas = Vec::with_capacity(n_replicas.min(PREALLOC));
     for _ in 0..n_replicas {
-        replicas.push(r.varint()?);
+        push(&mut replicas, r.varint()?)?;
     }
     let replica = |i: u32| -> Result<ReplicaId, DecodeError> {
         replicas
@@ -299,7 +332,11 @@ pub(crate) fn decode_update(bytes: &[u8]) -> Result<Update, DecodeError> {
     };
 
     let n_runs = r.count(4)?;
-    let mut inserts = Vec::with_capacity(n_runs);
+    if n_runs > MAX_RUNS {
+        return Err(DecodeError::TooLarge);
+    }
+    let mut inserts = Vec::with_capacity(n_runs.min(PREALLOC));
+    let mut units_total: usize = 0;
     for _ in 0..n_runs {
         let id = Id::new(replica(r.varint()?)?, r.varint()?);
         let flags = r.u8()?;
@@ -322,19 +359,24 @@ pub(crate) fn decode_update(bytes: &[u8]) -> Result<Update, DecodeError> {
         } else {
             Some(Id::new(replica(r.varint()?)?, r.varint()?))
         };
+        let n = r.count(1)?;
+        if units_total.saturating_add(n) > MAX_UNITS {
+            return Err(DecodeError::TooLarge);
+        }
         let content: Vec<u16> = if flags & FLAG_RAW_UTF16 == 0 {
-            let n = r.count(1)?;
-            let s = std::str::from_utf8(r.bytes(n)?).map_err(|_| DecodeError::InvalidUtf8)?;
-            s.encode_utf16().collect()
+            let text = std::str::from_utf8(r.bytes(n)?).map_err(|_| DecodeError::InvalidUtf8)?;
+            let mut units = reserve_units(n)?;
+            units.extend(text.encode_utf16());
+            units
         } else {
-            let n = r.count(1)?;
-            let mut units = Vec::with_capacity(n);
+            let mut units = reserve_units(n)?;
             for _ in 0..n {
                 let u = r.varint()?;
                 units.push(u16::try_from(u).map_err(|_| DecodeError::VarintOverflow)?);
             }
             units
         };
+        units_total += content.len();
         if content.is_empty() {
             return Err(DecodeError::MalformedRun);
         }
@@ -342,12 +384,16 @@ pub(crate) fn decode_update(bytes: &[u8]) -> Result<Update, DecodeError> {
         id.seq
             .checked_add(len)
             .ok_or(DecodeError::CounterOverflow)?;
-        inserts.push(InsertRun {
+        let run = InsertRun {
             id,
             left,
             right,
             content,
-        });
+        };
+        if !run.is_valid() {
+            return Err(DecodeError::MalformedRun);
+        }
+        push(&mut inserts, run)?;
     }
 
     let n_groups = r.count(2)?;
@@ -362,11 +408,17 @@ pub(crate) fn decode_update(bytes: &[u8]) -> Result<Update, DecodeError> {
                 .ok_or(DecodeError::CounterOverflow)?;
             let len = r.varint()?;
             prev_end = start.checked_add(len).ok_or(DecodeError::CounterOverflow)?;
-            deletes.push(DeleteRange {
-                replica: rep,
-                start,
-                len,
-            });
+            if deletes.len() >= MAX_DELETE_RANGES {
+                return Err(DecodeError::TooLarge);
+            }
+            push(
+                &mut deletes,
+                DeleteRange {
+                    replica: rep,
+                    start,
+                    len,
+                },
+            )?;
         }
     }
     r.finish()?;
@@ -400,6 +452,9 @@ pub(crate) fn decode_state_vector(bytes: &[u8]) -> Result<StateVector, DecodeErr
     for _ in 0..n {
         let replica = r.varint()?;
         let count = r.varint()?;
+        if map.len() >= MAX_REPLICAS {
+            return Err(DecodeError::TooLarge);
+        }
         map.insert(replica, count);
     }
     r.finish()?;
@@ -470,6 +525,34 @@ mod tests {
     fn hostile_counts_do_not_allocate() {
         let bytes = [TAG_UPDATE, 0xff, 0xff, 0xff, 0xff, 0x0f];
         assert_eq!(Update::decode(&bytes), Err(DecodeError::UnexpectedEnd));
+    }
+
+    #[test]
+    fn declared_counts_beyond_the_limits_are_rejected() {
+        // Enough padding that the byte-length check passes; the run limit must catch it.
+        let mut bytes = vec![TAG_UPDATE, 0];
+        let mut w = Writer::new();
+        w.len(MAX_RUNS + 1);
+        bytes.extend_from_slice(&w.buf);
+        bytes.resize(bytes.len() + 4 * (MAX_RUNS + 1), 0);
+        assert_eq!(Update::decode(&bytes), Err(DecodeError::TooLarge));
+    }
+
+    #[test]
+    fn self_referencing_runs_are_rejected() {
+        let update = Update {
+            inserts: vec![InsertRun {
+                id: Id::new(1, 4),
+                left: None,
+                right: Some(Id::new(1, 4)),
+                content: vec![u16::from(b'x')],
+            }],
+            deletes: Vec::new(),
+        };
+        assert_eq!(
+            Update::decode(&update.encode()),
+            Err(DecodeError::MalformedRun)
+        );
     }
 
     #[test]
