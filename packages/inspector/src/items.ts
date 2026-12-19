@@ -92,10 +92,51 @@ export function walkItems<Event>(root: Y.AbstractType<Event>): ItemWalk {
   return { items, blocks };
 }
 
-/** The item that holds the unit `id`, if the walk saw it. */
-export function itemAt(items: readonly StoreItem[], id: StructId): StoreItem | undefined {
-  return items.find(
-    (item) =>
-      item.client === id.client && id.clock >= item.clock && id.clock < item.clock + item.length,
-  );
+/** Items per client, sorted by clock, for finding the item that holds a unit. */
+export type ItemIndex = ReadonlyMap<number, readonly StoreItem[]>;
+
+export function indexItems(items: readonly StoreItem[]): ItemIndex {
+  const index = new Map<number, StoreItem[]>();
+  for (const item of items) {
+    const list = index.get(item.client);
+    if (list) list.push(item);
+    else index.set(item.client, [item]);
+  }
+  for (const list of index.values()) list.sort((a, b) => a.clock - b.clock);
+  return index;
+}
+
+/** The item that holds the unit `id`, if the walk saw it: a binary search in the index. */
+export function itemAt(index: ItemIndex, id: StructId): StoreItem | undefined {
+  const list = index.get(id.client);
+  if (!list) return undefined;
+  let low = 0;
+  let high = list.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const item = list[middle] as StoreItem;
+    if (id.clock < item.clock) high = middle - 1;
+    else if (id.clock >= item.clock + item.length) low = middle + 1;
+    else return item;
+  }
+  return undefined;
+}
+
+/**
+ * Number of text items {@link walkItems} would list in its blocks, counted without building them:
+ * cheap enough for a tab count while another tab is open.
+ */
+export function countTextItems<Event>(root: Y.AbstractType<Event>): number {
+  let count = 0;
+  const visit = (type: Y.AbstractType<unknown>) => {
+    const isText = type instanceof Y.XmlText || type instanceof Y.Text;
+    for (let item = type._start; item !== null; item = item.right) {
+      if (isText) count++;
+      if (item.content instanceof Y.ContentType) {
+        visit(item.content.type as Y.AbstractType<unknown>);
+      }
+    }
+  };
+  visit(root as Y.AbstractType<unknown>);
+  return count;
 }
