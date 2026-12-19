@@ -135,6 +135,23 @@ dialog.sc-dialog[open] {
   }
 }
 
+/* On a phone the toolbar keeps one row: the lock badge shrinks to its icon (the label stays for
+   screen readers). */
+@media (max-width: 600px) {
+  .editor-page__status .ml-lock {
+    padding: 0 6px;
+  }
+
+  .editor-page__status .ml-lock__label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
 /* Locked: an encrypted document this browser cannot open. */
 .editor-page__scroll--locked {
   display: flex;
