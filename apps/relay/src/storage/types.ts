@@ -61,6 +61,8 @@ export interface RoomKeyRecord {
 export interface SealedCheckpointRecord {
   epoch: number;
   baseSeq: number;
+  /** Exact bytes the relay verified for the base, or undefined at the start of the log. */
+  baseSnapshot: Uint8Array | undefined;
   uptoSeq: number;
   snapshot: Uint8Array;
 }
@@ -114,7 +116,7 @@ export interface Storage {
   /** The snapshot stored for exactly `uptoSeq`, if any. */
   snapshotAt(docId: string, uptoSeq: number): Promise<SnapshotRecord | undefined>;
   /**
-   * In one transaction, and only while the key is at `checkpoint.epoch`: stores the snapshot,
+   * In one transaction, checks the epoch and base bytes, stores the snapshot,
    * records `baseSeq` as the recovery base, and deletes every snapshot other than the base and
    * the new one, and every update up to the base. Returns whether it did.
    */

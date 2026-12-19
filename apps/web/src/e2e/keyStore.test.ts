@@ -9,11 +9,14 @@ import {
   candidates,
   createKey,
   getKey,
+  isPlainVerified,
   isTrusted,
   KeyConflictError,
+  markPlain,
   MAX_PENDING_KEYS,
   promoteKey,
   rejectKey,
+  rejectPlainKey,
   stageKey,
   withDocumentLock,
 } from './keyStore';
@@ -64,6 +67,27 @@ describe('key store', () => {
     expect((await getKey(id))!.secret).toEqual(second);
   });
 
+  it('discards an unverified link key when the relay confirms the document is plain', async () => {
+    const id = newId();
+    const linked = generateSecret();
+    await stageKey(id, linked);
+    expect(await rejectPlainKey(id, linked)).toBeUndefined();
+    await markPlain(id);
+
+    expect(await getKey(id)).toBeUndefined();
+    expect(await isPlainVerified(id)).toBe(true);
+  });
+
+  it('keeps a trusted local key when a staged key is refused for a plain room', async () => {
+    const id = newId();
+    const { secret } = await createKey(id);
+    const linked = generateSecret();
+    await stageKey(id, linked);
+    await rejectPlainKey(id, linked);
+
+    expect(candidates((await getKey(id))!)).toEqual([secret]);
+  });
+
   it('keeps a pending rotation key until a connection shows which key works', async () => {
     const id = newId();
     const { secret } = await createKey(id);
@@ -80,6 +104,34 @@ describe('key store', () => {
     expect(record.secret).toEqual(next);
     expect(record.source).toBe('rotated');
     expect(record.pending).toBeUndefined();
+  });
+
+  it('clears earlier pending rotations when a reconnect accepts the current key', async () => {
+    const id = newId();
+    const { secret } = await createKey(id);
+    for (let attempt = 0; attempt < MAX_PENDING_KEYS; attempt++) {
+      await beginRotation(id, secret, generateSecret());
+    }
+    const beforeHandshake = (await getKey(id))!;
+    expect(beforeHandshake.pending).toHaveLength(MAX_PENDING_KEYS);
+
+    await promoteKey(id, secret, beforeHandshake);
+    expect((await getKey(id))?.pending).toBeUndefined();
+    const next = generateSecret();
+    await beginRotation(id, secret, next);
+    expect((await getKey(id))?.pending).toEqual([next]);
+  });
+
+  it('keeps a pending rotation started after the accepted handshake began', async () => {
+    const id = newId();
+    const { secret } = await createKey(id);
+    await beginRotation(id, secret, generateSecret());
+    const beforeHandshake = (await getKey(id))!;
+
+    const inFlight = generateSecret();
+    await beginRotation(id, secret, inFlight);
+    await promoteKey(id, secret, beforeHandshake);
+    expect((await getKey(id))?.pending).toEqual([inFlight]);
   });
 
   it('forgets a pending key only when the rotation certainly did not happen', async () => {

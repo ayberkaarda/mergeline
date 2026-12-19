@@ -169,18 +169,39 @@ export function stageKey(docId: string, secret: Uint8Array): Promise<KeyRecord |
 
 /**
  * The relay accepted `secret`: it becomes the key (if it was staged or pending), marked as
- * verified. Rotations still pending from an older key can no longer happen once another key was
- * accepted, so they go; a pending rotation survives the old key being accepted again, since its
- * answer may still be on the way.
+ * verified. For a reconnect, `beforeHandshake` is the record read while holding the document
+ * lock before connecting. Clear only pending keys present in that record, since another tab can
+ * start a new rotation between the handshake and the write.
  */
-export function promoteKey(docId: string, secret: Uint8Array): Promise<KeyRecord | undefined> {
+export function promoteKey(
+  docId: string,
+  secret: Uint8Array,
+  beforeHandshake?: KeyRecord,
+): Promise<KeyRecord | undefined> {
   return updateKey(docId, (current) => {
+    if (
+      beforeHandshake &&
+      (!current ||
+        (!sameBytes(current.secret, beforeHandshake.secret) && !sameBytes(current.secret, secret)))
+    ) {
+      return undefined;
+    }
     const now = Date.now();
     if (!current) return { docId, secret, addedAt: now, source: 'link', verifiedAt: now };
     if (sameBytes(current.secret, secret)) {
       const staged =
         current.staged && !sameBytes(current.staged, secret) ? current.staged : undefined;
-      return { ...current, verifiedAt: now, staged };
+      const pending = beforeHandshake
+        ? current.pending?.filter(
+            (key) => !beforeHandshake.pending?.some((earlier) => sameBytes(earlier, key)),
+          )
+        : undefined;
+      return {
+        ...current,
+        verifiedAt: now,
+        staged,
+        pending: pending?.length ? pending : undefined,
+      };
     }
     const fromRotation = current.pending?.some((key) => sameBytes(key, secret)) ?? false;
     return {
@@ -227,6 +248,18 @@ export function beginRotation(
       );
     }
     return { ...current, pending: [...pending, next] };
+  });
+}
+
+/** Discards a link key after the relay identifies the document as plain. */
+export function rejectPlainKey(docId: string, secret: Uint8Array): Promise<KeyRecord | undefined> {
+  return updateKey(docId, (current) => {
+    if (!current) return undefined;
+    if (!isTrusted(current) && sameBytes(current.secret, secret)) return null;
+    if (current.staged && sameBytes(current.staged, secret)) {
+      return { ...current, staged: undefined };
+    }
+    return undefined;
   });
 }
 

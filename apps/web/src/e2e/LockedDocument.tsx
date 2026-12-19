@@ -9,6 +9,10 @@ const COPY: Record<LockReason, { title: string; text: string }> = {
     title: 'This document is end-to-end encrypted',
     text: 'The link you opened has no key, so nothing can be shown. Ask for the full link: the part after # is the key, and only people who have it can read the document.',
   },
+  'plain-room': {
+    title: 'The relay reports a plain document',
+    text: 'This browser still has an encryption key for this document.',
+  },
   'key-rejected': {
     title: 'This key does not open the document',
     text: 'The key was rotated, or the link is incomplete. Ask for a fresh link; edits made here before stay in this browser and are sent once the right key is in.',

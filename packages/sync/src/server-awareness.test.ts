@@ -152,7 +152,7 @@ describe('RoomHost awareness', () => {
     expect(a.closeCode).toBeUndefined();
   });
 
-  it('parks a claim on an id a half-open connection owns and applies it when that closes', async () => {
+  it('requires a fresh presence announcement after a half-open connection closes', async () => {
     const { host, peers } = await room();
     const [old, watcher] = peers as [ReturnType<typeof peer>, ReturnType<typeof peer>];
     old.awareness(awarenessBytes([7, 3, state('Ada')]));
@@ -166,17 +166,36 @@ describe('RoomHost awareness', () => {
     await tick();
     expect(watcher.nameOf(7)).toBe('Ada');
 
-    // The old connection finally closes: the removal goes out, then the parked claim applies.
     old.handle.closed();
-    await waitFor(() => watcher.nameOf(7) === 'Ada again');
-    // The new connection owns the id now: its updates pass, and closing it removes the state.
+    await tick();
+    expect(watcher.mirror.getStates().has(7)).toBe(false);
+
+    // A new announcement after release can claim the id.
     fresh.awareness(awarenessBytes([7, 5, state('Ada 3')]));
     await waitFor(() => watcher.nameOf(7) === 'Ada 3');
     fresh.handle.closed();
     await waitFor(() => !watcher.mirror.getStates().has(7));
   });
 
-  it('applies a parked claim when the owner withdraws the state, and drops it when the claimant leaves', async () => {
+  it('discards a conflicting presence announcement even when the sender is throttled', async () => {
+    const { host, peers } = await room({ awarenessBurst: 1, awarenessPerSecond: 10 });
+    const [old, watcher] = peers as [ReturnType<typeof peer>, ReturnType<typeof peer>];
+    old.awareness(awarenessBytes([7, 3, state('Ada')]));
+    await waitFor(() => watcher.nameOf(7) === 'Ada');
+    const fresh = peer(host);
+    fresh.hello();
+    await waitFor(() => fresh.of(MessageType.Diff).length === 1);
+    fresh.awareness(awarenessBytes([8, 1, state('Bo')]));
+    await waitFor(() => watcher.nameOf(8) === 'Bo');
+
+    fresh.awareness(awarenessBytes([7, 4, state('Ada again')]));
+    await tick();
+    old.handle.closed();
+    await tick(130);
+    expect(watcher.mirror.getStates().has(7)).toBe(false);
+  });
+
+  it('requires a fresh presence announcement after the owner withdraws', async () => {
     const { host, peers } = await room();
     const [owner, watcher] = peers as [ReturnType<typeof peer>, ReturnType<typeof peer>];
     owner.awareness(awarenessBytes([7, 1, state('Ada')]));
@@ -186,21 +205,10 @@ describe('RoomHost awareness', () => {
     await waitFor(() => claimant.of(MessageType.Diff).length === 1);
     claimant.awareness(awarenessBytes([7, 5, state('Claimed')]));
     owner.awareness(awarenessBytes([7, 2, 'null']));
+    await tick();
+    expect(watcher.mirror.getStates().has(7)).toBe(false);
+    claimant.awareness(awarenessBytes([7, 6, state('Claimed')]));
     await waitFor(() => watcher.nameOf(7) === 'Claimed');
-
-    // A claim whose claimant left is forgotten.
-    owner.awareness(awarenessBytes([9, 1, state('Bo')]));
-    await waitFor(() => watcher.nameOf(9) === 'Bo');
-    const quitter = peer(host);
-    quitter.hello();
-    await waitFor(() => quitter.of(MessageType.Diff).length === 1);
-    quitter.awareness(awarenessBytes([9, 7, state('Mallory')]));
-    await tick();
-    quitter.handle.closed();
-    owner.handle.closed();
-    await waitFor(() => !watcher.mirror.getStates().has(9));
-    await tick();
-    expect(watcher.mirror.getStates().has(9)).toBe(false);
   });
 
   it('does not remember a clock for a removal of an id nobody owns', async () => {

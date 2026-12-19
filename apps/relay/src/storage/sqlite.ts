@@ -197,6 +197,16 @@ export class SqliteStorage implements Storage {
   putSealedSnapshot(docId: string, checkpoint: SealedCheckpointRecord): Promise<boolean> {
     return settle(() =>
       this.#transaction(() => {
+        if (checkpoint.uptoSeq <= checkpoint.baseSeq) return false;
+        const base = this.#db
+          .prepare('SELECT bytes FROM snapshot WHERE doc_id = ? AND upto_seq = ?')
+          .get(docId, checkpoint.baseSeq) as { bytes: Uint8Array } | undefined;
+        const matches =
+          base && checkpoint.baseSnapshot
+            ? Buffer.compare(base.bytes, checkpoint.baseSnapshot) === 0
+            : !base && !checkpoint.baseSnapshot && checkpoint.baseSeq === 0;
+        if (!matches) return false;
+
         const updated = this.#db
           .prepare('UPDATE room_key SET base_seq = ? WHERE doc_id = ? AND epoch = ?')
           .run(checkpoint.baseSeq, docId, checkpoint.epoch);

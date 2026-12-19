@@ -10,6 +10,7 @@ import {
   readEnvelope,
   SealedKind,
   sealedAwarenessEnvelope,
+  sha256,
   type EnvelopeHeader,
 } from './e2e.js';
 import {
@@ -72,9 +73,9 @@ export interface UpdateLog {
     uptoSeq: number,
   ): Promise<{ uptoSeq: number; bytes: Uint8Array } | undefined>;
   /**
-   * In one transaction, and only while the key is at `checkpoint.epoch`: stores the snapshot,
-   * makes `baseSeq` the recovery base, deletes every other snapshot and the updates up to the
-   * base. Returns whether it did.
+   * In one transaction, checks the epoch and exact base bytes, stores the snapshot, makes
+   * `baseSeq` the recovery base, and deletes the superseded snapshots and updates up to the base.
+   * Returns whether it did.
    */
   putSealedSnapshot?(docId: string, checkpoint: SealedCheckpoint): Promise<boolean>;
 }
@@ -97,6 +98,8 @@ export interface SealedCheckpoint {
   epoch: number;
   /** The checkpoint kept as the recovery base. */
   baseSeq: number;
+  /** The base snapshot matched by the relay, or undefined at the start of the log. */
+  baseSnapshot: Uint8Array | undefined;
   uptoSeq: number;
   snapshot: Uint8Array;
 }
@@ -269,6 +272,11 @@ class HostError extends Error {
 interface Checkpoint {
   uptoSeq: number;
   bytes: Uint8Array;
+  digest: Uint8Array;
+}
+
+async function makeCheckpoint(uptoSeq: number, bytes: Uint8Array): Promise<Checkpoint> {
+  return { uptoSeq, bytes, digest: await sha256(bytes) };
 }
 
 /**
@@ -303,12 +311,6 @@ interface Room {
   members: Set<Peer>;
   /** Which connection owns each awareness client id. */
   awarenessOwners: Map<number, Peer>;
-  /**
-   * Announcements for a client id another connection still owns, typically a client that
-   * reconnected while the relay still holds its previous (half-open) connection. Applied when
-   * the id is released: the old connection closes, withdraws the state, or its state times out.
-   */
-  pendingClaims: Map<number, { peer: Peer; entry: AwarenessEntry }>;
   lastSeq: number;
   sinceSnapshot: number;
   /** Bytes of the snapshot plus every update after it: what a compaction replaces. */
@@ -462,7 +464,6 @@ export class RoomHost {
       awareness: new Awareness(doc),
       members: new Set(),
       awarenessOwners: new Map(),
-      pendingClaims: new Map(),
       lastSeq: 0,
       sinceSnapshot: 0,
       storedBytes: 0,
@@ -532,10 +533,10 @@ export class RoomHost {
     const base =
       latest?.uptoSeq === key.baseSeq ? latest : await log.snapshotAt?.(room.docId, key.baseSeq);
     const sealed = newSealedState(key, this.#options.snapshotBytesPerHour);
-    sealed.base = base && { uptoSeq: base.uptoSeq, bytes: base.bytes };
+    sealed.base = base && (await makeCheckpoint(base.uptoSeq, base.bytes));
     sealed.latest =
       latest && latest.uptoSeq > key.baseSeq
-        ? { uptoSeq: latest.uptoSeq, bytes: latest.bytes }
+        ? await makeCheckpoint(latest.uptoSeq, latest.bytes)
         : undefined;
     room.lastSeq = Math.max(key.baseSeq, latest?.uptoSeq ?? 0);
     for (;;) {
@@ -583,7 +584,6 @@ export class RoomHost {
   }
 
   #onAwareness(room: Room, changes: AwarenessChanges, origin: unknown): void {
-    const released: number[] = [];
     if (origin instanceof Peer) {
       for (const id of [...changes.added, ...changes.updated]) {
         origin.awarenessIds.add(id);
@@ -592,14 +592,12 @@ export class RoomHost {
       for (const id of changes.removed) {
         origin.awarenessIds.delete(id);
         room.awarenessOwners.delete(id);
-        released.push(id);
       }
     } else {
       // Removed by the awareness timeout: the owner went silent.
       for (const id of changes.removed) {
         room.awarenessOwners.get(id)?.awarenessIds.delete(id);
         room.awarenessOwners.delete(id);
-        released.push(id);
       }
     }
     const changed = [...changes.added, ...changes.updated, ...changes.removed];
@@ -607,69 +605,37 @@ export class RoomHost {
     for (const member of room.members) {
       if (member !== origin) member.send({ type: MessageType.Awareness, update });
     }
-    for (const id of released) this.#recoverClaim(room, id);
   }
 
   /**
    * @internal Applies a connection's validated awareness entries. A connection speaks only for
    * client ids it owns or newly claims (up to `maxAwarenessClients`), so nobody can overwrite or
-   * remove someone else's presence. A claim on an id another connection owns is parked and
-   * applied once that id is released.
+   * remove someone else's presence. A claimant must announce again once the id is released.
    */
   applyAwareness(room: Room, peer: Peer, entries: readonly AwarenessEntry[]): void {
     if (room.failed || !room.members.has(peer)) return;
     const apply: AwarenessEntry[] = [];
-    const parked: AwarenessEntry[] = [];
     let claims = 0;
     for (const entry of entries) {
       const owner = room.awarenessOwners.get(entry.id);
       if (owner === peer) {
         apply.push(entry);
-      } else if (entry.state === null) {
-        // Withdrawing a state this connection does not hold removes nothing (and must not make
-        // the relay remember a clock for it), but it does cancel a claim parked for it.
-        if (room.pendingClaims.get(entry.id)?.peer === peer) this.#dropClaim(room, entry.id);
-      } else {
+      } else if (entry.state !== null) {
+        if (owner) {
+          this.#observer.rejected?.('awareness_not_owned');
+          continue;
+        }
         claims++;
-        (owner ? parked : apply).push(entry);
+        apply.push(entry);
       }
     }
-    const parkedIds = new Set(parked.map((entry) => entry.id));
-    let otherClaims = 0;
-    for (const id of peer.pendingIds) if (!parkedIds.has(id)) otherClaims++;
-    if (peer.awarenessIds.size + otherClaims + claims > this.#options.maxAwarenessClients) {
+    if (peer.awarenessIds.size + claims > this.#options.maxAwarenessClients) {
       this.#observer.rejected?.('awareness_not_owned');
       return;
-    }
-    for (const entry of parked) {
-      const previous = room.pendingClaims.get(entry.id);
-      if (previous && previous.peer !== peer) previous.peer.pendingIds.delete(entry.id);
-      room.pendingClaims.set(entry.id, { peer, entry });
-      peer.pendingIds.add(entry.id);
-      this.#observer.rejected?.('awareness_not_owned');
     }
     if (apply.length === 0) return;
     this.#pruneAwareness(room);
     applyAwarenessUpdate(room.awareness, encodeAwarenessEntries(apply), peer);
-  }
-
-  /** Applies a claim that was parked for `id`, now that its previous owner let it go. */
-  #recoverClaim(room: Room, id: number): void {
-    if (!room.pendingClaims.has(id)) return;
-    // After the current change has been announced to everyone.
-    queueMicrotask(() => {
-      const pending = room.pendingClaims.get(id);
-      if (!pending || room.awarenessOwners.has(id)) return;
-      this.#dropClaim(room, id);
-      this.applyAwareness(room, pending.peer, [pending.entry]);
-    });
-  }
-
-  #dropClaim(room: Room, id: number): void {
-    const pending = room.pendingClaims.get(id);
-    if (!pending) return;
-    room.pendingClaims.delete(id);
-    pending.peer.pendingIds.delete(id);
   }
 
   /**
@@ -694,7 +660,6 @@ export class RoomHost {
   /** @internal Called when a member leaves; schedules eviction of an empty room. */
   left(room: Room, peer: Peer): void {
     room.members.delete(peer);
-    for (const id of [...peer.pendingIds]) this.#dropClaim(room, id);
     if (peer.awarenessIds.size > 0) this.#dropAwareness(room, peer, [...peer.awarenessIds]);
     this.#scheduleEviction(room);
   }
@@ -717,10 +682,7 @@ export class RoomHost {
     for (const id of ids) {
       if (room.awarenessOwners.get(id) === peer) room.awarenessOwners.delete(id);
     }
-    if (present.length === 0) {
-      for (const id of ids) this.#recoverClaim(room, id);
-      return;
-    }
+    if (present.length === 0) return;
     const update = encodeAwarenessUpdate(
       room.awareness,
       present,
@@ -732,7 +694,6 @@ export class RoomHost {
       room.awareness.meta.delete(id);
     }
     for (const member of room.members) member.send({ type: MessageType.Awareness, update });
-    for (const id of present) this.#recoverClaim(room, id);
   }
 
   /** @internal */
@@ -854,8 +815,6 @@ class Peer {
   readonly awarenessIds = new Set<number>();
   /** Fixed by the first Hello: a connection never switches between plain and encrypted. */
   mode: 'plain' | 'sealed' | undefined;
-  /** Client ids this connection has a parked claim on (see `Room.pendingClaims`). */
-  readonly pendingIds = new Set<number>();
   readonly #assembler: ChunkAssembler;
   #room: Room | undefined;
   #queue: Promise<void> = Promise.resolve();
@@ -970,6 +929,7 @@ class Peer {
           message.ref,
           message.uptoSeq,
           message.baseSeq,
+          message.baseDigest,
           message.snapshot,
         );
       case MessageType.Rotate:
@@ -1043,32 +1003,38 @@ class Peer {
     const rejoin = this.#room !== undefined;
     const room = await this.#enter(docId, token);
     if (!room) return;
-    if (!room.sealed) {
-      const outcome = await this.host.withLock(room, () => this.host.claim(room, verifier));
+    // A reconnect must see the outcome of any rotation already being committed for this room.
+    const handshake = await this.host.withLock(room, async () => {
       if (this.#closed) return;
-      if (outcome === 'failed') {
+      if (!room.sealed) {
+        const outcome = await this.host.claim(room, verifier);
+        if (this.#closed) return;
+        if (outcome === 'failed') {
+          this.fail(ErrorCode.Storage, 'storage failure');
+          return;
+        }
+        if (outcome === 'refused') {
+          this.fail(ErrorCode.PlainRoom, 'document is not end-to-end encrypted');
+          return;
+        }
+      }
+      if (room.failed) {
         this.fail(ErrorCode.Storage, 'storage failure');
         return;
       }
-      if (outcome === 'refused') {
-        this.fail(ErrorCode.KeyRejected, 'document is not end-to-end encrypted');
+      const sealed = room.sealed!;
+      if (!constantTimeEqual(verifier, sealed.verifier)) {
+        this.fail(ErrorCode.KeyRejected, 'key does not open this document');
         return;
       }
-    }
-    const sealed = room.sealed!;
-    if (!constantTimeEqual(verifier, sealed.verifier)) {
-      this.fail(ErrorCode.KeyRejected, 'key does not open this document');
-      return;
-    }
-    if (room.failed) {
-      this.fail(ErrorCode.Storage, 'storage failure');
-      return;
-    }
-    this.mode = 'sealed';
-    this.#join(room);
-    // Computed in the same turn as joining: every later commit is broadcast to this member.
-    const diff = sealedDiff(room, sealed, afterSeq, this.host.options.sealedPageBytes);
-    const sent = await this.#sendPaced(diff);
+      this.mode = 'sealed';
+      this.#join(room);
+      const diff = sealedDiff(room, sealed, afterSeq, this.host.options.sealedPageBytes);
+      return { diff, sending: this.#sendPaced(diff) };
+    });
+    if (!handshake) return;
+    const { diff, sending } = handshake;
+    const sent = await sending;
     if (sent) {
       this.host.observer.handshake?.({
         docId,
@@ -1184,6 +1150,7 @@ class Peer {
     ref: number,
     uptoSeq: number,
     baseSeq: number,
+    baseDigest: Uint8Array,
     snapshot: Uint8Array,
   ): Promise<void> {
     const room = this.#requireSealedRoom();
@@ -1195,7 +1162,10 @@ class Peer {
       const sealed = room.sealed!;
       const ack = (status: AckStatus, seq = 0) =>
         this.send({ type: MessageType.SealedAck, ref, seq, status });
-      const knownBase = baseSeq === sealed.baseSeq || baseSeq === sealed.latest?.uptoSeq;
+      const base = baseSeq === sealed.baseSeq ? sealed.base : sealed.latest;
+      const knownBase = base
+        ? baseSeq === base.uptoSeq && constantTimeEqual(baseDigest, base.digest)
+        : baseSeq === 0 && sealed.baseSeq === 0 && baseDigest.length === 0;
       if (
         header.epoch !== sealed.epoch ||
         !knownBase ||
@@ -1224,10 +1194,13 @@ class Peer {
       }
       const bytesBefore = room.storedBytes;
       let stored: boolean;
+      const latest = await makeCheckpoint(uptoSeq, snapshot);
+      if (this.#closed || room.failed) return;
       try {
         stored = await log.putSealedSnapshot(room.docId, {
           epoch: sealed.epoch,
           baseSeq,
+          baseSnapshot: base?.bytes,
           uptoSeq,
           snapshot,
         });
@@ -1240,11 +1213,10 @@ class Peer {
         ack(AckStatus.Stale);
         return;
       }
-      const base = baseSeq === sealed.baseSeq ? sealed.base : sealed.latest;
       const before = sealed.entries.length;
       sealed.baseSeq = baseSeq;
       sealed.base = base;
-      sealed.latest = { uptoSeq, bytes: snapshot };
+      sealed.latest = latest;
       sealed.entries = sealed.entries.filter((entry) => entry.seq > baseSeq);
       sealed.snapshotAt = now;
       sealed.snapshotBudget -= snapshot.length;
@@ -1293,6 +1265,8 @@ class Peer {
         ack(AckStatus.Stale);
         return;
       }
+      const base = await makeCheckpoint(uptoSeq, snapshot);
+      if (this.#closed || room.failed) return;
       let rotated: boolean;
       try {
         rotated = await log.rotateRoomKey(room.docId, {
@@ -1315,7 +1289,7 @@ class Peer {
         { epoch, verifier, baseSeq: uptoSeq },
         this.host.options.snapshotBytesPerHour,
       );
-      next.base = { uptoSeq, bytes: snapshot };
+      next.base = base;
       room.sealed = next;
       updateSealedSize(room, next);
       for (const member of [...room.members]) {
@@ -1461,7 +1435,12 @@ class Peer {
       return;
     }
     if (this.#heldAwareness || !this.#takeAwarenessToken()) {
-      this.#holdAwareness(entries);
+      const eligible = entries.filter(({ id, state }) => {
+        const owner = room.awarenessOwners.get(id);
+        return owner === this || (!owner && state !== null);
+      });
+      if (eligible.length !== entries.length) this.host.observer.rejected?.('awareness_not_owned');
+      if (eligible.length > 0) this.#holdAwareness(eligible);
       return;
     }
     this.host.applyAwareness(room, this, entries);
@@ -1618,9 +1597,10 @@ function sealedDiff(
     epoch: sealed.epoch,
     lastSeq: room.lastSeq,
     sinceSnapshot: sealed.entries.filter((entry) => entry.seq > newest).length,
-    snapshotSeq: base?.uptoSeq ?? 0,
+    snapshotSeq: sealed.baseSeq,
+    baseDigest: sealed.base?.digest ?? new Uint8Array(),
     snapshot: base?.bytes ?? new Uint8Array(),
-    checkSeq: check?.uptoSeq ?? 0,
+    checkSeq: newest,
     check: check?.bytes ?? new Uint8Array(),
     entries,
     more,
@@ -1678,7 +1658,7 @@ function messageSize(message: Message): number {
     case MessageType.SealedHello:
       return overhead + message.proof.length + message.token.length + message.docId.length;
     case MessageType.SealedSnapshot:
-      return overhead + message.snapshot.length;
+      return overhead + message.snapshot.length + message.baseDigest.length;
     case MessageType.Rotate:
       return overhead + message.snapshot.length + message.verifier.length;
     default:
@@ -1895,9 +1875,18 @@ export class MemoryUpdateLog implements UpdateLog {
 
   putSealedSnapshot(docId: string, checkpoint: SealedCheckpoint): Promise<boolean> {
     const key = this.#keys.get(docId);
-    if (key?.epoch !== checkpoint.epoch) return Promise.resolve(false);
-    key.baseSeq = checkpoint.baseSeq;
+    if (key?.epoch !== checkpoint.epoch || checkpoint.uptoSeq <= checkpoint.baseSeq) {
+      return Promise.resolve(false);
+    }
     const doc = this.#doc(docId);
+    const base = doc.snapshots.find(({ uptoSeq }) => uptoSeq === checkpoint.baseSeq)?.bytes;
+    const expected = checkpoint.baseSnapshot;
+    const matches =
+      base && expected
+        ? constantTimeEqual(base, expected)
+        : !base && !expected && checkpoint.baseSeq === 0;
+    if (!matches) return Promise.resolve(false);
+    key.baseSeq = checkpoint.baseSeq;
     doc.snapshots = [
       ...doc.snapshots.filter(
         (s) => s.uptoSeq === checkpoint.baseSeq && s.uptoSeq !== checkpoint.uptoSeq,

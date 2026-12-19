@@ -8,7 +8,7 @@ import {
 import * as Y from 'yjs';
 import { backoffDelay, type BackoffOptions } from './backoff.js';
 import { ChunkAssembler, encodeFrames } from './chunking.js';
-import { type DocumentCipher, newSenderId, readEnvelope } from './e2e.js';
+import { type DocumentCipher, newSenderId, readEnvelope, sha256, toBase64Url } from './e2e.js';
 import {
   AckStatus,
   decodeMessage,
@@ -42,10 +42,10 @@ export interface SyncError {
 
 /**
  * Why the relay will not let this provider in: `key-required` (the document is end-to-end
- * encrypted and no key was given) or `key-rejected` (the key is wrong or was rotated, or the
- * document is not encrypted). A locked provider stops reconnecting.
+ * encrypted and no key was given), `key-rejected` (the key is wrong or was rotated), or
+ * `plain-room` (a sealed handshake was refused for a plain document).
  */
-export type LockReason = 'key-required' | 'key-rejected';
+export type LockReason = 'key-required' | 'key-rejected' | 'plain-room';
 
 export type SyncProviderEvents = {
   status: (status: SyncStatus) => void;
@@ -123,6 +123,11 @@ export class RotationOutcomeUnknownError extends Error {
   override readonly name = 'RotationOutcomeUnknownError';
 }
 
+interface CheckpointIdentity {
+  seq: number;
+  digest: Uint8Array;
+}
+
 interface Rotation {
   ref: number;
   next: DocumentCipher;
@@ -132,7 +137,6 @@ interface Rotation {
   sent: boolean;
   resolve: () => void;
   reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /** A SealedDiff download in progress (it may come in several pages). */
@@ -151,6 +155,7 @@ interface Download {
 
 /** A client snapshot refused by a relay limit is not retried before this long. */
 const SNAPSHOT_RETRY_MS = 15_000;
+const ROTATION_TIMEOUT_MS = 15_000;
 
 const CLOSE_NORMAL = 1000;
 const CLOSE_PROTOCOL_ERROR = 4000;
@@ -231,11 +236,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #knownSeq = 0;
   #sinceSnapshot = 0;
   readonly #compactAfter: number;
-  /** `sender:counter` of every update applied or sent this session: replays are dropped. */
+  /** Digests of sealed update envelopes applied or sent by this provider. */
   #replays = new Set<string>();
   #replaysDropped = 0;
   readonly #sender = newSenderId();
-  #senderHex = '';
   #counter = 0;
   /** Messages of a sealed room are decrypted, and so handled, in order through this chain. */
   #inbound: Promise<void> = Promise.resolve();
@@ -246,12 +250,15 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #download: Download | undefined;
   #snapshotRef: number | undefined;
   /** The base the pending snapshot names. */
-  #snapshotBase = 0;
+  #snapshotBase: CheckpointIdentity = { seq: 0, digest: new Uint8Array() };
+  #snapshotDigest = new Uint8Array();
   #compactNotBefore = 0;
   #compactRetry: ReturnType<typeof setTimeout> | undefined;
   /** The relay's recovery base and newest checkpoint, as last learnt. */
-  #relayBase = 0;
+  #relayBase: CheckpointIdentity = { seq: 0, digest: new Uint8Array() };
   #relayLatest = 0;
+  /** Latest checkpoint this provider verified against the log or uploaded itself. */
+  #checkedCheckpoint: CheckpointIdentity | undefined;
   /** The newest checkpoint failed its check: the next snapshot replaces it, keeping the base. */
   #badLatest = false;
   /** The relay refused an update because the room is full: compact, then resend. */
@@ -261,6 +268,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   /** A snapshot that did not open covers everything up to this sequence number. */
   #failedBase = 0;
   #rotation: Rotation | undefined;
+  #rotationAbort: AbortController | undefined;
   #locked: LockReason | undefined;
 
   constructor(
@@ -286,7 +294,6 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#writer = options.writerId ?? randomId();
     this.#cipher = options.encryption;
     this.#compactAfter = options.compactAfterUpdates ?? 200;
-    this.#senderHex = [...this.#sender].map((b) => b.toString(16).padStart(2, '0')).join('');
 
     this.#work = this.ready = this.#loadQueue();
     doc.on('update', this.#onDocUpdate);
@@ -340,16 +347,14 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     return this.#cipher;
   }
 
-  /**
-   * Stored envelopes of an encrypted document that did not open (tampered, or sealed under
-   * another key). While any remain, sync progress stops below them: no snapshot or rotation is
-   * made that would replace them.
-   */
-  /** Encrypted updates refused as replays (same sender and counter as one already seen). */
+  /** Encrypted updates skipped because the same sealed envelope was already seen. */
   get replaysDropped(): number {
     return this.#replaysDropped;
   }
 
+  /**
+   * Stored envelopes that failed to open. Compaction and rotation wait for those gaps to close.
+   */
   get undecryptable(): number {
     return this.#failedSeqs.size + (this.#failedBase > 0 ? 1 : 0);
   }
@@ -357,12 +362,8 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   /**
    * Replaces the key of an encrypted document with `next`: the relay stores a snapshot encrypted
    * under it and closes every other connection, whose key stops working. Waits until the
-   * provider is synced, and retries when the document changes during the attempt.
-   */
-  /**
-   * Replaces the key of an encrypted document with `next`: the relay stores a snapshot encrypted
-   * under it and closes every other connection, whose key stops working. Waits until the
-   * provider is synced, and retries when the document changes during the attempt.
+   * provider is synced, and retries when the document changes during the attempt. The whole
+   * operation ends when the transport closes or its deadline expires.
    *
    * Rejects with {@link RotationRefusedError} when the rotation certainly did not happen, and
    * with {@link RotationOutcomeUnknownError} when it was sent but the answer was lost: then
@@ -370,10 +371,42 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
    */
   async rotateKey(next: DocumentCipher): Promise<void> {
     if (!this.#cipher) throw new RotationRefusedError('this document is not end-to-end encrypted');
+    if (!this.#shouldConnect || this.#destroyed || this.#locked) {
+      throw new RotationRefusedError('not connected to the relay');
+    }
+    if (this.#rotationAbort)
+      throw new RotationRefusedError('a key rotation is already in progress');
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.#rotationAbort = controller;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    const ackTimeout = this.#ackTimeoutMs;
+    const timer = setTimeout(
+      () => {
+        const rotating = this.#rotation !== undefined;
+        this.#abortRotation('the key rotation timed out');
+        if (rotating) this.#transport?.close(CLOSE_ACK_TIMEOUT, 'rotation timeout');
+      },
+      ackTimeout > 0 ? ackTimeout : ROTATION_TIMEOUT_MS,
+    );
+    try {
+      await Promise.race([this.#retryRotation(next, signal), cancelled]);
+    } finally {
+      clearTimeout(timer);
+      this.#rotationAbort = undefined;
+    }
+  }
+
+  async #retryRotation(next: DocumentCipher, signal: AbortSignal): Promise<void> {
     for (let attempt = 0; ; attempt++) {
-      await this.whenSynced();
+      signal.throwIfAborted();
+      await this.#waitForRotationSync(signal);
+      signal.throwIfAborted();
       try {
-        await this.#rotateOnce(next);
+        await this.#rotateOnce(next, signal);
         return;
       } catch (error) {
         if (!(error instanceof StaleRotation)) throw error;
@@ -384,9 +417,46 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     }
   }
 
-  #rotateOnce(next: DocumentCipher): Promise<void> {
+  #waitForRotationSync(signal: AbortSignal): Promise<void> {
+    if (this.synced) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        this.off('status', onStatus);
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(signal.reason);
+      };
+      const onStatus = (status: SyncStatus) => {
+        if (status !== 'synced') return;
+        cleanup();
+        resolve();
+      };
+      this.on('status', onStatus);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  #abortRotation(reason: string): void {
+    const controller = this.#rotationAbort;
+    if (!controller || controller.signal.aborted) return;
+    const rotation = this.#rotation;
+    this.#rotation = undefined;
+    const error = rotation?.sent
+      ? new RotationOutcomeUnknownError(reason)
+      : new RotationRefusedError(reason);
+    controller.abort(error);
+    rotation?.reject(error);
+  }
+
+  #rotateOnce(next: DocumentCipher, signal: AbortSignal): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       this.#enqueueWork(async () => {
+        if (signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
         if (!this.#transport || !this.#handshaken || this.#rotation) {
           reject(new RotationRefusedError('not connected to the relay'));
           return;
@@ -396,7 +466,8 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
           reject(new RotationRefusedError('some stored updates cannot be decrypted with this key'));
           return;
         }
-        if (this.#outstanding.size > 0 || this.#cursor !== this.#knownSeq) {
+        if (this.#awaitingDiff || this.#outstanding.size > 0 || this.#cursor !== this.#knownSeq) {
+          this.#setStatus('syncing');
           reject(new StaleRotation());
           if (!this.#awaitingDiff) this.#sendHello();
           return;
@@ -414,7 +485,6 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
           sent: false,
           resolve,
           reject,
-          timer: undefined,
         };
         this.#rotation = rotation;
         let snapshot: Uint8Array;
@@ -427,12 +497,6 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
         }
         // A lost connection meanwhile already rejected it (as refused: nothing was sent).
         if (this.#rotation !== rotation || generation !== this.#generation) return;
-        if (this.#ackTimeoutMs > 0) {
-          rotation.timer = setTimeout(
-            () => this.#transport?.close(CLOSE_ACK_TIMEOUT, 'rotation timeout'),
-            this.#ackTimeoutMs,
-          );
-        }
         rotation.sent = true;
         this.#send({
           type: MessageType.Rotate,
@@ -476,6 +540,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   /** Closes the connection and stops reconnecting. Local edits keep queueing. */
   disconnect(): void {
     this.#shouldConnect = false;
+    this.#abortRotation('disconnected before the relay confirmed the key rotation');
     clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = undefined;
     this.#attempt = 0;
@@ -643,11 +708,13 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.emit('error', [{ code, message }]);
     if (code === ErrorCode.KeyRequired) this.#lock('key-required');
     else if (code === ErrorCode.KeyRejected) this.#lock('key-rejected');
+    else if (code === ErrorCode.PlainRoom) this.#lock('plain-room');
   }
 
   #lock(reason: LockReason): void {
     if (this.#locked) return;
     this.#locked = reason;
+    this.#abortRotation('the relay closed access during the key rotation');
     // The relay closes the connection next; do not come back with the same key.
     this.#shouldConnect = false;
     clearTimeout(this.#reconnectTimer);
@@ -659,14 +726,15 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     const cipher = this.#cipher!;
     switch (message.type) {
       case MessageType.SealedDiff: {
+        const generation = this.#generation;
         const done = await this.#applySealedDiff(cipher, message);
+        if (generation !== this.#generation) return;
         if (!done) {
           // Paged: ask for the rest, after the last entry received.
           this.#sendHello(message.entries.at(-1)?.seq ?? this.#cursor);
           return;
         }
         this.#diffArrived();
-        const generation = this.#generation;
         const firstSync = !this.#handshaken;
         this.emit('accepted', []);
         this.#enqueueWork(() => this.#flushSealed(generation, firstSync));
@@ -753,6 +821,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       this.#failedBase = 0;
       this.#helloAfterSeq = 0;
       this.#knownSeq = 0;
+      this.#checkedCheckpoint = undefined;
       this.#download = undefined;
     }
     this.#epoch = diff.epoch;
@@ -770,7 +839,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       };
       this.#download = download;
     }
-    const rebuild = diff.snapshot.length > 0 || diff.check.length > 0 || diff.snapshotSeq > 0;
+    const rebuild = diff.snapshot.length > 0 || diff.check.length > 0;
     if (rebuild) {
       // A rebuild from the recovery base (possibly restarted because the relay compacted).
       download.history?.destroy();
@@ -807,7 +876,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
         const opened = await cipher.openUpdate(diff.epoch, entry.bytes);
         forRelay.push(opened.update);
         if (download.check && entry.seq <= download.check.seq) forHistory.push(opened.update);
-        if (this.#fresh(opened.sender, opened.counter)) forDoc.push(opened.update);
+        if (this.#fresh(toBase64Url(await sha256(entry.bytes)))) forDoc.push(opened.update);
         this.#markSeq(entry.seq);
       } catch {
         this.#reportLocal(`could not decrypt stored update ${entry.seq}`);
@@ -817,7 +886,9 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     }
     this.#knownSeq = Math.max(this.#knownSeq, diff.lastSeq);
     this.#sinceSnapshot = diff.sinceSnapshot;
+    if (this.#relayLatest !== diff.checkSeq) this.#badLatest = false;
     this.#relayLatest = diff.checkSeq;
+    this.#relayBase = { seq: diff.snapshotSeq, digest: diff.baseDigest };
     if (forDoc.length > 0) this.#applyAll(this.doc, forDoc);
     if (download.relayDoc) for (const update of forRelay) Y.applyUpdate(download.relayDoc, update);
     if (download.history) for (const update of forHistory) Y.applyUpdate(download.history, update);
@@ -825,17 +896,21 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
 
     // Complete. Check the newest checkpoint against the history it claims to cover.
     this.#download = undefined;
-    if (download.baseSeq !== undefined) this.#relayBase = download.baseSeq;
     if (download.check) {
       const verdict = await this.#checkCheckpoint(cipher, diff.epoch, download);
       if (verdict.ok) {
+        this.#checkedCheckpoint = {
+          seq: download.check.seq,
+          digest: await sha256(download.check.bytes),
+        };
         this.#badLatest = false;
         // Whatever it holds beyond the log (its author's unsent edits) arrives anyway; applying
         // it now also repairs a recovery base that lost something.
         this.#applyAll(this.doc, [verdict.plain]);
         if (download.relayDoc) Y.applyUpdate(download.relayDoc, verdict.plain);
       } else if (verdict.checked) {
-        this.#badLatest = true;
+        this.#checkedCheckpoint = undefined;
+        this.#badLatest = download.check.seq === this.#relayLatest;
         this.#reportLocal(
           `the snapshot stored for update ${download.check.seq} lacks part of the history it ` +
             'covers; it is not used, and the next snapshot from this browser replaces it',
@@ -896,7 +971,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   async #applySealedUpdate(cipher: DocumentCipher, envelope: Uint8Array): Promise<boolean> {
     try {
       const opened = await cipher.openUpdate(this.#openEpoch(envelope), envelope);
-      if (this.#fresh(opened.sender, opened.counter)) {
+      if (this.#fresh(toBase64Url(await sha256(envelope)))) {
         Y.applyUpdate(this.doc, opened.update, this);
       }
       return true;
@@ -924,8 +999,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   }
 
   /** False for an update already applied or sent this session (a replay). */
-  #fresh(sender: string, counter: number): boolean {
-    const key = `${sender}:${counter}`;
+  #fresh(key: string): boolean {
     if (this.#replays.has(key)) {
       this.#replaysDropped++;
       return false;
@@ -950,7 +1024,6 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   }
 
   #finishRotation(rotation: Rotation, status: AckStatus): void {
-    clearTimeout(rotation.timer);
     this.#rotation = undefined;
     if (status !== AckStatus.Stored) {
       rotation.reject(
@@ -959,6 +1032,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
           : new RotationRefusedError('the relay refused the key rotation'),
       );
       // Local edits held back for the new key go out under the old one after all.
+      this.#setStatus('syncing');
       if (!this.#awaitingDiff) this.#sendHello();
       return;
     }
@@ -970,11 +1044,12 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#failedSeqs.clear();
     this.#failedBase = 0;
     this.#sinceSnapshot = 0;
-    this.#relayBase = rotation.uptoSeq;
     this.#relayLatest = rotation.uptoSeq;
+    this.#checkedCheckpoint = undefined;
     this.#badLatest = false;
     // The next Diff flushes what was held back and announces our presence under the new key.
     this.#handshaken = false;
+    this.#setStatus('syncing');
     rotation.resolve();
     this.#sendHello();
   }
@@ -1016,9 +1091,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     if (!this.#transport || this.#rotation) return;
     const generation = this.#generation;
     const counter = ++this.#counter;
-    this.#replays.add(`${this.#senderHex}:${counter}`);
     const envelope = await cipher.sealUpdate(this.#epoch, this.#sender, counter, update);
+    const digest = toBase64Url(await sha256(envelope));
     if (generation !== this.#generation || !this.#transport || this.#rotation) return;
+    this.#replays.add(digest);
     const ref = this.#nextRef++;
     this.#outstanding.set(ref, { keys: covered, sentAt: Date.now() });
     this.#send({ type: MessageType.Update, ref, update: envelope });
@@ -1038,30 +1114,40 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   /**
    * Client-side compaction: the relay cannot read the document, so a caught-up client uploads
    * an encrypted snapshot covering everything stored. It names the checkpoint its document was
-   * checked against as the base (the newest one, or the base when the newest failed its check);
-   * the relay keeps that base and the log after it, so one bad snapshot never loses history.
+   * checked against as the base, falling back to the recovery base when necessary.
+   * The relay keeps that base and the log after it, so one bad snapshot never loses history.
    * Nothing is uploaded while any stored update failed to open.
    */
   async #compact(): Promise<void> {
     const cipher = this.#cipher;
     if (!cipher || !this.#transport || !this.#handshaken || this.#rotation) return;
-    if (this.#snapshotRef !== undefined || !this.#compactionDue) return;
+    if (this.#awaitingDiff || this.#snapshotRef !== undefined || !this.#compactionDue) return;
     if (Date.now() < this.#compactNotBefore) return;
     if (this.#cursor === 0 || this.#cursor !== this.#knownSeq || this.undecryptable > 0) return;
-    const baseSeq = this.#badLatest ? this.#relayBase : this.#relayLatest;
-    if (this.#cursor <= baseSeq) return;
+    const checked = this.#checkedCheckpoint;
+    const base = checked && checked.seq === this.#relayLatest ? checked : this.#relayBase;
+    if (this.#cursor <= base.seq) return;
     const generation = this.#generation;
     const uptoSeq = this.#cursor;
     const ref = this.#nextRef++;
     this.#snapshotRef = ref;
-    this.#snapshotBase = baseSeq;
+    this.#snapshotBase = base;
     const snapshot = await cipher.sealSnapshot(
       this.#epoch,
       uptoSeq,
       Y.encodeStateAsUpdate(this.doc),
     );
+    const digest = await sha256(snapshot);
     if (generation !== this.#generation || this.#snapshotRef !== ref) return;
-    this.#send({ type: MessageType.SealedSnapshot, ref, uptoSeq, baseSeq, snapshot });
+    this.#snapshotDigest = digest;
+    this.#send({
+      type: MessageType.SealedSnapshot,
+      ref,
+      uptoSeq,
+      baseSeq: base.seq,
+      baseDigest: base.digest,
+      snapshot,
+    });
   }
 
   #snapshotAnswered(status: AckStatus, seq: number): void {
@@ -1069,6 +1155,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     if (status === AckStatus.Stored) {
       this.#relayBase = this.#snapshotBase;
       this.#relayLatest = seq;
+      this.#checkedCheckpoint = { seq, digest: this.#snapshotDigest };
       this.#badLatest = false;
       this.#sinceSnapshot = Math.max(0, this.#knownSeq - seq);
       if (this.#quotaBlocked) {
@@ -1078,15 +1165,13 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       }
       return;
     }
-    if (status === AckStatus.Stale) {
-      // Another client compacted meanwhile: learn the relay's checkpoints again.
-      if (!this.#awaitingDiff) this.#sendHello();
-      return;
-    }
-    // A relay limit (rate, size): try again later.
     this.#compactNotBefore = Date.now() + SNAPSHOT_RETRY_MS;
     clearTimeout(this.#compactRetry);
     this.#compactRetry = setTimeout(() => this.#scheduleCompaction(), SNAPSHOT_RETRY_MS);
+    if (status === AckStatus.Stale) {
+      this.#checkedCheckpoint = undefined;
+      if (!this.#awaitingDiff) this.#sendHello();
+    }
   }
 
   #handle(message: Message): void {
@@ -1243,18 +1328,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #onClose(info: CloseInfo): void {
     // Messages of this connection still waiting to be decrypted are dropped.
     if (this.#cipher) this.#generation++;
-    const rotation = this.#rotation;
-    if (rotation) {
-      clearTimeout(rotation.timer);
-      this.#rotation = undefined;
-      rotation.reject(
-        rotation.sent
-          ? new RotationOutcomeUnknownError(
-              'the connection was lost before the relay answered the key rotation',
-            )
-          : new RotationRefusedError('the connection was lost before the key rotation was sent'),
-      );
-    }
+    this.#abortRotation('the connection was lost before the relay confirmed the key rotation');
     this.#snapshotRef = undefined;
     this.#relayDoc?.destroy();
     this.#relayDoc = undefined;
@@ -1378,7 +1452,8 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     if (!this.#handshaken || !this.#transport) return;
     // A periodic re-handshake only checks for anything missed; while it is out the session is
     // still synced, unless the document is waiting for updates it knows it lacks.
-    const handshaking = this.#awaitingDiff && (!this.#handshaken || this.#hasPendingStructs());
+    const handshaking =
+      this.#awaitingDiff && (this.#rotationAbort !== undefined || this.#hasPendingStructs());
     // Updates the relay refused for lack of room are still waiting to be stored.
     const busy =
       this.#outstanding.size > 0 || handshaking || this.#unsent > 0 || this.#quotaBlocked;

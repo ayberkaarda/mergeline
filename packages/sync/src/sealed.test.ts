@@ -1,7 +1,7 @@
 import { Awareness, encodeAwarenessUpdate } from 'y-protocols/awareness';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
-import { DocumentCipher, generateSecret, SealedKind } from './e2e.js';
+import { DocumentCipher, generateSecret, SealedKind, sha256 } from './e2e.js';
 import { SimulatedLink, type LinkConditions } from './memory-transport.js';
 import {
   AckStatus,
@@ -159,6 +159,52 @@ describe('end-to-end encrypted rooms', () => {
     await waitFor(() => late.text.toString() === a.text.toString());
   });
 
+  it('compacts after rotation and keeps pruning after an incremental reconnect', async () => {
+    const { client, log, frames } = setup();
+    const a = client({ encryption: await cipherFor(), compactAfterUpdates: 2 });
+    await a.provider.whenSynced();
+    const append = async (count: number) => {
+      for (let i = 0; i < count; i++) {
+        a.text.insert(a.text.length, 'x');
+        await a.provider.whenSynced();
+      }
+    };
+
+    await append(1);
+    await a.provider.rotateKey(await cipherFor());
+    await a.provider.whenSynced();
+    await append(2);
+    await waitForAsync(async () => (await log.latestSnapshot(DOC))?.uptoSeq === 3);
+    await append(2);
+    await waitForAsync(async () => (await log.roomKey(DOC))?.baseSeq === 3);
+
+    a.link.setOnline(false);
+    await waitFor(() => a.provider.status === 'offline');
+    a.link.setOnline(true);
+    await a.provider.whenSynced();
+    await append(2);
+    await waitForAsync(async () => (await log.roomKey(DOC))?.baseSeq === 5);
+    expect((await log.readUpdates(DOC, 0)).updates.map(({ seq }) => seq)).toEqual([6, 7]);
+    expect(
+      frames
+        .map(decodeMessage)
+        .filter((message) => message.type === MessageType.SealedSnapshot)
+        .map(({ baseSeq }) => baseSeq),
+    ).toEqual([1, 3, 5]);
+  });
+
+  it('backs off after a stale snapshot even when the next diff still calls for compaction', async () => {
+    const { client, log, frames } = setup();
+    vi.spyOn(log, 'putSealedSnapshot').mockResolvedValue(false);
+    const a = client({ encryption: await cipherFor(), compactAfterUpdates: 1 });
+    await a.provider.whenSynced();
+    a.text.insert(0, 'edit');
+    const sent = () => frames.map(decodeMessage);
+    await waitFor(() => sent().filter(({ type }) => type === MessageType.SealedDiff).length >= 2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sent().filter(({ type }) => type === MessageType.SealedSnapshot)).toHaveLength(1);
+  });
+
   it('keeps its place across reconnects and relay restarts', async () => {
     const { client, restart } = setup();
     const secret = generateSecret();
@@ -219,7 +265,7 @@ describe('end-to-end encrypted rooms', () => {
     await plain.provider.whenSynced();
     const sealed = client({ encryption: await cipherFor() });
     await waitFor(() => sealed.locks.length > 0);
-    expect(sealed.locks).toEqual(['key-rejected']);
+    expect(sealed.locks).toEqual(['plain-room']);
     expect(plain.provider.locked).toBeUndefined();
   });
 
@@ -298,6 +344,31 @@ describe('end-to-end encrypted rooms', () => {
     expect(b.text.toString()).toBe('once');
   });
 
+  it('applies distinct sealed updates when decoded metadata repeats', async () => {
+    const { client } = setup();
+    const secret = generateSecret();
+    const receivingCipher = await cipherFor(secret);
+    const openUpdate = receivingCipher.openUpdate.bind(receivingCipher);
+    vi.spyOn(receivingCipher, 'openUpdate').mockImplementation(async (epoch, envelope) => ({
+      ...(await openUpdate(epoch, envelope)),
+      sender: 'test-session',
+      counter: 1,
+    }));
+
+    const writer = client({ encryption: await cipherFor(secret) });
+    const live = client({ encryption: receivingCipher });
+    await Promise.all([writer.provider.whenSynced(), live.provider.whenSynced()]);
+    for (const word of ['first', ' second']) {
+      writer.text.insert(writer.text.length, word);
+      await writer.provider.whenSynced();
+    }
+    const late = client({ encryption: receivingCipher });
+    await late.provider.whenSynced();
+    await waitFor(() => live.text.toString() === 'first second');
+    expect(late.text.toString()).toBe('first second');
+    expect(live.provider.replaysDropped + late.provider.replaysDropped).toBe(0);
+  });
+
   it('confirms the rotation of a room that holds nothing yet', async () => {
     const { client } = setup();
     const a = client({ encryption: await cipherFor() });
@@ -308,6 +379,39 @@ describe('end-to-end encrypted rooms', () => {
     await a.provider.whenSynced();
     expect(a.provider.keyEpoch).toBe(1);
   });
+
+  it.each(['destroy', 'disconnect', 'lock', 'timeout'] as const)(
+    'ends a rotation waiting for sync on %s',
+    async (ending) => {
+      const { client, frames } = setup();
+      const cipher = await cipherFor();
+      const next = await cipherFor();
+      if (ending === 'lock') {
+        const other = client({ encryption: next });
+        await other.provider.whenSynced();
+      }
+      const a = client(
+        ending === 'lock'
+          ? { encryption: cipher }
+          : {
+              encryption: cipher,
+              token: () => new Promise<string>(() => undefined),
+              ackTimeoutMs: ending === 'timeout' ? 30 : 2_000,
+            },
+      );
+      const rotating = a.provider.rotateKey(next);
+      const result = expect(rotating).rejects;
+      const rejected =
+        ending === 'timeout'
+          ? result.toThrow('the key rotation timed out')
+          : result.toBeInstanceOf(RotationRefusedError);
+      if (ending === 'destroy') await a.provider.destroyAsync();
+      else if (ending === 'disconnect') a.provider.disconnect();
+      else if (ending === 'lock') await waitFor(() => a.provider.locked === 'key-rejected');
+      await rejected;
+      expect(frames.map(decodeMessage).some(({ type }) => type === MessageType.Rotate)).toBe(false);
+    },
+  );
 
   it('reports an unknown outcome when the answer to a committed rotation is lost', async () => {
     const { client, log } = setup();
@@ -384,6 +488,7 @@ describe('end-to-end encrypted rooms', () => {
       ref: 1,
       uptoSeq: lastSeq,
       baseSeq: 0,
+      baseDigest: new Uint8Array(),
       snapshot: await cipher.sealSnapshot(0, lastSeq, Y.encodeStateAsUpdate(new Y.Doc())),
     });
     await waitForAsync(async () => (await log.latestSnapshot(DOC))?.uptoSeq === lastSeq);
@@ -564,14 +669,23 @@ describe('RoomHost with encrypted rooms', () => {
       }
       await waitFor(() => acks().length === before + count);
     };
-    const snapshot = async (ref: number, uptoSeq: number, baseSeq: number, bytes = 2) =>
+    const snapshot = async (
+      ref: number,
+      uptoSeq: number,
+      baseSeq: number,
+      bytes = 2,
+      digest?: Uint8Array,
+    ) => {
+      const base = await log.snapshotAt(DOC, baseSeq);
       p.send({
         type: MessageType.SealedSnapshot,
         ref,
         uptoSeq,
         baseSeq,
+        baseDigest: digest ?? (base ? await sha256(base.bytes) : new Uint8Array()),
         snapshot: await cipher.sealSnapshot(0, uptoSeq, new Uint8Array(bytes)),
       });
+    };
     const answer = async (ref: number) => {
       await waitFor(() => acks().some((ack) => ack.ref === ref));
       const ack = acks().find((candidate) => candidate.ref === ref)!;
@@ -619,6 +733,24 @@ describe('RoomHost with encrypted rooms', () => {
     expect(log.size(DOC)).toBe(0);
     expect(await log.roomKey(DOC)).toMatchObject({ epoch: 1, baseSeq: 3 });
     expect(readKind((await log.latestSnapshot(DOC))!.bytes)).toBe(SealedKind.Snapshot);
+  });
+
+  it('requires the digest of the exact checkpoint before promoting it to the recovery base', async () => {
+    const { log, append, snapshot, answer } = await sealedRoom();
+    await append(3);
+    await snapshot(1, 2, 0);
+    expect((await answer(1)).status).toBe(AckStatus.Stored);
+    const stored = (await log.snapshotAt(DOC, 2))!;
+    const otherDigest = await sha256(Uint8Array.of(42));
+    await snapshot(2, 3, 2, 2, otherDigest);
+    expect((await answer(2)).status).toBe(AckStatus.Stale);
+    expect((await log.roomKey(DOC))?.baseSeq).toBe(0);
+    expect(log.size(DOC)).toBe(3);
+
+    await snapshot(3, 3, 2, 2, await sha256(stored.bytes));
+    expect((await answer(3)).status).toBe(AckStatus.Stored);
+    expect((await log.snapshotAt(DOC, 2))?.bytes).toEqual(stored.bytes);
+    expect(log.size(DOC)).toBe(1);
   });
 
   it('confirms the rotation of an empty room explicitly, with sequence number 0', async () => {

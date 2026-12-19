@@ -74,6 +74,7 @@ function randomMessage(random: () => number): Message {
         lastSeq: randomUint(random),
         sinceSnapshot: randomUint(random),
         snapshotSeq: randomUint(random),
+        baseDigest: Uint8Array.from({ length: 32 }, () => Math.floor(random() * 256)),
         snapshot: randomBytes(random, 256),
         checkSeq: randomUint(random),
         check: randomBytes(random, 256),
@@ -96,6 +97,7 @@ function randomMessage(random: () => number): Message {
         ref: randomUint(random),
         uptoSeq: randomUint(random),
         baseSeq: randomUint(random),
+        baseDigest: Uint8Array.from({ length: 32 }, () => Math.floor(random() * 256)),
         snapshot: randomBytes(random, 256),
       };
     case 11:
@@ -140,6 +142,7 @@ describe('protocol codec', () => {
         lastSeq: 9,
         sinceSnapshot: 2,
         snapshotSeq: 7,
+        baseDigest: new Uint8Array(32).fill(1),
         snapshot: Uint8Array.of(1, 2, 3),
         checkSeq: 8,
         check: Uint8Array.of(7),
@@ -155,6 +158,7 @@ describe('protocol codec', () => {
         ref: 4,
         uptoSeq: 9,
         baseSeq: 2,
+        baseDigest: new Uint8Array(32).fill(2),
         snapshot: Uint8Array.of(1),
       },
       {
@@ -242,10 +246,34 @@ describe('protocol codec', () => {
   });
 
   it('refuses a SealedDiff whose entry count the frame cannot hold', () => {
-    // version, type, epoch, lastSeq, since, snapshotSeq, empty snapshot, checkSeq, empty check,
-    // count 100.
-    const frame = Uint8Array.of(PROTOCOL_VERSION, MessageType.SealedDiff, 0, 0, 0, 0, 0, 0, 0, 100);
+    // Version, type, epoch, lastSeq, since, snapshotSeq, empty digest, empty snapshot,
+    // checkSeq, empty check, count 100.
+    const frame = Uint8Array.of(
+      PROTOCOL_VERSION,
+      MessageType.SealedDiff,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      100,
+    );
     expect(() => decodeMessage(frame)).toThrow(ProtocolError);
+  });
+
+  it('refuses a checkpoint digest with an invalid length', () => {
+    const snapshot = encodeMessage({
+      type: MessageType.SealedSnapshot,
+      ref: 1,
+      uptoSeq: 2,
+      baseSeq: 1,
+      baseDigest: Uint8Array.of(1),
+      snapshot: Uint8Array.of(2),
+    });
+    expect(() => decodeMessage(snapshot)).toThrow('invalid base digest');
   });
 
   it('refuses an unknown ack status and a flag other than 0 or 1', () => {
@@ -258,6 +286,7 @@ describe('protocol codec', () => {
       lastSeq: 0,
       sinceSnapshot: 0,
       snapshotSeq: 0,
+      baseDigest: new Uint8Array(),
       snapshot: new Uint8Array(),
       checkSeq: 0,
       check: new Uint8Array(),
