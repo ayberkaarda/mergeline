@@ -23,18 +23,16 @@ export function rangeText(client: number, clock: number, length: number, label: 
 
 /** Control characters shown as escapes, so every unit of content stays visible. */
 export function printable(text: string): string {
-  return text.replace(/[\u0000-\u001f\u007f]/g, (char) => {
-    switch (char) {
-      case '\n':
-        return '\\n';
-      case '\t':
-        return '\\t';
-      case '\r':
-        return '\\r';
-      default:
-        return `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`;
-    }
-  });
+  let out = '';
+  for (const char of text) {
+    const code = char.charCodeAt(0);
+    if (code >= 0x20 && code !== 0x7f) out += char;
+    else if (char === '\n') out += '\\n';
+    else if (char === '\t') out += '\\t';
+    else if (char === '\r') out += '\\r';
+    else out += `\\u${code.toString(16).padStart(4, '0')}`;
+  }
+  return out;
 }
 
 /** Shortens long content for a table cell or chip, keeping the start. */
