@@ -21,6 +21,13 @@ export const SECRET_BYTES = 32;
 export const NONCE_BYTES = 12;
 export const TAG_BYTES = 16;
 export const PROOF_BYTES = 32;
+/**
+ * Envelopes one {@link DocumentCipher} seals at most. Random 96-bit nonces keep the chance of a
+ * repeat below 2^-32 only up to 2^32 encryptions under one key (NIST SP 800-38D, section 8.3);
+ * this bounds what one session contributes. The aggregate over every client of a key epoch is
+ * bounded by rotating the key (see ADR 0005).
+ */
+export const MAX_SEALS_PER_KEY = 2 ** 32;
 /** Bytes of an envelope around an empty plaintext with a one-byte epoch. */
 export const MIN_ENVELOPE_BYTES = 3 + NONCE_BYTES + TAG_BYTES;
 
@@ -179,6 +186,8 @@ interface AwarenessEntryText {
  */
 export class DocumentCipher {
   readonly #key: CryptoKey;
+  readonly #maxSeals: number;
+  #seals = 0;
 
   private constructor(
     readonly docId: string,
@@ -189,11 +198,22 @@ export class DocumentCipher {
     /** 48 bits as three groups of four hex digits, e.g. `3A9F 61C2 0B7E`. */
     readonly fingerprint: string,
     key: CryptoKey,
+    maxSeals: number,
   ) {
     this.#key = key;
+    this.#maxSeals = maxSeals;
   }
 
-  static async create(docId: string, secret: Uint8Array): Promise<DocumentCipher> {
+  /** Envelopes sealed with this instance so far. */
+  get seals(): number {
+    return this.#seals;
+  }
+
+  static async create(
+    docId: string,
+    secret: Uint8Array,
+    options: { maxSeals?: number } = {},
+  ): Promise<DocumentCipher> {
     if (secret.length !== SECRET_BYTES) throw new RangeError('a document secret is 32 bytes');
     const api = subtle();
     const base = await api.importKey('raw', secret as Uint8Array<ArrayBuffer>, 'HKDF', false, [
@@ -217,11 +237,22 @@ export class DocumentCipher {
     const print = new Uint8Array(await api.deriveBits(params(INFO.fingerprint), base, 48));
     const digits = [...print].map((byte) => byte.toString(16).padStart(2, '0')).join('');
     const fingerprint = digits.toUpperCase().match(/.{4}/g)!.join(' ');
-    return new DocumentCipher(docId, proof, await proofVerifier(proof), fingerprint, key);
+    return new DocumentCipher(
+      docId,
+      proof,
+      await proofVerifier(proof),
+      fingerprint,
+      key,
+      options.maxSeals ?? MAX_SEALS_PER_KEY,
+    );
   }
 
   /** Encrypts `plaintext` into an envelope bound to this document and `context`. */
   async seal(context: SealContext, plaintext: Uint8Array): Promise<Uint8Array> {
+    if (this.#seals >= this.#maxSeals) {
+      throw new RangeError('this key has sealed its limit of envelopes: rotate the key');
+    }
+    this.#seals++;
     const nonce = randomBytes(NONCE_BYTES);
     const sealed = new Uint8Array(
       await subtle().encrypt(

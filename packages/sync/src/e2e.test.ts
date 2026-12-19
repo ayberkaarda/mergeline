@@ -66,7 +66,17 @@ describe('envelopes', () => {
     expect(header.nonce).toHaveLength(NONCE_BYTES);
   });
 
-  it('never reuses a nonce and never carries the plaintext', async () => {
+  it('stops sealing once a key reaches its usage limit', async () => {
+    const cipher = await DocumentCipher.create('doc', generateSecret(), { maxSeals: 3 });
+    for (let i = 0; i < 3; i++) await cipher.seal(update, text('x'));
+    expect(cipher.seals).toBe(3);
+    await expect(cipher.seal(update, text('x'))).rejects.toThrow(/rotate the key/);
+    // Opening is not limited: the document stays readable.
+    const reader = await DocumentCipher.create('doc', generateSecret());
+    expect(reader.seals).toBe(0);
+  });
+
+  it('never reuses a nonce in a sample and never carries the plaintext', async () => {
     const cipher = await DocumentCipher.create('doc', generateSecret());
     const nonces = new Set<string>();
     for (let i = 0; i < 500; i++) {
