@@ -27,59 +27,102 @@ export const DEFAULT_META_DATABASE = 'mergeline';
 const META_VERSION = 1;
 const DOCUMENTS = 'documents';
 
-/** Creates, lists, renames and deletes documents. Metadata lives in IndexedDB. */
+/** Stored record; `deletedAt` marks a deletion whose content cleanup has not finished yet. */
+type StoredMeta = DocumentMeta & { readonly deletedAt?: number };
+
+type ChannelMessage =
+  { readonly type: 'changed' } | { readonly type: 'deleted'; readonly id: string };
+
+function toMeta({ id, title, createdAt, updatedAt }: StoredMeta): DocumentMeta {
+  return { id, title, createdAt, updatedAt };
+}
+
+/**
+ * Creates, lists, renames and deletes documents. Metadata lives in IndexedDB.
+ *
+ * Deleting first writes a tombstone, then removes the content and finally the tombstone, so a
+ * crash or a failed removal is retried by {@link purgeDeleted} the next time the store opens.
+ * Changes are announced to other tabs over a `BroadcastChannel`.
+ */
 export class DocumentStore {
   readonly engine: DocumentEngine;
   readonly #db: IDBDatabase;
   readonly #now: () => number;
   readonly #createId: () => string;
   readonly #listeners = new Set<() => void>();
+  readonly #deletedListeners = new Set<(id: string) => void>();
+  readonly #channel: BroadcastChannel | null;
 
-  private constructor(db: IDBDatabase, options: DocumentStoreOptions) {
+  private constructor(db: IDBDatabase, name: string, options: DocumentStoreOptions) {
     this.#db = db;
     this.engine = options.engine;
     this.#now = options.now ?? Date.now;
     this.#createId = options.createId ?? createDocumentId;
+    this.#channel =
+      typeof BroadcastChannel === 'function' ? new BroadcastChannel(`${name}:documents`) : null;
+    if (this.#channel) this.#channel.onmessage = (event) => this.#receive(event.data);
   }
 
   static async open(options: DocumentStoreOptions): Promise<DocumentStore> {
     const factory = options.factory ?? globalThis.indexedDB;
     if (!factory) throw new Error('IndexedDB is not available in this browser');
-    const db = await openDatabase(
-      factory,
-      options.databaseName ?? DEFAULT_META_DATABASE,
-      META_VERSION,
-      (database) => {
-        if (!database.objectStoreNames.contains(DOCUMENTS)) {
-          database.createObjectStore(DOCUMENTS, { keyPath: 'id' });
-        }
-      },
-    );
-    return new DocumentStore(db, options);
+    const name = options.databaseName ?? DEFAULT_META_DATABASE;
+    const db = await openDatabase(factory, name, META_VERSION, (database) => {
+      if (!database.objectStoreNames.contains(DOCUMENTS)) {
+        database.createObjectStore(DOCUMENTS, { keyPath: 'id' });
+      }
+    });
+    const store = new DocumentStore(db, name, options);
+    // Finish deletions interrupted earlier; failures stay tombstoned for the next start.
+    void store.purgeDeleted();
+    return store;
   }
 
   /** All documents, most recently updated first. */
   async list(): Promise<DocumentMeta[]> {
-    const tx = this.#db.transaction(DOCUMENTS, 'readonly');
-    const all = await requestToPromise<DocumentMeta[]>(tx.objectStore(DOCUMENTS).getAll());
-    return all.sort((a, b) => b.updatedAt - a.updatedAt || a.title.localeCompare(b.title));
+    const all = await this.#readAll();
+    return all
+      .filter((meta) => meta.deletedAt === undefined)
+      .map(toMeta)
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.title.localeCompare(b.title));
   }
 
   async get(id: string): Promise<DocumentMeta | undefined> {
     const tx = this.#db.transaction(DOCUMENTS, 'readonly');
-    return requestToPromise<DocumentMeta | undefined>(tx.objectStore(DOCUMENTS).get(id));
+    const meta = await requestToPromise<StoredMeta | undefined>(tx.objectStore(DOCUMENTS).get(id));
+    return meta && meta.deletedAt === undefined ? toMeta(meta) : undefined;
   }
 
   async create(title = ''): Promise<DocumentMeta> {
-    const now = this.#now();
-    const meta: DocumentMeta = {
-      id: this.#createId(),
-      title: normalizeTitle(title),
-      createdAt: now,
-      updatedAt: now,
-    };
+    const meta = this.#newMeta(this.#createId(), title);
     await this.#write((store) => store.add(meta));
     return meta;
+  }
+
+  /**
+   * Returns the document with this id, creating local metadata when the device does not know it
+   * yet (for example when opening a shared link). Rejects while a deletion is being cleaned up.
+   */
+  async ensure(id: string, title = ''): Promise<DocumentMeta> {
+    const tx = this.#db.transaction(DOCUMENTS, 'readwrite');
+    const store = tx.objectStore(DOCUMENTS);
+    const done = transactionDone(tx);
+    let result: StoredMeta | undefined;
+    let created = false;
+    const read = store.get(id) as IDBRequest<StoredMeta | undefined>;
+    read.onsuccess = () => {
+      result = read.result;
+      if (!result) {
+        result = this.#newMeta(id, title);
+        created = true;
+        store.add(result);
+      }
+    };
+    await done;
+    if (!result) throw new Error(`Cannot open document: ${id}`);
+    if (result.deletedAt !== undefined) throw new Error('This document is being deleted');
+    if (created) this.#changed();
+    return toMeta(result);
   }
 
   async rename(id: string, title: string): Promise<DocumentMeta> {
@@ -97,11 +140,23 @@ export class DocumentStore {
 
   /** Deletes the metadata and the stored content of a document. */
   async delete(id: string): Promise<void> {
-    await this.#write((store) => store.delete(id));
-    await this.engine.remove(id);
+    await this.#update(id, (meta) => ({ ...meta, deletedAt: this.#now() }), { silent: true });
+    this.#notifyDeleted(id);
+    this.#post({ type: 'deleted', id });
+    await this.#purge(id).catch(() => undefined);
   }
 
-  /** Subscribes to any change made through this store. Returns an unsubscribe function. */
+  /** Retries content cleanup for every tombstoned document. Resolves when all attempts ended. */
+  async purgeDeleted(): Promise<void> {
+    const all = await this.#readAll().catch(() => [] as StoredMeta[]);
+    await Promise.all(
+      all
+        .filter((meta) => meta.deletedAt !== undefined)
+        .map((meta) => this.#purge(meta.id).catch(() => undefined)),
+    );
+  }
+
+  /** Subscribes to any change, in this tab or another one. Returns an unsubscribe function. */
   subscribe(listener: () => void): () => void {
     this.#listeners.add(listener);
     return () => {
@@ -109,20 +164,51 @@ export class DocumentStore {
     };
   }
 
+  /** Called with the id of every document deleted in this tab or another one. */
+  onDeleted(listener: (id: string) => void): () => void {
+    this.#deletedListeners.add(listener);
+    return () => {
+      this.#deletedListeners.delete(listener);
+    };
+  }
+
   close(): void {
     this.#listeners.clear();
+    this.#deletedListeners.clear();
+    this.#channel?.close();
     this.#db.close();
   }
 
-  async #update(id: string, change: (meta: DocumentMeta) => DocumentMeta): Promise<DocumentMeta> {
+  #newMeta(id: string, title: string): StoredMeta {
+    const now = this.#now();
+    return { id, title: normalizeTitle(title), createdAt: now, updatedAt: now };
+  }
+
+  async #purge(id: string): Promise<void> {
+    await this.engine.remove(id);
+    const tx = this.#db.transaction(DOCUMENTS, 'readwrite');
+    tx.objectStore(DOCUMENTS).delete(id);
+    await transactionDone(tx);
+  }
+
+  async #readAll(): Promise<StoredMeta[]> {
+    const tx = this.#db.transaction(DOCUMENTS, 'readonly');
+    return requestToPromise<StoredMeta[]>(tx.objectStore(DOCUMENTS).getAll());
+  }
+
+  async #update(
+    id: string,
+    change: (meta: StoredMeta) => StoredMeta,
+    { silent = false } = {},
+  ): Promise<DocumentMeta> {
     const tx = this.#db.transaction(DOCUMENTS, 'readwrite');
     const store = tx.objectStore(DOCUMENTS);
     const done = transactionDone(tx);
-    let next: DocumentMeta | undefined;
+    let next: StoredMeta | undefined;
     // Read and write inside the request callback so the transaction cannot auto-commit between them.
-    const read = store.get(id) as IDBRequest<DocumentMeta | undefined>;
+    const read = store.get(id) as IDBRequest<StoredMeta | undefined>;
     read.onsuccess = () => {
-      if (!read.result) {
+      if (!read.result || read.result.deletedAt !== undefined) {
         tx.abort();
         return;
       }
@@ -136,15 +222,43 @@ export class DocumentStore {
       throw error;
     }
     if (!next) throw new Error(`Unknown document: ${id}`);
-    this.#emit();
-    return next;
+    if (!silent) this.#changed();
+    return toMeta(next);
   }
 
   async #write(operation: (store: IDBObjectStore) => void): Promise<void> {
     const tx = this.#db.transaction(DOCUMENTS, 'readwrite');
     operation(tx.objectStore(DOCUMENTS));
     await transactionDone(tx);
+    this.#changed();
+  }
+
+  #changed(): void {
     this.#emit();
+    this.#post({ type: 'changed' });
+  }
+
+  #notifyDeleted(id: string): void {
+    for (const listener of this.#deletedListeners) listener(id);
+    this.#emit();
+  }
+
+  #post(message: ChannelMessage): void {
+    try {
+      this.#channel?.postMessage(message);
+    } catch {
+      // Closed channel: other tabs refresh on their next read.
+    }
+  }
+
+  #receive(data: unknown): void {
+    if (typeof data !== 'object' || data === null) return;
+    const message = data as Partial<{ type: string; id: unknown }>;
+    if (message.type === 'deleted' && typeof message.id === 'string') {
+      this.#notifyDeleted(message.id);
+    } else if (message.type === 'changed') {
+      this.#emit();
+    }
   }
 
   #emit(): void {
