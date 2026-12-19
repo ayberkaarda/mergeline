@@ -52,9 +52,8 @@ per-session sender id and a counter inside the authenticated plaintext. So:
 
 - an envelope moved to another document, another kind or another key epoch fails to decrypt;
 - a tampered byte fails to decrypt;
-- an update replayed by the relay (same sender and counter) is dropped by the provider, within
-  one session (the set of seen pairs lives in memory; after a reload a replay is applied again,
-  which Yjs ignores because the update is already in the document); a presence state replayed
+- the provider uses the sealed update's SHA-256 digest to skip duplicate envelopes during its
+  lifetime. Yjs ignores updates it already holds after a reload. A presence state replayed
   under another client id or clock fails to decrypt, and one replayed unchanged is refused by the
   awareness clock.
 

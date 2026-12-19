@@ -148,8 +148,12 @@ export function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | undefined
 }
 
 /** SHA-256 of an access proof: what the relay stores and compares. */
-export async function proofVerifier(proof: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(await subtle().digest('SHA-256', proof as Uint8Array<ArrayBuffer>));
+export function proofVerifier(proof: Uint8Array): Promise<Uint8Array> {
+  return sha256(proof);
+}
+
+export async function sha256(bytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await subtle().digest('SHA-256', bytes as Uint8Array<ArrayBuffer>));
 }
 
 /** Compares two byte strings in time independent of where they differ. */

@@ -1,7 +1,7 @@
 import { Awareness, encodeAwarenessUpdate } from 'y-protocols/awareness';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
-import { DocumentCipher, generateSecret, SealedKind } from './e2e.js';
+import { DocumentCipher, generateSecret, SealedKind, sha256 } from './e2e.js';
 import { SimulatedLink, type LinkConditions } from './memory-transport.js';
 import {
   AckStatus,
@@ -296,6 +296,31 @@ describe('end-to-end encrypted rooms', () => {
     await waitFor(() => b.provider.replaysDropped === 1);
     expect(applied).toBe(0);
     expect(b.text.toString()).toBe('once');
+  });
+
+  it('applies distinct sealed updates when decoded metadata repeats', async () => {
+    const { client } = setup();
+    const secret = generateSecret();
+    const receivingCipher = await cipherFor(secret);
+    const openUpdate = receivingCipher.openUpdate.bind(receivingCipher);
+    vi.spyOn(receivingCipher, 'openUpdate').mockImplementation(async (epoch, envelope) => ({
+      ...(await openUpdate(epoch, envelope)),
+      sender: 'test-session',
+      counter: 1,
+    }));
+
+    const writer = client({ encryption: await cipherFor(secret) });
+    const live = client({ encryption: receivingCipher });
+    await Promise.all([writer.provider.whenSynced(), live.provider.whenSynced()]);
+    for (const word of ['first', ' second']) {
+      writer.text.insert(writer.text.length, word);
+      await writer.provider.whenSynced();
+    }
+    const late = client({ encryption: receivingCipher });
+    await late.provider.whenSynced();
+    await waitFor(() => live.text.toString() === 'first second');
+    expect(late.text.toString()).toBe('first second');
+    expect(live.provider.replaysDropped + late.provider.replaysDropped).toBe(0);
   });
 
   it('confirms the rotation of a room that holds nothing yet', async () => {

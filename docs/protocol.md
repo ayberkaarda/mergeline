@@ -267,7 +267,7 @@ with a fresh random nonce each. The additional authenticated data is
 `"mergeline-e2e" · envelope version · protocol version · docId · kind · epoch`, plus `uptoSeq` for
 snapshots and `clientId · clock` for presence states. An update's plaintext is
 `sender (bytes, 16 random bytes per session) · counter (uint) · Yjs update (bytes)`; a receiver
-drops a `sender:counter` pair it has already seen.
+drops an update only if it has already seen the same sealed envelope, identified by its SHA-256 digest.
 
 **Joining.** `SealedHello` replaces Hello. The first one for a document without any stored data
 claims it (epoch 0, the proof's hash as verifier); later ones must carry a matching proof, else

@@ -8,7 +8,7 @@ import {
 import * as Y from 'yjs';
 import { backoffDelay, type BackoffOptions } from './backoff.js';
 import { ChunkAssembler, encodeFrames } from './chunking.js';
-import { type DocumentCipher, newSenderId, readEnvelope } from './e2e.js';
+import { type DocumentCipher, newSenderId, readEnvelope, sha256, toBase64Url } from './e2e.js';
 import {
   AckStatus,
   decodeMessage,
@@ -231,11 +231,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #knownSeq = 0;
   #sinceSnapshot = 0;
   readonly #compactAfter: number;
-  /** `sender:counter` of every update applied or sent this session: replays are dropped. */
+  /** Digests of sealed update envelopes applied or sent by this provider. */
   #replays = new Set<string>();
   #replaysDropped = 0;
   readonly #sender = newSenderId();
-  #senderHex = '';
   #counter = 0;
   /** Messages of a sealed room are decrypted, and so handled, in order through this chain. */
   #inbound: Promise<void> = Promise.resolve();
@@ -286,7 +285,6 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#writer = options.writerId ?? randomId();
     this.#cipher = options.encryption;
     this.#compactAfter = options.compactAfterUpdates ?? 200;
-    this.#senderHex = [...this.#sender].map((b) => b.toString(16).padStart(2, '0')).join('');
 
     this.#work = this.ready = this.#loadQueue();
     doc.on('update', this.#onDocUpdate);
@@ -340,16 +338,14 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     return this.#cipher;
   }
 
-  /**
-   * Stored envelopes of an encrypted document that did not open (tampered, or sealed under
-   * another key). While any remain, sync progress stops below them: no snapshot or rotation is
-   * made that would replace them.
-   */
-  /** Encrypted updates refused as replays (same sender and counter as one already seen). */
+  /** Encrypted updates skipped because the same sealed envelope was already seen. */
   get replaysDropped(): number {
     return this.#replaysDropped;
   }
 
+  /**
+   * Stored envelopes that failed to open. Compaction and rotation wait for those gaps to close.
+   */
   get undecryptable(): number {
     return this.#failedSeqs.size + (this.#failedBase > 0 ? 1 : 0);
   }
@@ -807,7 +803,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
         const opened = await cipher.openUpdate(diff.epoch, entry.bytes);
         forRelay.push(opened.update);
         if (download.check && entry.seq <= download.check.seq) forHistory.push(opened.update);
-        if (this.#fresh(opened.sender, opened.counter)) forDoc.push(opened.update);
+        if (this.#fresh(toBase64Url(await sha256(entry.bytes)))) forDoc.push(opened.update);
         this.#markSeq(entry.seq);
       } catch {
         this.#reportLocal(`could not decrypt stored update ${entry.seq}`);
@@ -896,7 +892,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   async #applySealedUpdate(cipher: DocumentCipher, envelope: Uint8Array): Promise<boolean> {
     try {
       const opened = await cipher.openUpdate(this.#openEpoch(envelope), envelope);
-      if (this.#fresh(opened.sender, opened.counter)) {
+      if (this.#fresh(toBase64Url(await sha256(envelope)))) {
         Y.applyUpdate(this.doc, opened.update, this);
       }
       return true;
@@ -924,8 +920,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   }
 
   /** False for an update already applied or sent this session (a replay). */
-  #fresh(sender: string, counter: number): boolean {
-    const key = `${sender}:${counter}`;
+  #fresh(key: string): boolean {
     if (this.#replays.has(key)) {
       this.#replaysDropped++;
       return false;
@@ -1016,9 +1011,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     if (!this.#transport || this.#rotation) return;
     const generation = this.#generation;
     const counter = ++this.#counter;
-    this.#replays.add(`${this.#senderHex}:${counter}`);
     const envelope = await cipher.sealUpdate(this.#epoch, this.#sender, counter, update);
+    const digest = toBase64Url(await sha256(envelope));
     if (generation !== this.#generation || !this.#transport || this.#rotation) return;
+    this.#replays.add(digest);
     const ref = this.#nextRef++;
     this.#outstanding.set(ref, { keys: covered, sentAt: Date.now() });
     this.#send({ type: MessageType.Update, ref, update: envelope });
