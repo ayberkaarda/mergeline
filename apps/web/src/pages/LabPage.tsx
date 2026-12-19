@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { ClientPane } from '../lab/ClientPane';
+import { Inspector } from '../lab/Inspector';
 import { RelayLane, RelayStrip } from '../lab/RelayLane';
 import { SCENARIOS, scenarioById } from '../lab/scenarios';
 import { LabSession, type LabSnapshot } from '../lab/session';
@@ -56,6 +57,11 @@ function Lab({ session }: { session: LabSession }) {
           <div className={cx('sc-lab4 lab-grid', count === 3 && 'lab-grid--3')}>{panes}</div>
         </>
       )}
+      <Inspector
+        recorder={session.inspector}
+        slots={snapshot.replicas.map((replica) => replica.replica.slot).join('')}
+        compact={compact}
+      />
     </main>
   );
 }
