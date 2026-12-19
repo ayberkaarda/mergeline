@@ -65,6 +65,10 @@ function titleOf(history: History): string {
   return history.room || 'Recording';
 }
 
+/** `62 ms`, or `19.9 s` from a second on. */
+const formatDelay = (ms: number) =>
+  ms < 1000 ? `${Math.max(0, Math.round(ms))} ms` : `${(ms / 1000).toFixed(1)} s`;
+
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
 /** `left` of an element placed at `fraction` of the lane tracks, inside `.sc-lanes`. */
@@ -503,7 +507,7 @@ function OpCard({
       ? 'Never reached the relay.'
       : current.offline
         ? `Made offline; reached the others at ${formatTime(current.reachedAt)}.`
-        : `Reached the relay after ${Math.max(0, Math.round(current.reachedAt - current.end))} ms.`;
+        : `Reached the relay after ${formatDelay(current.reachedAt - current.end)}.`;
   return (
     <div className="sc-card tl-card" aria-live="polite">
       <span className="sc-card__label">
@@ -532,29 +536,37 @@ function OpCard({
   );
 }
 
-/** The note under the legend: what the hatch and the dashed line mean in this run. */
+/** The note under the legend: what the hatches and the dashed lines mean in this run. */
 function explain(
   timeline: Timeline,
   nameOf: (client: number) => string,
   clients: ReadonlyMap<number, HistoryClient>,
 ): string {
-  const [span] = timeline.spans;
-  if (!span) {
+  const { spans, syncs } = timeline;
+  if (spans.length === 0) {
     return 'No client went offline in this run: every edit went to the relay as it was made.';
   }
-  const client = [...clients.values()].find((candidate) => candidate.slot === span.slot);
-  const who = client ? nameOf(client.clientId) : `Client ${span.slot.toUpperCase()}`;
-  const edited = timeline.ops.some((op) => op.offline && op.slot === span.slot);
-  const until = span.open ? 'the end of the recording' : formatTime(span.to);
-  const more =
-    timeline.spans.length > 1 ? ` (${plural(timeline.spans.length - 1, 'more span')})` : '';
-  const line =
-    timeline.syncs.length > 0
-      ? ' The dashed line marks the sync that delivered those edits to the others.'
-      : '';
-  return `Hatched span${more}: ${who} was offline from ${formatTime(span.from)} to ${until}${
-    edited ? ' and kept editing' : ''
-  }.${line}`;
+  const who = (slot: string) => {
+    const client = [...clients.values()].find((candidate) => candidate.slot === slot);
+    return client ? nameOf(client.clientId) : `Client ${slot.toUpperCase()}`;
+  };
+  const shown = spans.slice(0, 3).map((span, index) => {
+    const until = span.open ? 'the end' : formatTime(span.to);
+    const from = `from ${formatTime(span.from)} to ${until}`;
+    return index === 0 ? `${who(span.slot)} was offline ${from}` : `${who(span.slot)} ${from}`;
+  });
+  const rest = spans.length > 3 ? `, and ${plural(spans.length - 3, 'more span')}` : '';
+  const edited = timeline.ops.some((op) => op.offline);
+  const offline = `${spans.length === 1 ? 'Hatched span' : 'Hatched spans'}: ${shown.join(', ')}${rest}${
+    edited ? ', editing all the same' : ''
+  }.`;
+  const lines =
+    syncs.length === 0
+      ? ''
+      : syncs.length === 1
+        ? ' The dashed line marks the sync that delivered those edits to the others.'
+        : ' The dashed lines mark the syncs that delivered those edits to the others.';
+  return offline + lines;
 }
 
 /** Saves the replayed state as a new document of this browser. */
