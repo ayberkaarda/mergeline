@@ -10,6 +10,7 @@ import {
   type KeyRotationRecord,
   type RoomKeyRecord,
   resolvePageOptions,
+  type SealedCheckpointRecord,
   type ReadUpdatesOptions,
   type SnapshotRecord,
   type Storage,
@@ -198,13 +199,28 @@ export class PostgresStorage implements Storage {
     return row && { docId, uptoSeq: toNumber(row.upto_seq), bytes: new Uint8Array(row.bytes) };
   }
 
+  async snapshotAt(docId: string, uptoSeq: number): Promise<SnapshotRecord | undefined> {
+    const { rows } = await this.#pool.query<{ bytes: Buffer }>(
+      'SELECT bytes FROM snapshot WHERE doc_id = $1 AND upto_seq = $2',
+      [docId, uptoSeq],
+    );
+    const row = rows[0];
+    return row && { docId, uptoSeq, bytes: new Uint8Array(row.bytes) };
+  }
+
   async roomKey(docId: string): Promise<RoomKeyRecord | undefined> {
-    const { rows } = await this.#pool.query<{ epoch: string; verifier: Buffer }>(
-      'SELECT epoch, verifier FROM room_key WHERE doc_id = $1',
+    const { rows } = await this.#pool.query<{ epoch: string; verifier: Buffer; base_seq: string }>(
+      'SELECT epoch, verifier, base_seq FROM room_key WHERE doc_id = $1',
       [docId],
     );
     const row = rows[0];
-    return row && { epoch: toNumber(row.epoch), verifier: new Uint8Array(row.verifier) };
+    return (
+      row && {
+        epoch: toNumber(row.epoch),
+        verifier: new Uint8Array(row.verifier),
+        baseSeq: toNumber(row.base_seq),
+      }
+    );
   }
 
   async claimRoomKey(docId: string, verifier: Uint8Array): Promise<boolean> {
@@ -220,8 +236,14 @@ export class PostgresStorage implements Storage {
     if (this.#ownershipLost) return Promise.reject(this.#ownershipLost);
     return this.#withTransaction(async (client) => {
       const updated = await client.query(
-        'UPDATE room_key SET epoch = $1, verifier = $2 WHERE doc_id = $3 AND epoch = $4',
-        [rotation.epoch, Buffer.from(rotation.verifier), docId, rotation.fromEpoch],
+        'UPDATE room_key SET epoch = $1, verifier = $2, base_seq = $3 WHERE doc_id = $4 AND epoch = $5',
+        [
+          rotation.epoch,
+          Buffer.from(rotation.verifier),
+          rotation.uptoSeq,
+          docId,
+          rotation.fromEpoch,
+        ],
       );
       if (updated.rowCount !== 1) return false;
       await client.query(
@@ -237,6 +259,32 @@ export class PostgresStorage implements Storage {
       await client.query('DELETE FROM "update" WHERE doc_id = $1 AND seq <= $2', [
         docId,
         rotation.uptoSeq,
+      ]);
+      return true;
+    });
+  }
+
+  putSealedSnapshot(docId: string, checkpoint: SealedCheckpointRecord): Promise<boolean> {
+    if (this.#ownershipLost) return Promise.reject(this.#ownershipLost);
+    return this.#withTransaction(async (client) => {
+      const updated = await client.query(
+        'UPDATE room_key SET base_seq = $1 WHERE doc_id = $2 AND epoch = $3',
+        [checkpoint.baseSeq, docId, checkpoint.epoch],
+      );
+      if (updated.rowCount !== 1) return false;
+      await client.query(
+        `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES ($1, $2, $3)
+         ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
+        [docId, checkpoint.uptoSeq, Buffer.from(checkpoint.snapshot)],
+      );
+      // The base stays (with every update after it): no snapshot replaces history it covers.
+      await client.query(
+        'DELETE FROM snapshot WHERE doc_id = $1 AND upto_seq <> $2 AND upto_seq <> $3',
+        [docId, checkpoint.uptoSeq, checkpoint.baseSeq],
+      );
+      await client.query('DELETE FROM "update" WHERE doc_id = $1 AND seq <= $2', [
+        docId,
+        checkpoint.baseSeq,
       ]);
       return true;
     });
