@@ -19,9 +19,18 @@ const PORT = 4179;
 
 const urlFlag = process.argv.indexOf('--url');
 const externalUrl = urlFlag > -1 ? process.argv[urlFlag + 1] : undefined;
+if (urlFlag > -1 && !/^https?:\/\//.test(externalUrl ?? '')) {
+  console.error('--url needs an http(s) address');
+  process.exit(2);
+}
 const baseURL = externalUrl ?? `http://127.0.0.1:${PORT}`;
+const GROUPS = ['documents', 'lab', 'timeline'];
 const onlyFlag = process.argv.indexOf('--only');
 const only = onlyFlag > -1 ? process.argv[onlyFlag + 1] : undefined;
+if (onlyFlag > -1 && !GROUPS.includes(only)) {
+  console.error(`--only needs one of: ${GROUPS.join(', ')}`);
+  process.exit(2);
+}
 const wanted = (group) => only === undefined || only === group;
 
 const THEMES = ['dark', 'light'];
@@ -263,7 +272,9 @@ async function captureTimeline(browser) {
       const slider = page.getByRole('slider', { name: 'Playhead' });
       await slider.waitFor();
       // Part-way: B's offline edits are in, later typing is still to come.
-      const ops = Number(await slider.getAttribute('aria-valuemax'));
+      const ops = Number(
+        / of (\d+)/.exec((await slider.getAttribute('aria-valuetext')) ?? '')?.[1],
+      );
       await slider.focus();
       await page.keyboard.press('Home');
       for (let step = 0; step < Math.ceil(ops * 0.6); step++)
