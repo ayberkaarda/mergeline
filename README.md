@@ -273,14 +273,14 @@ Documents are not encrypted: the relay stores and can read every update.
 
 ## Project status
 
-| Phase | Scope                                                                                                                   | Status  |
-| ----- | ----------------------------------------------------------------------------------------------------------------------- | ------- |
-| P0    | Workspace, web app and relay skeletons, Docker Compose, CI                                                              | Done    |
-| P1    | Local-only editor: TipTap, IndexedDB persistence, document list, offline PWA                                            | Done    |
-| P2    | Sync protocol and relay: binary protocol, `SyncProvider`, rooms, update log and snapshots on SQLite or Postgres, tokens | Done    |
-| P3    | Lab page: several clients side by side with a simulated network                                                         | Done    |
-| P4    | Inspector: op log and CRDT internals                                                                                    | Planned |
-| P5    | Hardening and observability                                                                                             | Done    |
+| Phase | Scope                                                                                                                   | Status    |
+| ----- | ----------------------------------------------------------------------------------------------------------------------- | --------- |
+| P0    | Workspace, web app and relay skeletons, Docker Compose, CI                                                              | Done      |
+| P1    | Local-only editor: TipTap, IndexedDB persistence, document list, offline PWA                                            | Done      |
+| P2    | Sync protocol and relay: binary protocol, `SyncProvider`, rooms, update log and snapshots on SQLite or Postgres, tokens | Done      |
+| P3    | Lab page: several clients side by side with a simulated network                                                         | Done      |
+| P4    | Inspector: op log and CRDT internals                                                                                    | In review |
+| P5    | Hardening and observability                                                                                             | Done      |
 
 Optional modules ([Modules](#modules)):
 
@@ -313,7 +313,7 @@ mergeline/
 │   ├── sync/                Wire protocol, SyncProvider, RoomHost, chunking, outbound queues, backoff
 │   ├── crdt-wasm/           TypeScript wrapper of the WebAssembly CRDT and the benchmark harness
 │   ├── ot/                  OT operations, server, client, simulated network, scenarios, compareScenario
-│   └── inspector/           Operation id helpers for the planned inspector
+│   └── inspector/           Reads Yjs internals: decoded op log, item list with origins, ties, clocks
 ├── crates/
 │   ├── mergeline-crdt/      FugueMax text CRDT in Rust, with property and robustness tests
 │   └── mergeline-crdt-wasm/ wasm-bindgen bindings

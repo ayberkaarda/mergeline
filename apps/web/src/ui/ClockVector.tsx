@@ -4,6 +4,12 @@ export interface ClockEntry {
   readonly slot: ClientSlot;
   /** Replica letter shown in the chip; defaults to the slot letter. */
   readonly letter?: string | undefined;
+  /** Spoken name of the client, e.g. its id when it has left; defaults to the letter. */
+  readonly name?: string | undefined;
+  /** A client that is known but no longer present: the chip is drawn as an outline. */
+  readonly outline?: boolean | undefined;
+  /** Distinguishes entries that share a slot; defaults to the slot. */
+  readonly id?: string | undefined;
   /** Highest clock this replica has seen from that client. */
   readonly clock: number;
   /** How many operations it is missing compared with the most advanced replica. */
@@ -20,7 +26,7 @@ export function ClockVector({
 }) {
   const spoken = entries
     .map((entry) => {
-      const who = (entry.letter ?? entry.slot).toUpperCase();
+      const who = entry.name ?? (entry.letter ?? entry.slot).toUpperCase();
       return entry.behind
         ? `${who} ${entry.clock}, ${entry.behind} behind`
         : `${who} ${entry.clock}`;
@@ -30,11 +36,11 @@ export function ClockVector({
     <span className="ml-clock" role="img" aria-label={`${label}: ${spoken}`}>
       {entries.map((entry) => (
         <span
-          key={entry.slot}
+          key={entry.id ?? entry.slot}
           className={entry.behind ? 'ml-clock__cell ml-clock__cell--behind' : 'ml-clock__cell'}
           data-behind={entry.behind ? entry.behind : undefined}
         >
-          <ClientChip slot={entry.slot} letter={entry.letter} />
+          <ClientChip slot={entry.slot} letter={entry.letter} outline={entry.outline} />
           {entry.clock}
           {entry.behind ? <em>−{entry.behind}</em> : null}
         </span>

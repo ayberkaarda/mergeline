@@ -68,6 +68,14 @@ const PATHS = {
   ),
   chevronRight: <path d="M6.5 4.5L10 8l-3.5 3.5" />,
   chevronDown: <path d="M4.5 6.5L8 10l3.5-3.5" />,
+  chevronUp: <path d="M4.5 9.5L8 6l3.5 3.5" />,
+  inspect: (
+    <>
+      <path d="M2.5 4h11M2.5 8h5M2.5 12h4" />
+      <circle cx="11" cy="10.5" r="2.25" />
+      <path d="M12.6 12.1l1.9 1.9" />
+    </>
+  ),
   database: (
     <>
       <ellipse cx="8" cy="4" rx="4.5" ry="1.8" />

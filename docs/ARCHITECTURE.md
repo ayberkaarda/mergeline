@@ -39,7 +39,7 @@ flowchart LR
 | `apps/relay`         | Node 22 + `ws` relay: rooms, update log, compaction                  |
 | `packages/editor`    | Editor binding (TipTap on top of the CRDT document)                  |
 | `packages/sync`      | Custom sync provider: state-vector handshake, delta queue, reconnect |
-| `packages/inspector` | Reads CRDT internals and renders the op log and item origins         |
+| `packages/inspector` | Reads CRDT internals: decoded op log, item list with origins, ties   |
 | `deploy/`            | Docker Compose stack: Postgres, relay, web (nginx)                   |
 
 ## Critical path: offline edits on two clients, then reconnect
@@ -96,6 +96,38 @@ the room-token check; the lab page can run the same `RoomHost` in memory behind 
 Decisions are recorded in [ADR 0001](adr/0001-crdt-over-ot.md) (CRDT over OT) and
 [ADR 0002](adr/0002-custom-sync-provider.md) (custom provider). The relay must run as a single
 instance per database ([ADR 0003](adr/0003-single-relay-instance.md)).
+
+## Inspector
+
+The lab's Inspector shows one party's state at a time: a client or the relay.
+
+- **Recording.** `InspectorRecorder` (`apps/web/src/lab/inspector`) listens to each client
+  document's `update` event and tells local edits from remote ones by the transaction origin (the
+  sync provider applies remote updates). The relay's state comes from a mirror: the lab gives the
+  in-page `RoomHost` an update log that also applies every appended update to its own document,
+  and the relay appends right before it applies, so the mirror equals the relay's committed
+  state. Client updates are decoded into rows (`packages/inspector`); relay rows are read from
+  the mirror's transaction (`afterTransaction`, before deleted content is collected), so they list
+  only what each update changed. Rows are kept in a ring buffer of 500 per party with content
+  previews capped at 160 characters. A reset bumps a generation that stale relay logs check.
+- **On relay or queued.** A client's own row is `on relay` once the relay's state vector
+  (insertions) or delete set (deletions) covers it. This is presence in the relay's state, not a
+  protocol acknowledgement.
+- **Who deleted.** Yjs delete sets do not name the deleter, and a reconnecting client resends
+  its whole delete set. A row says who deleted only for a client's own deletions; at the relay
+  it names the sender and leaves the deleter unknown.
+- **Tombstones.** Lab clients run with garbage collection off, so deleted items keep their
+  content and the Items tab can show it; the relay collects deleted content as in production.
+- **Decisive item.** Yjs integrates an item between its left and right origin and, among
+  competing items with the same left origin, puts the lower client id to the left. Two items with
+  the same parent and the same two origins from different clients were made without seeing each
+  other, so that comparison alone ordered them. The detector reports only this case, among the
+  text items the Items tab shows. Origins belong to a run's first unit, so only the first units
+  are claimed to be concurrent.
+- **Cost.** The dock subscribes only while expanded and redraws once per animation frame.
+  Derived state is cached per document until that party's revision changes; the item walk runs
+  only for the tabs that show it. Recording continues while collapsed, since rows cannot be
+  rebuilt afterwards.
 
 ## Client documents and persistence
 

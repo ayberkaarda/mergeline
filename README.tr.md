@@ -279,7 +279,7 @@ Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
 | P1  | Yalnızca yerel editör: TipTap, IndexedDB kalıcılığı, belge listesi, çevrimdışı PWA                                                               | Tamamlandı |
 | P2  | Senkronizasyon protokolü ve relay: ikili protokol, `SyncProvider`, odalar, SQLite veya Postgres'te güncelleme günlüğü ve snapshot'lar, token'lar | Tamamlandı |
 | P3  | Lab sayfası: simüle bir ağ üzerinde yan yana birkaç istemci                                                                                      | Tamamlandı |
-| P4  | Inspector: op log ve CRDT iç yapısı                                                                                                              | Planlandı  |
+| P4  | Inspector: op log ve CRDT iç yapısı                                                                                                              | İncelemede |
 | P5  | Sağlamlaştırma ve gözlemlenebilirlik                                                                                                             | Tamamlandı |
 
 İsteğe bağlı modüller ([Modüller](#modüller)):
@@ -313,7 +313,7 @@ mergeline/
 │   ├── sync/                Kablo protokolü, SyncProvider, RoomHost, parçalama, giden kuyruklar, backoff
 │   ├── crdt-wasm/           WebAssembly CRDT'nin TypeScript sarmalayıcısı ve benchmark düzeneği
 │   ├── ot/                  OT işlemleri, sunucu, istemci, simüle ağ, senaryolar, compareScenario
-│   └── inspector/           Planlanan inspector için işlem id yardımcıları
+│   └── inspector/           Yjs iç yapısını okur: çözümlenmiş op log, origin'li öğe listesi, eşzamanlı ekleme çiftleri, saatler
 ├── crates/
 │   ├── mergeline-crdt/      Rust'ta FugueMax metin CRDT'si, property ve sağlamlık testleriyle
 │   └── mergeline-crdt-wasm/ wasm-bindgen bağlamaları

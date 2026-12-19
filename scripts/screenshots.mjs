@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Captures README screenshots of the web app (documents list and editor, desktop and phone, dark
-// and light; the lab with two clients diverged and converged and with four clients) into
-// docs/images/app. Runs headless Chromium against a production build.
+// and light; the lab with two clients diverged and converged and with four clients, and the
+// inspector dock) into docs/images/app. Runs headless Chromium against a production build.
 //
 //   node scripts/screenshots.mjs              build, serve on a free port, capture
 //   node scripts/screenshots.mjs --url URL    capture from a server that is already running
@@ -164,10 +164,11 @@ async function captureLab(browser) {
     await page.goto('/');
     await page.evaluate((value) => localStorage.setItem('mergeline:theme', value), theme);
     const verdict = (state) => page.locator(`.ml-converge[data-state="${state}"]`);
-    const shoot = async (name) => {
+    const inspector = page.getByRole('region', { name: 'Inspector' });
+    const shoot = async (name, target = page) => {
       await settle(page);
       const file = join(outDir, `${name}-${theme}.png`);
-      await page.screenshot({ path: file });
+      await target.screenshot({ path: file });
       files.push(file);
     };
 
@@ -181,9 +182,18 @@ async function captureLab(browser) {
       if (await verdict('diverged').isVisible()) break;
     }
     await shoot('lab-diverged');
+    // While A is cut off: B and the relay have B's edits, A does not.
+    await inspector.getByRole('tab', { name: /^Clocks/ }).click();
+    await shoot('inspector-clocks', inspector);
     await verdict('converged').waitFor({ timeout: 20_000 });
+    await page.getByRole('button', { name: 'Play scenario' }).waitFor({ timeout: 20_000 });
+    await inspector.getByRole('tab', { name: /^Items/ }).click();
+    await inspector.locator('.ml-item[data-decisive]').waitFor();
     await page.waitForTimeout(600);
     await shoot('lab-converged');
+    await shoot('inspector-items', inspector);
+    await inspector.getByRole('tab', { name: /^Op log/ }).click();
+    await shoot('inspector-log', inspector);
 
     await page.getByRole('combobox').selectOption('standup');
     await page.getByRole('region', { name: 'Client D' }).getByText('Offline').waitFor();

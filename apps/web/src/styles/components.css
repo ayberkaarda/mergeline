@@ -292,7 +292,8 @@
   color: var(--ink-1);
 }
 .ml-seg__opt[aria-pressed='true'],
-.ml-seg__opt[aria-selected='true'] {
+.ml-seg__opt[aria-selected='true'],
+.ml-seg__opt[aria-checked='true'] {
   background: var(--surface-3);
   color: var(--ink-1);
   box-shadow: inset 0 0 0 1px var(--line-2);
@@ -824,14 +825,14 @@
   color: var(--ink-3);
   text-decoration: line-through;
 }
+.ml-item--pending {
+  box-shadow: inset 0 0 0 1px var(--wait);
+}
+/* Decisive only adds the accent ring, so a deleted decisive item keeps its tombstone look. */
 .ml-item--decisive {
   box-shadow:
     inset 0 0 0 1px var(--accent),
     0 0 0 3px var(--accent-soft);
-  background: var(--surface-2);
-}
-.ml-item--pending {
-  box-shadow: inset 0 0 0 1px var(--wait);
 }
 .ml-origins {
   display: inline-flex;
