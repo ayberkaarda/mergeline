@@ -7,7 +7,7 @@
 //! cursor remembers the last chunk visited, which makes the typical editing
 //! pattern (many edits close to each other) cheap.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::update::{DeleteRange, InsertRun, StateVector, Update, normalize_deletes};
 use crate::{DecodeError, Id, ReplicaId};
@@ -265,17 +265,17 @@ impl Doc {
     /// are kept and applied once the dependencies arrive; parts already applied
     /// are ignored.
     pub fn apply_update(&mut self, update: &Update) {
+        let mut queued: HashSet<(Id, usize)> = self
+            .pending_inserts
+            .iter()
+            .map(|p| (p.id, p.content.len()))
+            .collect();
         for run in &update.inserts {
-            if run.content.is_empty() {
+            if run.content.is_empty() || queued.contains(&(run.id, run.content.len())) {
                 continue;
             }
-            let duplicate = self
-                .pending_inserts
-                .iter()
-                .any(|p| p.id == run.id && p.content.len() == run.content.len());
-            if !duplicate {
-                self.pending_inserts.push(run.clone());
-            }
+            queued.insert((run.id, run.content.len()));
+            self.pending_inserts.push(run.clone());
         }
         self.pending_deletes.extend(update.deletes.iter().copied());
         self.flush_pending();
@@ -560,13 +560,23 @@ impl Doc {
     /// corrected Yjs integration): scan the items between the left and right
     /// origins and place the new item among concurrent siblings so that runs
     /// typed by different replicas never interleave.
-    fn integrate(&mut self, agent: u32, left: u32, right: u32, unit: u16) -> u32 {
+    ///
+    /// `left_at` is the known position of `left`, if any. Returns the new item
+    /// and its position.
+    fn integrate(
+        &mut self,
+        agent: u32,
+        left: u32,
+        left_at: Option<(usize, usize)>,
+        right: u32,
+        unit: u16,
+    ) -> (u32, (usize, usize)) {
         let idx = self.push_item(agent, left, right, unit);
         let replica = self.agents[agent as usize];
         let (mut ord, mut i) = if left == NONE {
             (0, 0)
         } else {
-            let (o, j) = self.place(left);
+            let (o, j) = left_at.unwrap_or_else(|| self.place(left));
             (o, j + 1)
         };
         let mut dest = (ord, i);
@@ -604,8 +614,8 @@ impl Doc {
             }
             i += 1;
         }
-        self.insert_at(dest.0, dest.1, idx);
-        idx
+        let at = self.insert_at(dest.0, dest.1, idx);
+        (idx, at)
     }
 
     /// Applies a run if its dependencies are present. Returns false when it has
@@ -644,8 +654,11 @@ impl Doc {
                 None => return false,
             },
         };
+        let mut left_at = None;
         for &unit in &run.content[skip..] {
-            left = self.integrate(agent, left, right, unit);
+            let (idx, at) = self.integrate(agent, left, left_at, right, unit);
+            left = idx;
+            left_at = Some(at);
         }
         true
     }
