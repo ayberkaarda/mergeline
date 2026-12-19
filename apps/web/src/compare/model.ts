@@ -23,7 +23,10 @@ export const RANDOM = 'random';
 export type Choice =
   { readonly id: string } | { readonly id: typeof RANDOM; readonly seed: number };
 
-/** Short names for the picker; the scenario's own title is its accessible name. */
+/**
+ * Short names for the picker. The accessible name starts with the same words and adds the
+ * scenario's title, so "Same spot" can be spoken to select it and still says what it runs.
+ */
 const SHORT: Record<string, string> = {
   'concurrent-insert': 'Same spot',
   'insert-delete-overlap': 'Insert in delete',
@@ -38,9 +41,13 @@ export interface PickerOption {
   readonly name: string;
 }
 
+function option(value: string, label: string, title: string): PickerOption {
+  return { value, label, name: label === title ? label : `${label}: ${title}` };
+}
+
 export const PICKER_OPTIONS: readonly PickerOption[] = [
-  ...scenarios.map((s) => ({ value: s.id, label: SHORT[s.id] ?? s.title, name: s.title })),
-  { value: RANDOM, label: 'Random', name: 'Random scenario from a seed' },
+  ...scenarios.map((s) => option(s.id, SHORT[s.id] ?? s.title, s.title)),
+  option(RANDOM, 'Random', 'scenario from a seed'),
 ];
 
 export const DEFAULT_SEED = 42;

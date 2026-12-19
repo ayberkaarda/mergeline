@@ -94,7 +94,7 @@ test('the picker is a radio group driven by the keyboard', async ({ page }) => {
   // One tab stop: only the checked option is in the tab order.
   await expect(first).toHaveAttribute('tabindex', '-1');
   await page.keyboard.press('End');
-  const random = picker(page).getByRole('radio', { name: 'Random scenario from a seed' });
+  const random = picker(page).getByRole('radio', { name: 'Random: scenario from a seed' });
   await expect(random).toBeFocused();
   await expect(seedField(page)).toHaveValue('42');
   await expectTable(page, compareScenario(randomScenario(42)));

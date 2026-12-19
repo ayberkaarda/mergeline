@@ -218,6 +218,12 @@ describe('scenario choice', () => {
     expect(PICKER_OPTIONS.map((o) => o.value)).toEqual([...scenarios.map((s) => s.id), RANDOM]);
   });
 
+  it('name each option by its visible label first', () => {
+    for (const option of PICKER_OPTIONS) expect(option.name.startsWith(option.label)).toBe(true);
+    expect(PICKER_OPTIONS[0]?.name).toBe('Same spot: Concurrent insert at the same position');
+    expect(PICKER_OPTIONS.at(-1)?.name).toBe('Random: scenario from a seed');
+  });
+
   it('round-trips through the query string', () => {
     for (const choice of [{ id: 'offline-burst' }, { id: RANDOM, seed: 99 }]) {
       expect(choiceFromSearch(searchOf(choice))).toEqual(choice);
