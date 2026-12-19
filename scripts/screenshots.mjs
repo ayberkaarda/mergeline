@@ -77,6 +77,8 @@ async function createDocument(page, title) {
   const field = page.getByRole('textbox', { name: 'Document title' });
   await field.fill(title);
   await field.press('Enter');
+  // The breadcrumb shows the stored title: leaving earlier could cut the write short.
+  await page.locator('.editor-page__crumb [aria-current="page"]', { hasText: title }).waitFor();
   await page.locator('.save-indicator', { hasText: /^Saved$/ }).waitFor();
 }
 
