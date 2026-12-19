@@ -1,5 +1,5 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import { createDocument, editorContent } from './helpers';
+import { createSharedDocument, editorContent } from './helpers';
 
 const syncStatus = (page: Page) => page.locator('.sync-status__state');
 const peers = (page: Page) => page.locator('.sync-status__peers');
@@ -50,7 +50,7 @@ test('collaborators see each other: names, carets, selections, renames and depar
 }) => {
   const alice = await profile(browser, 'Alice', 'a');
   const a = await alice.newPage();
-  const path = await createDocument(a);
+  const path = await createSharedDocument(a);
   await editorContent(a).click();
   await a.keyboard.type('Order the worktop before the fitters arrive.');
   await expect(syncStatus(a)).toHaveText('Synced');
@@ -112,7 +112,7 @@ test('a collaborator who goes offline disappears and returns when back online', 
 }) => {
   const alice = await profile(browser, 'Alice', 'a');
   const a = await alice.newPage();
-  const path = await createDocument(a);
+  const path = await createSharedDocument(a);
   await expect(syncStatus(a)).toHaveText('Synced');
   const bob = await profile(browser, 'Bob', 'b');
   const b = await join(bob, path);
