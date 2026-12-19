@@ -321,63 +321,47 @@ const down: Flag = { tone: 'fail', word: 'down' };
 
 /**
  * Numbered steps of one run. Every timeline event becomes a step, except that `queued` events
- * mark the edit they belong to and `send` events are listed under the step that caused them: the
- * latest step of the same actor at the same virtual time, or the next one if the frame went out
- * first. Frames with no such step become steps of their own.
+ * mark the edit they belong to and `send` events are listed under the step that caused them, as
+ * the engine recorded it (`cause`). Frames with no cause, such as the server's answer to Hello,
+ * become steps of their own.
  */
 export function buildSteps(result: RunResult): Step[] {
-  const drafts: Draft[] = [];
-  let time = Number.NaN;
-  const latest = new Map<string, Draft>();
-  const orphans = new Map<string, TimelineEvent[]>();
-  const queued = new Map<string, TimelineEvent>();
-
-  const closeGroup = () => {
-    for (const [actor, sends] of orphans) {
-      for (const send of sends) {
-        const line = messageLine(result.engine, send);
-        drafts.push({
-          t: send.t,
-          actor,
-          lead: `${actorName(result.engine, actor)} sends`,
-          text: '',
-          code: line.text,
-          flag: line.lost ? { tone: 'fail', word: send.status ?? 'lost' } : null,
-          messages: [],
-        });
-      }
-    }
-    latest.clear();
-    orphans.clear();
-    queued.clear();
-  };
-
+  const owned = new Map<number, TimelineEvent[]>();
   for (const event of result.timeline) {
-    if (event.t !== time) {
-      closeGroup();
-      time = event.t;
-    }
-    if (event.kind === 'queued') {
-      queued.set(event.actor, event);
-      continue;
-    }
+    if (event.cause === undefined) continue;
+    const list = owned.get(event.cause);
+    if (list) list.push(event);
+    else owned.set(event.cause, [event]);
+  }
+
+  const drafts: Draft[] = [];
+  for (const event of result.timeline) {
+    if (event.kind === 'queued') continue;
     if (event.kind === 'send') {
-      const anchor = latest.get(event.actor);
-      if (anchor) anchor.messages.push(messageLine(result.engine, event));
-      else orphans.set(event.actor, [...(orphans.get(event.actor) ?? []), event]);
+      if (event.cause !== undefined) continue;
+      const line = messageLine(result.engine, event);
+      drafts.push({
+        t: event.t,
+        actor: event.actor,
+        lead: `${actorName(result.engine, event.actor)} sends`,
+        text: '',
+        code: line.text,
+        flag: line.lost ? { tone: 'fail', word: event.status ?? 'lost' } : null,
+        messages: [],
+      });
       continue;
     }
-    const draft = describe(result, event, queued.get(event.actor));
-    queued.delete(event.actor);
-    const early = orphans.get(event.actor);
-    if (early) {
-      draft.messages.push(...early.map((e) => messageLine(result.engine, e)));
-      orphans.delete(event.actor);
+    const mine = owned.get(event.id) ?? [];
+    const draft = describe(
+      result,
+      event,
+      mine.find((e) => e.kind === 'queued'),
+    );
+    for (const send of mine) {
+      if (send.kind === 'send') draft.messages.push(messageLine(result.engine, send));
     }
     drafts.push(draft);
-    latest.set(event.actor, draft);
   }
-  closeGroup();
   return drafts.map((draft, i) => ({ ...draft, n: i + 1 }));
 }
 

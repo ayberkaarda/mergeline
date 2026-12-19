@@ -2,6 +2,7 @@ import {
   compareScenario,
   concurrentInsert,
   insertDeleteOverlap,
+  offlineBurst,
   operation,
   randomScenario,
   scenarios,
@@ -25,6 +26,7 @@ import {
 } from './model';
 
 const edit = (fields: Partial<TimelineEvent>): TimelineEvent => ({
+  id: 0,
   t: 0,
   engine: 'ot',
   actor: 'A',
@@ -84,6 +86,24 @@ describe('steps', () => {
     });
     expect(crdtSteps.find((s) => s.lead === "Relay stores B's update")?.code).toBe('store 28 B');
     expect(crdtSteps.some((s) => s.lead === 'A connects' && s.text === 'to the relay.')).toBe(true);
+  });
+
+  it('list each frame under the step that sent it', () => {
+    const steps = buildSteps(compareScenario(concurrentInsert).ot);
+    const at600 = steps.filter((s) => s.t === 600 && s.actor === 'B');
+    // B applies A's revision 1, then the ack for its own revision 2 releases its buffer.
+    expect(at600.map((s) => [s.lead, s.code, s.messages.map((m) => m.text)])).toEqual([
+      ["B applies A's op", 'T(ins(12,"o"), pending) = ins(12,"o") · r1', []],
+      ["B's op is confirmed", 'ack r2', ['submit → server 14 B']],
+    ]);
+    const transform = steps.find((s) => s.code.endsWith('→ r2'));
+    expect(transform?.messages.map((m) => m.text)).toEqual(['ack → B 4 B', 'broadcast → A 19 B']);
+  });
+
+  it('show frames nothing else explains as steps of their own', () => {
+    const steps = buildSteps(compareScenario(offlineBurst).ot);
+    const welcome = steps.find((s) => s.code.startsWith('welcome → C') && s.t > 2500);
+    expect(welcome).toMatchObject({ lead: 'Server sends', actor: 'server', messages: [] });
   });
 
   it('account for every event and every frame exactly once', () => {
