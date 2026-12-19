@@ -1,17 +1,39 @@
 import { CONTENT_FIELD } from '@mergeline/editor';
 import * as Y from 'yjs';
 
+/** Deleted ranges per client, sorted and merged, e.g. `4120:17+3`. */
+function canonicalDeletes(doc: Y.Doc): string {
+  const deletes = Y.createDeleteSetFromStructStore(doc.store);
+  return [...deletes.clients.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([client, items]) => {
+      const merged: { clock: number; len: number }[] = [];
+      for (const { clock, len } of [...items].sort((a, b) => a.clock - b.clock)) {
+        const last = merged.at(-1);
+        if (last && clock <= last.clock + last.len) {
+          last.len = Math.max(last.len, clock + len - last.clock);
+        } else {
+          merged.push({ clock, len });
+        }
+      }
+      return `${client}:${merged.map((range) => `${range.clock}+${range.len}`).join(' ')}`;
+    })
+    .join(',');
+}
+
 /**
- * Canonical text of a replica's state: its state vector (sorted by client) and its content as
- * XML. Two replicas that have integrated the same operations produce the same string, whatever
- * order the operations arrived in.
+ * Canonical text of a replica's state: its state vector and delete set (sorted by client) and
+ * its content as XML. Two replicas produce the same string exactly when they have integrated the
+ * same insertions and the same deletions, whatever order these arrived in. Visible text alone is
+ * not enough: two replicas that deleted different copies of a repeated character show the same
+ * text but merge into something else.
  */
 export function canonicalState(doc: Y.Doc): string {
   const vector = [...Y.decodeStateVector(Y.encodeStateVector(doc)).entries()]
     .sort(([a], [b]) => a - b)
     .map(([client, clock]) => `${client}:${clock}`)
     .join(',');
-  return `${vector}|${doc.getXmlFragment(CONTENT_FIELD).toJSON()}`;
+  return `${vector}|${canonicalDeletes(doc)}|${doc.getXmlFragment(CONTENT_FIELD).toJSON()}`;
 }
 
 /** 64-bit FNV-1a over UTF-8, as 16 hex digits. Small, synchronous and stable across runs. */
@@ -27,13 +49,16 @@ export function hash64(text: string): string {
   return hash.toString(16).padStart(16, '0');
 }
 
-/** Hash of a replica's state; equal hashes mean equal documents. */
+/** Short fingerprint of a replica's state, for display; equality compares the full state. */
 export const stateHash = (doc: Y.Doc): string => hash64(canonicalState(doc));
 
 /** What the convergence verdict needs to know about one replica. */
 export interface ReplicaState {
   /** Replica letter, e.g. `A`. */
   readonly letter: string;
+  /** {@link canonicalState} of the replica; compared for equality. */
+  readonly state: string;
+  /** {@link stateHash} of the replica; shown as evidence. */
   readonly hash: string;
   /** Whether its network cable is plugged in. */
   readonly connected: boolean;
@@ -52,32 +77,37 @@ export type Verdict =
     };
 
 /**
- * Converged when every replica has the same state and nothing is queued or travelling. While
- * connected replicas still have updates on their way the verdict is "syncing", with the count;
- * otherwise (a replica is cut off, or the network gave up for now) it is "diverged", with one
- * hash per group of identical replicas.
+ * Converged only when every replica is connected and synced, nothing is queued or on the wire,
+ * and all replicas hold the same canonical state. While connected replicas still have updates on
+ * their way the verdict is "syncing", with the count. Otherwise it is "diverged", with one hash
+ * per group of identical connected replicas; a cut-off replica is listed on its own, since its
+ * state cannot be confirmed.
  */
 export function verdict(replicas: readonly ReplicaState[], updatesOnWire: number): Verdict {
   const first = replicas[0];
   if (!first) return { state: 'converged', hash: hash64('') };
-  const pending = replicas.reduce((sum, replica) => sum + replica.pending, 0);
-  const equal = replicas.every((replica) => replica.hash === first.hash);
-  if (equal && pending === 0 && updatesOnWire === 0) {
-    return { state: 'converged', hash: first.hash };
-  }
   const connected = replicas.filter((replica) => replica.connected);
   const connectedPending = connected.reduce((sum, replica) => sum + replica.pending, 0);
+  const allSettled = replicas.every(
+    (replica) => replica.connected && replica.synced && replica.pending === 0,
+  );
+  const equal = replicas.every((replica) => replica.state === first.state);
+  if (allSettled && updatesOnWire === 0 && equal) {
+    return { state: 'converged', hash: first.hash };
+  }
   const settling = connected.some((replica) => !replica.synced);
-  if (updatesOnWire > 0 || connectedPending > 0 || (settling && !equal)) {
+  if (updatesOnWire > 0 || connectedPending > 0 || settling) {
     return { state: 'syncing', inFlight: Math.max(1, updatesOnWire + connectedPending) };
   }
-  if (equal) return { state: 'converged', hash: first.hash };
-  const groups = new Map<string, string[]>();
+  const groups = new Map<string, { letters: string[]; hash: string }>();
   for (const replica of replicas) {
-    groups.set(replica.hash, [...(groups.get(replica.hash) ?? []), replica.letter]);
+    const key = replica.connected ? replica.state : `offline:${replica.letter}`;
+    const group = groups.get(key) ?? { letters: [], hash: replica.hash };
+    group.letters.push(replica.connected ? replica.letter : `${replica.letter} offline`);
+    groups.set(key, group);
   }
   return {
     state: 'diverged',
-    hashes: [...groups].map(([hash, letters]) => ({ client: letters.join(' '), hash })),
+    hashes: [...groups.values()].map(({ letters, hash }) => ({ client: letters.join(' '), hash })),
   };
 }

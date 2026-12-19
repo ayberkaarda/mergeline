@@ -67,8 +67,30 @@ describe('stateHash', () => {
   });
 });
 
+describe('canonicalState', () => {
+  it('tells apart replicas that deleted different copies of a repeated character', () => {
+    const a = replica(1);
+    a.getXmlFragment(CONTENT_FIELD).insert(0, [new Y.XmlText('aa')]);
+    const b = replica(2);
+    Y.applyUpdate(b, Y.encodeStateAsUpdate(a));
+    const textOf = (doc: Y.Doc) => doc.getXmlFragment(CONTENT_FIELD).get(0) as Y.XmlText;
+    textOf(a).delete(0, 1);
+    textOf(b).delete(1, 1);
+
+    // Same visible text, same state vector, different deletions.
+    expect(textOf(a).toString()).toBe(textOf(b).toString());
+    expect(Y.encodeStateVector(a)).toEqual(Y.encodeStateVector(b));
+    expect(canonicalState(a)).not.toBe(canonicalState(b));
+
+    exchange(a, b);
+    expect(textOf(a).toString()).toBe('');
+    expect(canonicalState(a)).toBe(canonicalState(b));
+  });
+});
+
 describe('verdict', () => {
   const state = (overrides: Partial<ReplicaState> & Pick<ReplicaState, 'letter'>) => ({
+    state: 'same',
     hash: 'aaaa',
     connected: true,
     synced: true,
@@ -76,57 +98,95 @@ describe('verdict', () => {
     ...overrides,
   });
 
-  it('is converged when every replica has the same hash and nothing is on its way', () => {
+  it('is converged when every replica is synced, nothing is on its way and states match', () => {
     expect(verdict([state({ letter: 'A' }), state({ letter: 'B' })], 0)).toEqual({
       state: 'converged',
       hash: 'aaaa',
     });
   });
 
+  it('compares the full state, not the displayed hash', () => {
+    const result = verdict(
+      [state({ letter: 'A', state: 'one' }), state({ letter: 'B', state: 'two' })],
+      0,
+    );
+    expect(result.state).toBe('diverged');
+  });
+
+  it('is never converged while a replica is cut off, reconnecting or unacknowledged', () => {
+    const cut = verdict(
+      [state({ letter: 'A', connected: false, synced: false }), state({ letter: 'B' })],
+      0,
+    );
+    expect(cut).toEqual({
+      state: 'diverged',
+      hashes: [
+        { client: 'A offline', hash: 'aaaa' },
+        { client: 'B', hash: 'aaaa' },
+      ],
+    });
+    const reconnecting = verdict(
+      [state({ letter: 'A', synced: false }), state({ letter: 'B' })],
+      0,
+    );
+    expect(reconnecting).toEqual({ state: 'syncing', inFlight: 1 });
+    const queuedOffline = verdict(
+      [state({ letter: 'A', connected: false, synced: false, pending: 2 }), state({ letter: 'B' })],
+      0,
+    );
+    expect(queuedOffline.state).toBe('diverged');
+  });
+
   it('is diverged while a cut-off client holds its own edits', () => {
     const result = verdict(
       [
-        state({ letter: 'A', hash: '3b10c4e2', connected: false, synced: false, pending: 1 }),
-        state({ letter: 'B', hash: '7c2e91af' }),
+        state({
+          letter: 'A',
+          state: 'x',
+          hash: '3b10c4e2',
+          connected: false,
+          synced: false,
+          pending: 1,
+        }),
+        state({ letter: 'B', state: 'y', hash: '7c2e91af' }),
       ],
       0,
     );
     expect(result).toEqual({
       state: 'diverged',
       hashes: [
-        { client: 'A', hash: '3b10c4e2' },
+        { client: 'A offline', hash: '3b10c4e2' },
         { client: 'B', hash: '7c2e91af' },
       ],
     });
   });
 
-  it('groups replicas with the same hash', () => {
+  it('groups connected replicas with the same state', () => {
     const result = verdict(
       [
-        state({ letter: 'A', hash: 'one' }),
-        state({ letter: 'B', hash: 'one' }),
-        state({ letter: 'C', hash: 'two', connected: false, synced: false }),
+        state({ letter: 'A', state: 'one', hash: 'h1' }),
+        state({ letter: 'B', state: 'one', hash: 'h1' }),
+        state({ letter: 'C', state: 'two', hash: 'h2' }),
       ],
       0,
     );
     expect(result).toEqual({
       state: 'diverged',
       hashes: [
-        { client: 'A B', hash: 'one' },
-        { client: 'C', hash: 'two' },
+        { client: 'A B', hash: 'h1' },
+        { client: 'C', hash: 'h2' },
       ],
     });
   });
 
   it('is syncing while updates travel or connected clients wait for acknowledgements', () => {
-    expect(verdict([state({ letter: 'A' }), state({ letter: 'B', hash: 'bbbb' })], 2)).toEqual({
+    expect(verdict([state({ letter: 'A' }), state({ letter: 'B', state: 'b' })], 2)).toEqual({
       state: 'syncing',
       inFlight: 2,
     });
     expect(
       verdict([state({ letter: 'A', synced: false, pending: 3 }), state({ letter: 'B' })], 0),
     ).toEqual({ state: 'syncing', inFlight: 3 });
-    // Equal content but an update still travelling: not converged yet.
     expect(verdict([state({ letter: 'A' }), state({ letter: 'B' })], 1)).toEqual({
       state: 'syncing',
       inFlight: 1,
@@ -136,8 +196,8 @@ describe('verdict', () => {
   it('does not count queued edits of a cut-off client as in flight', () => {
     const result = verdict(
       [
-        state({ letter: 'A', hash: 'one', connected: false, synced: false, pending: 2 }),
-        state({ letter: 'B', hash: 'two' }),
+        state({ letter: 'A', state: 'one', connected: false, synced: false, pending: 2 }),
+        state({ letter: 'B', state: 'two' }),
       ],
       1,
     );
