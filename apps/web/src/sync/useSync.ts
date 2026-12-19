@@ -95,7 +95,10 @@ export function useSync(
  * rename reaches collaborators like any other edit. An untouched "Untitled" never overwrites a
  * title that is already shared.
  */
-function syncTitle(doc: YjsDocument, store: DocumentStore): () => void {
+export function syncTitle(
+  doc: Pick<YjsDocument, 'id' | 'ydoc'>,
+  store: Pick<DocumentStore, 'get' | 'rename' | 'subscribe'>,
+): () => void {
   const meta = doc.ydoc.getMap<unknown>(META_MAP);
 
   const pushLocal = () => {

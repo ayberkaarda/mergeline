@@ -310,6 +310,9 @@ importers:
       workbox-window:
         specifier: ^7.4.1
         version: 7.4.1
+      yjs:
+        specifier: ^13.6.33
+        version: 13.6.33
 
   packages/editor:
     dependencies:
