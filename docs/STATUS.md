@@ -16,7 +16,7 @@
 | P2    | Sync protocol and relay                | In review |
 | P3    | Lab page                               | Planned   |
 | P4    | Inspector                              | Planned   |
-| P5    | Hardening and observability            | Planned   |
+| P5    | Hardening and observability            | In review |
 
 ## P1 — Local-only editor
 
@@ -46,3 +46,19 @@
 - Tests: codec fuzzing, room-host race regressions, provider over a lossy link, integration over
   real WebSockets against SQLite and Postgres, Playwright with two browser contexts (concurrent
   edits, offline edits, late join).
+
+## P5 — Hardening and observability
+
+- Convergence fuzz test of the whole sync stack (`packages/sync/src/convergence.fuzz.test.ts`):
+  random text and rich-text edits on 2 to 4 replicas, partitions, latency, packet loss, room
+  eviction with compaction and relay restarts; 24 seeds on every PR, 1,000 nightly
+  (`.github/workflows/fuzz.yml`). It found and now guards a relay bug: pending updates were
+  decoded in the wrong Yjs encoding when the staging copy was rebuilt.
+- Relay telemetry through OpenTelemetry (OTLP, off unless an endpoint is set): rooms, clients,
+  update bytes and updates per second, handshake, storage append, room load and compaction
+  latency, bytes saved by compaction, rejections by reason; spans for handshakes, updates,
+  storage appends, room loads and compactions; JSON logs with `trace_id`.
+- Compose `observability` profile (collector, Prometheus, Tempo, Grafana with a provisioned
+  dashboard) and `demo` profile (typing bots); see [observability.md](observability.md).
+- Published numbers in [benchmarks.md](benchmarks.md#sync-protocol): sync payload versus full
+  state, time to converge after reconnect, fuzz statistics.
