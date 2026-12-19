@@ -8,6 +8,10 @@
 !apps/
 !packages/
 !deploy/nginx.conf
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
 **/node_modules
 **/dist
 **/*.test.ts
