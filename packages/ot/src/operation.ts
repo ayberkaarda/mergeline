@@ -86,6 +86,22 @@ function checkCount(n: number): void {
   if (!Number.isInteger(n) || n < 0) throw new OperationError(`invalid length ${n}`);
 }
 
+/** A deeply frozen copy of `op`, safe to keep while the caller goes on using the original. */
+export function freeze(op: Operation): Operation {
+  if (
+    Object.isFrozen(op) &&
+    Object.isFrozen(op.components) &&
+    op.components.every(Object.isFrozen)
+  ) {
+    return op;
+  }
+  return Object.freeze({
+    components: Object.freeze(op.components.map((c) => Object.freeze({ ...c }))),
+    baseLength: op.baseLength,
+    targetLength: op.targetLength,
+  });
+}
+
 /** Builds an operation from components, normalising them. */
 export function operation(components: readonly Component[]): Operation {
   const b = new OperationBuilder();

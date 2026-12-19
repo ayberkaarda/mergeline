@@ -1,9 +1,10 @@
-import { apply, OperationError, transform, type Operation } from './operation.js';
+import { apply, freeze, OperationError, transform, type Operation } from './operation.js';
 
 /** An operation in the server's history: the op that turned revision `index` into `index + 1`. */
 export interface HistoryEntry {
   readonly op: Operation;
   readonly site: string;
+  readonly session: number;
   readonly seq: number;
 }
 
@@ -17,7 +18,7 @@ export type ReceiveResult =
       /** How many history entries it was transformed against. */
       transforms: number;
     }
-  /** The server already applied this `(site, seq)`; nothing changed. */
+  /** The server already applied this `(site, session, seq)`; nothing changed. */
   | { kind: 'duplicate'; revision: number };
 
 /**
@@ -37,7 +38,8 @@ export function insertsFirst(site: string, otherSite: string): boolean {
 export class OtServer {
   #document: string;
   readonly #history: HistoryEntry[] = [];
-  readonly #lastSeq = new Map<string, number>();
+  /** Last applied sequence number per `site` and `session`. */
+  readonly #lastSeq = new Map<string, Map<number, number>>();
   #transforms = 0;
 
   constructor(document = '') {
@@ -67,19 +69,33 @@ export class OtServer {
     return this.#history.slice(revision);
   }
 
-  receive(site: string, revision: number, seq: number, op: Operation): ReceiveResult {
+  /**
+   * Applies an operation from `site`/`session` based on `revision`. The server keeps its own
+   * frozen copy, so later changes to `op` by the caller cannot alter the history.
+   */
+  receive(
+    site: string,
+    session: number,
+    revision: number,
+    seq: number,
+    op: Operation,
+  ): ReceiveResult {
     this.#checkRevision(revision);
-    const last = this.#lastSeq.get(site) ?? -1;
-    if (seq <= last) return { kind: 'duplicate', revision: this.revision };
-    let transformed = op;
+    let sessions = this.#lastSeq.get(site);
+    if (!sessions) this.#lastSeq.set(site, (sessions = new Map()));
+    if (seq <= (sessions.get(session) ?? -1)) {
+      return { kind: 'duplicate', revision: this.revision };
+    }
+    let transformed = freeze(op);
     const concurrent = this.#history.slice(revision);
     for (const entry of concurrent) {
       [transformed] = transform(transformed, entry.op, insertsFirst(site, entry.site));
     }
     this.#transforms += concurrent.length;
+    transformed = freeze(transformed);
     this.#document = apply(this.#document, transformed);
-    this.#history.push({ op: transformed, site, seq });
-    this.#lastSeq.set(site, seq);
+    this.#history.push(Object.freeze({ op: transformed, site, session, seq }));
+    sessions.set(session, seq);
     return {
       kind: 'applied',
       op: transformed,
