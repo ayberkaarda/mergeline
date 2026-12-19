@@ -7,6 +7,7 @@ import {
   type Port,
   type SendStatus,
 } from './network.js';
+import type { Operation } from './operation.js';
 import type { Position, Scenario, ScenarioStep } from './scenario.js';
 
 export type EngineName = 'ot' | 'crdt';
@@ -46,9 +47,17 @@ export interface TimelineEvent {
   message?: string;
   /** For `send` events: whether the frame went out, was lost, or hit a broken connection. */
   status?: SendStatus;
-  /** For `edit` events: the text inserted or removed. */
+  /** For `edit` events: where the edit happened, and the text inserted or removed. */
+  index?: number;
   inserted?: string;
   removed?: string;
+  /**
+   * OT `transform` and `receive` events: the operation as this actor applied it, the operation as
+   * it arrived (only when it had to be transformed), and the server revision it became.
+   */
+  op?: Operation;
+  original?: Operation;
+  revision?: number;
   bytes?: number;
   /** Operation pairs transformed for this event (OT). */
   transforms?: number;
@@ -309,6 +318,7 @@ export function runWith(
             actor: step.client,
             kind: 'edit',
             detail: `insert ${JSON.stringify(step.text)} at ${index}`,
+            index,
             inserted: step.text,
             text: replica.text(),
           });
@@ -328,6 +338,7 @@ export function runWith(
             actor: step.client,
             kind: 'edit',
             detail: `delete ${count} at ${index}`,
+            index,
             removed: before.slice(index, end),
             text: replica.text(),
           });

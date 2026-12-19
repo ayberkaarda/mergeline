@@ -45,6 +45,35 @@ describe('classic scenarios', () => {
     expect(transform?.actor).toBe('server');
   });
 
+  it('record where edits happen and which operations the OT side applied', () => {
+    const { ot, crdt } = compareScenario(insertDeleteOverlap);
+    for (const run of [ot, crdt]) {
+      const edits = run.timeline.filter((e) => e.kind === 'edit');
+      expect(edits.map((e) => [e.actor, e.index, e.inserted ?? e.removed])).toEqual([
+        ['A', 4, 'quick brown '],
+        ['B', 10, 'very '],
+      ]);
+    }
+    // B's insert at 10 arrives after A's delete of 4..16 and lands at 4 as revision 2.
+    const transform = ot.timeline.find((e) => e.kind === 'transform' && e.peer === 'B');
+    expect(transform?.revision).toBe(2);
+    expect(transform?.original?.components).toEqual([
+      { retain: 10 },
+      { insert: 'very ' },
+      { retain: 16 },
+    ]);
+    expect(transform?.op?.components).toEqual([{ retain: 4 }, { insert: 'very ' }, { retain: 10 }]);
+    // An op that needed no transform carries no original.
+    const applied = ot.timeline.find((e) => e.kind === 'transform' && e.peer === 'A');
+    expect(applied?.revision).toBe(1);
+    expect(applied?.original).toBeUndefined();
+    const acks = ot.timeline.filter((e) => e.kind === 'ack');
+    expect(acks.map((e) => [e.actor, e.revision])).toEqual([
+      ['A', 1],
+      ['B', 2],
+    ]);
+  });
+
   it('rebase a long offline session on reconnect', () => {
     const { ot, crdt } = compareScenario(offlineBurst);
     const [checkpoint] = ot.checkpoints;

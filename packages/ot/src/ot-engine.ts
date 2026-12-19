@@ -95,6 +95,9 @@ export const otEngine: EngineDefinition = {
         kind: 'transform',
         peer: site,
         transforms: result.transforms,
+        op: result.op,
+        ...(result.transforms > 0 && { original: message.op }),
+        revision: result.revision,
         detail:
           result.transforms === 0
             ? `applied ${site}'s op as revision ${result.revision}`
@@ -174,6 +177,7 @@ export const otEngine: EngineDefinition = {
                 actor: id,
                 kind: 'ack',
                 peer: SERVER,
+                revision: message.revision,
                 detail: `own op confirmed in catch-up as revision ${message.revision}`,
               });
             } else {
@@ -183,6 +187,9 @@ export const otEngine: EngineDefinition = {
                 kind: 'receive',
                 peer: message.site,
                 transforms: result.transforms,
+                op: result.op,
+                ...(result.transforms > 0 && { original: message.op }),
+                revision: message.revision,
                 detail:
                   result.transforms === 0
                     ? `applied ${message.site}'s op (revision ${message.revision})`
@@ -196,6 +203,7 @@ export const otEngine: EngineDefinition = {
                 actor: id,
                 kind: 'ack',
                 peer: SERVER,
+                revision: message.revision,
                 detail: `op confirmed as revision ${message.revision}`,
               });
             }
