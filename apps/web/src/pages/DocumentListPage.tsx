@@ -1,7 +1,8 @@
 import { type DocumentMeta, MAX_TITLE_LENGTH } from '@mergeline/editor';
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link } from '../components/Link';
-import { createKey, deleteKey, encryptedIds, onKeysChanged } from '../e2e/keyStore';
+import { createEncryptedDocument } from '../e2e/createDocument';
+import { deleteKey, encryptedIds, onKeysChanged } from '../e2e/keyStore';
 import { useDocumentList } from '../hooks';
 import { navigate, routePath } from '../router';
 import { describeError, useStore } from '../storeContext';
@@ -21,9 +22,8 @@ export function DocumentListPage({ currentId }: { readonly currentId?: string | 
     setCreating(true);
     setError(null);
     try {
-      const meta = await store.create();
-      // New documents are end-to-end encrypted: the key exists before the editor connects.
-      await createKey(meta.id);
+      // New documents are end-to-end encrypted: the key exists before the document does.
+      const meta = await createEncryptedDocument(store);
       navigate(routePath({ name: 'editor', id: meta.id }));
     } catch (e) {
       setError(describeError(e));
