@@ -63,6 +63,7 @@ export class ChunkAssembler {
   readonly #now: () => number;
   /** Bytes held by all partial transfers together; capped at the message limit. */
   #buffered = 0;
+  #sweep: ReturnType<typeof setTimeout> | undefined;
 
   constructor({
     maxMessageBytes,
@@ -120,7 +121,10 @@ export class ChunkAssembler {
       throw new ProtocolError('chunked messages exceed the size limit', ErrorCode.TooLarge);
     }
     transfer.parts.push(bytes);
-    if (transfer.parts.length < total) return undefined;
+    if (transfer.parts.length < total) {
+      this.#scheduleSweep();
+      return undefined;
+    }
 
     this.#drop(transferId, transfer);
     const frame = new Uint8Array(transfer.bytes);
@@ -138,6 +142,18 @@ export class ChunkAssembler {
   reset(): void {
     this.#transfers.clear();
     this.#buffered = 0;
+    clearTimeout(this.#sweep);
+    this.#sweep = undefined;
+  }
+
+  /** Frees stalled transfers even when no further frame arrives to trigger the check. */
+  #scheduleSweep(): void {
+    if (this.#sweep !== undefined) return;
+    this.#sweep = setTimeout(() => {
+      this.#sweep = undefined;
+      this.#expire(this.#now());
+      if (this.#transfers.size > 0) this.#scheduleSweep();
+    }, this.#timeoutMs);
   }
 
   #drop(transferId: number, transfer: Transfer): void {

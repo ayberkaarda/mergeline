@@ -145,4 +145,14 @@ describe('chunking', () => {
     expect(assembler.bufferedBytes).toBe(1);
     expect(() => assembler.accept(frames[1]!)).toThrow(/index 0/);
   });
+
+  it('frees a stalled transfer on a timer', async () => {
+    const assembler = new ChunkAssembler({ maxMessageBytes: 1 << 20, transferTimeoutMs: 20 });
+    const frames = encodeFrames(bigUpdate(3_000), 1_000, counter()).map(decodeMessage);
+    assembler.accept(frames[0]!);
+    expect(assembler.bufferedBytes).toBeGreaterThan(0);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(assembler.bufferedBytes).toBe(0);
+    assembler.reset();
+  });
 });
