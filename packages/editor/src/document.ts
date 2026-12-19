@@ -19,7 +19,10 @@ export type SaveState = 'loading' | 'saving' | 'saved' | 'error';
  */
 export interface CollaborativeDocument {
   readonly id: string;
-  /** Resolves once the locally persisted state has been loaded into memory. */
+  /**
+   * Resolves once the locally persisted state has been loaded into memory. Rejects when local
+   * storage cannot be opened or read; open the document again to retry.
+   */
   readonly whenLoaded: Promise<void>;
   /** Current durability of local edits. */
   readonly saveState: SaveState;
@@ -27,6 +30,8 @@ export interface CollaborativeDocument {
   onSaveStateChange(listener: (state: SaveState) => void): () => void;
   /** Resolves once every change made so far is durably stored. Rejects if a write failed. */
   flush(): Promise<void>;
+  /** After a failed write, stores the complete current state again. */
+  retrySave(): void;
   /** TipTap extensions that bind an editor instance to this document. */
   editorBinding(): AnyExtension[];
   /** Plain-text rendering of the content, one line per block. */
