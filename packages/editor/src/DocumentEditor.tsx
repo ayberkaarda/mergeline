@@ -24,6 +24,8 @@ function baseExtensions() {
       link: false,
       strike: false,
       underline: false,
+      // Each replica would append its own trailing paragraph, duplicating them after a merge.
+      trailingNode: false,
     }),
   ];
 }
