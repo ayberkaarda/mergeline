@@ -93,8 +93,8 @@ data; the relay records `(epoch 0, verifier)` in a `room_key` table. From then o
   space, and stay queued on the client), and sends long histories in pages of 4 MiB.
 - **What is trusted.** The relay cannot read a snapshot, so it cannot tell a faithful one from
   an incomplete one. A key holder is trusted not to destroy the document on purpose: one who
-  uploads a deliberately incomplete snapshot and then another one naming it as the base (an hour
-  of budget, 50 updates and 10 s apart) can push the old history out of the recovery window,
+  uploads a deliberately incomplete snapshot and then another one naming it as the base (at least
+  50 updates and 10 s later) can push the old history out of the recovery window,
   just as a key holder can delete everything by editing, though without the deletion appearing
   as an edit. What the design protects against is a faulty or interrupted client: its snapshot
   never replaces the base, the next joiner detects it, and the history it lacked is still stored.
