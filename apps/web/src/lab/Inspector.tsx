@@ -378,9 +378,14 @@ function OpLogPanel({
     [party.key, recorder.relayDoc, relayRevision],
   );
 
-  const entries = rows.map((row) =>
-    toEntry(row, recorder, party, relayVector, relayDeletes, label),
-  );
+  const entries = rows.map((row) => {
+    const entry = toEntry(row, recorder, party, relayVector, relayDeletes, label);
+    // An unchanged row keeps its entry object, so the memoized table row skips re-rendering.
+    const cached = entryCache.get(row);
+    if (cached && sameEntry(cached, entry)) return cached;
+    entryCache.set(row, entry);
+    return entry;
+  });
   const decisive = tie ? decisiveRow(rows, tie.right) : undefined;
 
   useLayoutEffect(() => {
@@ -426,6 +431,17 @@ function decisiveRow(rows: readonly OpRecord[], item: StoreItem): number | undef
   }
   return undefined;
 }
+
+/** Last entry drawn for each op-log row; rows are replaced, never changed, when they grow. */
+const entryCache = new WeakMap<OpRecord, OpLogEntry>();
+
+const sameEntry = (a: OpLogEntry, b: OpLogEntry) =>
+  a.state === b.state &&
+  a.stateText === b.stateText &&
+  a.letter === b.letter &&
+  a.author === b.author &&
+  a.slot === b.slot &&
+  a.time === b.time;
 
 function toEntry(
   row: OpRecord,
