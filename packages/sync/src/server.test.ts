@@ -371,7 +371,7 @@ describe('RoomHost', () => {
       const [first, ...rest] = updates;
       const docId = `pending-${seed}`;
       const log = new MemoryUpdateLog();
-      for (const update of rest) await log.appendUpdate(docId, update, 'w');
+      for (const update of rest) await log.appendUpdate(docId, update);
       const host = makeHost({ log });
 
       const a = peer(host, docId);
