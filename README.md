@@ -24,6 +24,15 @@ pnpm dev:web     # http://localhost:5173
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
 
+## Sync and security
+
+Documents are stored in the browser first and sync automatically through the relay whenever the
+browser is online. The relay hands out room tokens through a **demo-only** endpoint
+(`POST /token`, enabled with `DEMO_TOKENS`): anyone who can reach it and knows a document id can
+open that document. Use the demo stack for demos, not for private notes. Deleting a document
+removes it from this device only; the relay keeps its copy. See
+[docs/protocol.md](docs/protocol.md) for the protocol and its limits.
+
 ## License
 
 [MIT](LICENSE)
