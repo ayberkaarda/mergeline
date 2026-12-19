@@ -8,4 +8,13 @@ export {
   type DocumentStoreOptions,
 } from './documentStore';
 export { MAX_TITLE_LENGTH, UNTITLED, normalizeTitle } from './title';
-export { CONTENT_FIELD, YjsDocument, contentDatabaseName, yjsEngine } from './yjsDocument';
+export {
+  CONTENT_FIELD,
+  DEFAULT_LOAD_TIMEOUT_MS,
+  DEFAULT_REPLICA_ID,
+  YjsDocument,
+  contentDatabaseName,
+  createYjsEngine,
+  yjsEngine,
+  type YjsDocumentOptions,
+} from './yjsDocument';
