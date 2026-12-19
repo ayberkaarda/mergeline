@@ -20,10 +20,11 @@
 
 ## Modules
 
-| Module | Scope                                                | State |
-| ------ | ---------------------------------------------------- | ----- |
-| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done  |
-| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done  |
+| Module | Scope                                                | State     |
+| ------ | ---------------------------------------------------- | --------- |
+| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done      |
+| M3     | Presence: names, colours, carets and selections      | In review |
+| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done      |
 
 ## P1 — Local-only editor
 
@@ -156,3 +157,25 @@
   [observability.md](observability.md).
 - Published numbers in [benchmarks.md](benchmarks.md#sync-protocol): sync payload versus full
   state, time to converge after reconnect, fuzz statistics.
+
+## M3 — Presence
+
+- Each browser has a stored identity (name and one of the four replica colours), created as
+  `Guest NNNN` on first use and changed from its own face in the doc toolbar; other tabs of the
+  profile follow a rename. It travels in the awareness `user` field as `{ name, color }`.
+- Received states are validated before they reach the page: names lose control, bidirectional
+  and zero-width characters and are cut to 32 code points, colours only select one of the four
+  palette slots (anything else gets a slot derived from the client id), and nothing remote is
+  written as markup or style.
+- Remote carets with a name flag and selections in the collaborator's colour; the flag fades
+  after 3 s without movement (instantly with reduced motion) and is updated in place on a
+  rename. Carets are `aria-hidden` decorations and nothing is announced while people type.
+- Presence faces in the doc toolbar: collaborators by name, `+N` past three, and "you" last;
+  the group's accessible name and the "others online" pill count the same validated list.
+- The local state is withdrawn on `pagehide` and when the document closes; offline, remote
+  states are dropped; states not renewed for 30 s are hidden at once and then removed by the
+  awareness timeout. The lab panes draw carets through the same renderer, in the lab colours.
+- Tests: Vitest for name cleaning, colour mapping, validation of hostile states, stale peers,
+  identity storage (invalid, throwing and shared storage), caret idle and in-place updates, faces
+  overflow and the identity form; Playwright with two browser profiles for names, carets,
+  selection, rename and colour change, departure on close and on going offline.

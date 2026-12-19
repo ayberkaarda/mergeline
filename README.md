@@ -147,6 +147,10 @@ ot.converged; // all clients and the server ended with the same text
 
 Implementation, network model and measured results: [docs/ot-vs-crdt.md](docs/ot-vs-crdt.md).
 
+### Presence (M3)
+
+Each browser picks a name and one of the four replica colours (stored locally, editable from its own face in the doc toolbar); collaborators appear as faces next to the lock badge and as carets with name flags and coloured selections in the text. Everything received over awareness is validated first: names are cleaned and cut to 32 characters, colours only choose a palette slot, and states that stop being renewed disappear after 30 s. Details: [docs/protocol.md](docs/protocol.md#presence-state).
+
 ## Tech stack
 
 | Component    | Path                                                           | Stack                                                                                                |
@@ -284,13 +288,13 @@ Documents are not encrypted: the relay stores and can read every update.
 
 Optional modules ([Modules](#modules)):
 
-| Module | Scope                                                                                           | Status  |
-| ------ | ----------------------------------------------------------------------------------------------- | ------- |
-| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly, benchmarked against Yjs (ADR 0004)          | Done    |
-| M6     | OT engine, scenario runner and OT vs CRDT comparison ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Done    |
-| M2     | Timeline scrubber                                                                               | Planned |
-| M3     | Presence                                                                                        | Planned |
-| M4     | End-to-end encryption                                                                           | Planned |
+| Module | Scope                                                                                           | Status    |
+| ------ | ----------------------------------------------------------------------------------------------- | --------- |
+| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly, benchmarked against Yjs (ADR 0004)          | Done      |
+| M6     | OT engine, scenario runner and OT vs CRDT comparison ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Done      |
+| M2     | Timeline scrubber                                                                               | Planned   |
+| M3     | Presence: names, colours, live carets and selections, faces in the doc toolbar                  | In review |
+| M4     | End-to-end encryption                                                                           | Planned   |
 
 ### Known limitations
 
