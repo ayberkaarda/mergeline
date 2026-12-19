@@ -32,9 +32,17 @@
 
 - Binary, versioned wire protocol with chunking for messages over the 1 MiB frame limit
   ([protocol.md](protocol.md)).
-- `SyncProvider`: state-vector handshake, acknowledged outbound queue (in memory or IndexedDB),
-  reconnect with exponential backoff and full jitter, awareness, status events.
-- `RoomHost` and relay: rooms hydrated from snapshot and update log, persist-then-broadcast,
-  compaction on eviction, HMAC room tokens, origin allow-list, size and backpressure limits.
+- `SyncProvider`: state-vector handshake, per-update acknowledgements, outbound queue keyed by
+  writer (in memory or IndexedDB, shared safely between tabs), reconnect with exponential backoff
+  and full jitter, awareness, status events.
+- `RoomHost` and relay: rooms hydrated from snapshot and update log, serialized mutations with
+  persist-then-apply (Diffs show committed state only), compaction on eviction with snapshot
+  retention, HMAC room tokens enforced for the whole session, demo token issuance behind
+  `DEMO_TOKENS`, origin allow-list, size, slice and backpressure limits, resident-room cap, one
+  relay per database ([ADR 0003](adr/0003-single-relay-instance.md)).
+- Web app: the editor connects to the relay, shows the sync status next to the save status and how
+  many collaborators are online.
 - `SimulatedLink` for the lab: network cut, latency, jitter, packet loss.
-- Integration tests over real WebSockets against SQLite and Postgres.
+- Tests: codec fuzzing, room-host race regressions, provider over a lossy link, integration over
+  real WebSockets against SQLite and Postgres, Playwright with two browser contexts (concurrent
+  edits, offline edits, late join).

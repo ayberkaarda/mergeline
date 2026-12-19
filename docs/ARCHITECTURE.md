@@ -94,7 +94,8 @@ never forces the whole log into memory.
 side, independent of network and database). The relay wires `RoomHost` to `ws`, the SQL storage and
 the room-token check; the lab page can run the same `RoomHost` in memory behind a `SimulatedLink`.
 Decisions are recorded in [ADR 0001](adr/0001-crdt-over-ot.md) (CRDT over OT) and
-[ADR 0002](adr/0002-custom-sync-provider.md) (custom provider).
+[ADR 0002](adr/0002-custom-sync-provider.md) (custom provider). The relay must run as a single
+instance per database ([ADR 0003](adr/0003-single-relay-instance.md)).
 
 ## Client documents and persistence
 

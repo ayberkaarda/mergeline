@@ -39,14 +39,16 @@ bytes are rejected. Text frames are not part of the protocol; the relay closes t
 | 5    | Error     | relay → client | `code: uint`, `message: string`                                  |
 | 6    | Chunk     | both           | `transferId: uint`, `index: uint`, `total: uint`, `bytes: bytes` |
 
-- **Hello** opens a session (and may be repeated to resynchronise). `docId` must match the URL;
-  `token` is the room token; `stateVector` is `Y.encodeStateVector(doc)`.
+- **Hello** opens a session (and may be repeated to resynchronise or to renew the token). `docId`
+  must match the URL; `token` is the room token; `stateVector` is `Y.encodeStateVector(doc)`.
 - **Diff** answers every Hello: `update = Y.encodeStateAsUpdate(relayDoc, clientStateVector)`, i.e.
   only what the client is missing, plus the relay's own state vector so the client can send back
-  exactly what the relay is missing.
-- **Update** carries a Yjs update. From a client, `ref` is a client-chosen, increasing id echoed in
-  the Ack. From the relay, `ref` is the sequence number the update was stored under.
-- **Ack** confirms that every client update up to `ref` is durably stored.
+  exactly what the relay is missing. Both are computed from committed state only.
+- **Update** carries a Yjs update. From a client, `ref` is a client-chosen id, unique per
+  connection, echoed in the Ack. From the relay, `ref` is the sequence number the update was
+  stored under.
+- **Ack** confirms that the client update with exactly this `ref` is durably stored. Acks are not
+  cumulative: on a lossy link update 1 can be lost while update 2 is acknowledged.
 - **Awareness** carries a y-protocols awareness update (presence, cursors, online status).
 - **Error** precedes a close initiated by the relay. The close code is `4000 + code`.
 - **Chunk** carries one slice of a frame too large to send at once (see below).
@@ -82,14 +84,22 @@ sequenceDiagram
 ```
 
 1. The client connects and sends Hello. Nothing else is accepted before it.
-2. The relay checks the token, loads the room and replies with Diff and the room's awareness states.
+2. The relay checks the token (on every Hello), loads the room and replies with Diff and the room's
+   awareness states. The session ends with `Unauthorized` when the token expires unless a newer
+   Hello carried a fresh token; the provider then reconnects and asks its token source again.
 3. The client applies the Diff and sends `Y.encodeStateAsUpdate(doc, relayStateVector)` as one
    Update, which covers every edit made offline, whether or not it is still in the outbound queue.
 4. Afterwards each local Yjs update is written to the outbound queue first, then sent as an Update.
-   It leaves the queue when the relay acknowledges it.
-5. The relay validates each Update (`Y.decodeUpdate`), applies it to the room document and only
-   persists and broadcasts it if it changed something. A resent update that the relay already has
-   is acknowledged without growing the log.
+   It leaves the queue when the relay acknowledges that very update (or the handshake update that
+   covered it).
+5. The relay validates each Update by integrating it into an empty document, then, one update per
+   room at a time: if the committed room state already contains it (a resend after a lost Ack),
+   it acknowledges without growing the log; otherwise it appends it to the log, and only after
+   the append succeeded applies it to the room document, broadcasts it and acknowledges it.
+
+The outbound queue is shared by every tab of a browser profile, so entries are keyed by writer
+(one random id per provider) and id. A provider adopts entries left by other writers when it
+starts, covers them with its handshake update and removes them by key once that is acknowledged.
 
 The client reports its state through `status` events: `connecting` → `online` (Hello sent) →
 `syncing` (Diff pending or updates unacknowledged) ⇄ `synced`, and `offline` between attempts.
@@ -99,15 +109,19 @@ The client reports its state through `status` events: `connecting` → `online` 
 - **Lost connection**: reconnect with exponential backoff and full jitter
   (`delay = random(0, min(maxMs, baseMs · 2^attempt))`, defaults 250 ms and 30 s). The attempt
   counter resets after a successful Diff.
-- **Lost Hello, Diff or Ack** (possible on the simulated lossy link): if a Diff or Ack does not
-  arrive within the acknowledgement timeout (15 s by default) the client reconnects and the
-  handshake repairs the gap.
+- **Lost Hello, Diff, Update or Ack** (possible on the simulated lossy link): if a Diff does not
+  arrive, or the oldest unacknowledged Update stays unacknowledged, longer than the timeout (15 s
+  by default) the client reconnects and the handshake repairs the gap. Acks for newer updates do
+  not reset that clock.
 - **Lost Update from the relay**: Yjs parks updates whose dependencies are missing. When that
   happens the client repeats Hello on the same connection to fetch the gap. An optional periodic
   resync (`resyncIntervalMs`) covers a lost final update.
 - **Relay storage failure**: the relay closes every connection in the room with `Storage` and drops
   the room from memory; clients reconnect, the room is rebuilt from storage, and their unacknowledged
-  updates fill in the rest.
+  updates fill in the rest. A stored update that cannot be read makes loading the room fail
+  instead of being skipped, so it is never compacted away.
+- **Browser offline**: the web app disconnects on the window `offline` event and reconnects on
+  `online`, rather than waiting for a half-open socket to time out.
 
 ## Chunking
 
@@ -117,15 +131,24 @@ transfer are sent in order with `index = 0 … total − 1`; the receiver concat
 decodes the result as a regular frame. Rules enforced on receipt:
 
 - slices of a transfer arrive in order and are never empty;
-- the reassembled size stays under the limit (32 MiB at the relay, 64 MiB at the client);
-- at most 4 transfers are in progress per connection;
+- a transfer has at most 4096 slices;
+- the reassembled size, and the bytes held by all unfinished transfers of a connection together,
+  stay under the limit (32 MiB at the relay, 64 MiB at the client);
+- at most 4 transfers are in progress per connection, and one that sees no slice for 60 s is
+  dropped;
 - a reassembled frame is never itself a Chunk.
+
+The relay sends large Diffs frame by frame, waiting while more than 1 MiB is buffered on the
+socket. An offline delta larger than the relay's 32 MiB message limit cannot be delivered in one
+handshake; that is a documented limit, far beyond what a text document produces.
 
 ## Awareness
 
 The provider owns a y-protocols `Awareness` instance. Local changes are sent as Awareness messages;
 the relay keeps a room-level awareness, forwards changes to the other members and sends the full
-set to new members after their Diff. When a connection closes the relay announces the removal of
+set to new members after their Diff. A connection owns the client ids it announced first (at
+most 4); awareness updates that speak for an id owned by another connection are ignored, so nobody
+can overwrite or remove someone else's presence. When a connection closes the relay announces the removal of
 every client id that connection controlled, without bumping their clocks, and forgets them. On
 reconnect the client re-announces its state with a bumped clock, so the other members accept it
 again. While offline, a client drops every remote state, so the UI shows other users as offline.
@@ -137,13 +160,13 @@ Tokens are `base64url(payload) "." base64url(HMAC-SHA256(secret, base64url(paylo
 (1 hour by default). The token travels inside Hello rather than in the URL, so it does not end up in
 proxy access logs.
 
-`POST /token` with `{"docId": "..."}` issues a token. It is a demo endpoint: anyone whose browser
-origin is allowed gets a token for any document. A real deployment would issue tokens after
-authenticating the user.
+`POST /token` with `{"docId": "..."}` issues a token. It is a demo endpoint, served only when
+`DEMO_TOKENS` is on (the default outside `NODE_ENV=production`; the Compose demo stack turns it on):
+any browser on an allowed origin gets a token for any document, and requests without an `Origin`
+header get none. A real deployment turns it off and issues tokens after authenticating the user.
 
-Browser requests (WebSocket upgrades and `/token`) must come from an origin in `ALLOWED_ORIGINS`.
-Requests without an `Origin` header are allowed because only browsers send one reliably; they still
-need a valid token.
+WebSocket upgrades must come from an origin in `ALLOWED_ORIGINS`. Upgrades without an `Origin`
+header are allowed because only browsers send one reliably; they still need a valid token.
 
 ## Relay configuration
 
@@ -152,17 +175,25 @@ need a valid token.
 | `RELAY_TOKEN_SECRET` | random per process (warning logged)                       | HMAC secret, 32+ characters |
 | `TOKEN_TTL_SECONDS`  | `3600`                                                    | Lifetime of issued tokens   |
 | `ALLOWED_ORIGINS`    | `http://localhost:5173`, `:4173`, `:8080` (and 127.0.0.1) | Comma-separated, `*` = any  |
+| `DEMO_TOKENS`        | on unless `NODE_ENV=production`                           | Serve `POST /token`         |
 
 Other limits (constructor options of the relay and room host): 1 MiB WebSocket frames, 32 MiB
 reassembled messages, 8 MiB outbound buffer per peer before a slow reader is dropped, 64 queued
-inbound messages per peer, 10 s Hello deadline, 30 s idle time before an empty room is evicted.
+inbound messages and 64 MiB of queued inbound bytes per peer (reading pauses above 8 MiB), 1000
+resident rooms, 10 s Hello deadline, 30 s idle time before an empty room is evicted. A room whose
+only joiner left while it was loading is evicted like any other empty room.
+
+One relay owns a database: on Postgres the relay takes a session advisory lock at startup and a
+second instance refuses to start ([ADR 0003](adr/0003-single-relay-instance.md)).
 
 ## Compaction
 
 When an idle room is evicted and at least 200 updates follow the last snapshot, the relay writes a
 snapshot (`Y.encodeStateAsUpdate` of the room document) covering every sequence number up to the
-last one it applied and prunes the covered updates. Sequence numbers come from a per-document
-counter, so pruning never causes a number to be reused.
+last one it applied and prunes the covered updates; older snapshots are deleted in the same
+transaction as the new one is stored. Sequence numbers come from a per-document counter (seeded
+from both the log and the snapshots), so pruning never causes a number to be reused. A document
+that is reopened while its eviction is still compacting waits for the compaction to finish.
 
 ## Using the provider
 
