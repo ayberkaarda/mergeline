@@ -106,6 +106,8 @@ async function loadYjs() {
   };
 }
 
+const round = (n, digits = 3) => Math.round(n * 10 ** digits) / 10 ** digits;
+
 function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.floor(sorted.length / 2)];
@@ -153,7 +155,8 @@ async function child(implName, traceName) {
       if (ins !== '') updates.push(doc.insert(pos, ins));
       if ((i + 1) % every === 0 || i + 1 === ops) curve.push([i + 1, performance.now() - t]);
     }
-    localTimes.push(performance.now() - t);
+    // Rounded as published, so the printed table and the JSON agree to the last digit.
+    localTimes.push(round(performance.now() - t));
     curves.push(curve);
     if (doc.text() !== trace.endContent) throw new Error(`${implName}: wrong local result`);
 
@@ -163,13 +166,13 @@ async function child(implName, traceName) {
     const remote = impl.create(2);
     t = performance.now();
     for (const u of updates) if (u && u.length > 0) remote.apply(u);
-    remoteTimes.push(performance.now() - t);
+    remoteTimes.push(round(performance.now() - t));
     if (remote.text() !== trace.endContent) throw new Error(`${implName}: wrong remote result`);
 
     const loaded = impl.create(3);
     t = performance.now();
     loaded.apply(state);
-    loadTimes.push(performance.now() - t);
+    loadTimes.push(round(performance.now() - t));
     if (loaded.text() !== trace.endContent) throw new Error(`${implName}: wrong loaded result`);
 
     if (last) {
@@ -218,8 +221,6 @@ const fmt = (n, digits = 0) =>
   n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const kib = (bytes) => `${fmt(bytes / 1024, 1)} KiB`;
 const mib = (bytes) => `${fmt(bytes / 1024 / 1024, 1)} MiB`;
-
-const round = (n, digits = 3) => Math.round(n * 10 ** digits) / 10 ** digits;
 
 /** Everything the run measured, for the web app's benchmark page. */
 async function results(rows) {
