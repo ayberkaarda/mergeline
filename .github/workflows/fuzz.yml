@@ -1,0 +1,53 @@
+name: Convergence fuzz
+
+# Many seeds of the sync-stack convergence fuzz test. Pull requests run a small number of seeds as
+# part of `pnpm test` (ci.yml); this workflow runs a long sweep nightly or on demand.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Number of seeds
+        default: '1000'
+      seed_start:
+        description: First seed
+        default: ''
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Convergence fuzz (many seeds)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run the fuzz sweep
+        env:
+          FUZZ_SEEDS: ${{ inputs.seeds || '1000' }}
+          # Nightly runs start at a seed derived from the run number, so every night covers new
+          # seeds; a failure prints the seed to rerun with FUZZ_SEED_START and FUZZ_SEEDS=1.
+          FUZZ_SEED_START: ${{ inputs.seed_start || format('{0}000', github.run_number) }}
+          FUZZ_STATS_FILE: fuzz-stats.json
+        run: pnpm --filter @mergeline/sync test:fuzz
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: fuzz-stats
+          path: packages/sync/fuzz-stats.json
+          if-no-files-found: ignore
+          retention-days: 14
