@@ -254,7 +254,7 @@ export class RoomHost {
           try {
             Y.applyUpdate(doc, bytes);
           } catch (error) {
-            throw new Error(`stored update ${seq} of ${docId} is unreadable: ${String(error)}`);
+            throw new Error(`stored update ${seq} of ${docId} is unreadable`, { cause: error });
           }
           room.lastSeq = seq;
           room.sinceSnapshot++;
