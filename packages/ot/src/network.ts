@@ -11,8 +11,12 @@
  *   up. The connection opens `latencyMs` after that becomes true, on both ends at once.
  * - Frames are delivered in order per direction after `latencyMs` plus a random jitter.
  * - Like a WebSocket, a connection is reliable or broken: a lost frame (`dropRate`) resets it.
- *   Both ends see a close, frames still in flight are discarded, and the connection opens again
- *   after `latencyMs`. Protocols recover through their reconnect handshake.
+ *   Both ends see a close, frames still in flight are discarded, and the connection is retried
+ *   after {@link RETRY_AFTER_LOSS_MS} (plus `latencyMs` to open). Protocols recover through their
+ *   reconnect handshake. The positive retry delay keeps a link with 100% loss from reconnecting
+ *   forever within one instant of virtual time.
+ * - Every link should get its own random stream (see {@link streamSeed}), so traffic on one link
+ *   does not shift the jitter and loss pattern of another.
  */
 
 export interface LinkConditions {
@@ -23,13 +27,36 @@ export interface LinkConditions {
 }
 
 export interface LinkStats {
-  /** Frames and bytes from end `a` to end `b` (client to server for client links). */
+  /** Frames and bytes put on the wire from end `a` to end `b` (client to server). */
   framesUp: number;
   framesDown: number;
   bytesUp: number;
   bytesDown: number;
+  /** Frames lost to `dropRate`; each one reset the connection. */
   dropped: number;
+  /** Frames sent on a connection that was already broken or closed; they never left. */
+  discarded: number;
   connections: number;
+}
+
+/**
+ * What happened to a frame handed to {@link Port.send}: put on the wire, lost (and the
+ * connection reset), or discarded because the connection was already broken.
+ */
+export type SendStatus = 'transmitted' | 'dropped' | 'discarded';
+
+/** Delay before a connection reset by a lost frame is retried, in virtual milliseconds. */
+export const RETRY_AFTER_LOSS_MS = 50;
+
+/** Derives an independent seed for one random stream (e.g. one link) from a scenario seed. */
+export function streamSeed(seed: number, label: string): number {
+  // FNV-1a over the label, mixed with the seed.
+  let h = (0x811c9dc5 ^ seed) >>> 0;
+  for (let i = 0; i < label.length; i++) {
+    h ^= label.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
 }
 
 /** Mulberry32: a small seeded PRNG returning numbers in [0, 1). */
@@ -104,7 +131,7 @@ export class Scheduler {
 
 /** One end of a link's current connection. */
 export interface Port {
-  send(data: Uint8Array): void;
+  send(data: Uint8Array): SendStatus;
 }
 
 /** What a node does with a link. */
@@ -147,6 +174,7 @@ export class VirtualLink {
     bytesUp: 0,
     bytesDown: 0,
     dropped: 0,
+    discarded: 0,
     connections: 0,
   };
   #handlers: { a?: LinkHandlers; b?: LinkHandlers } = {};
@@ -215,16 +243,19 @@ export class VirtualLink {
   #port(from: 'a' | 'b', connection: Connection): Port {
     return {
       send: (data) => {
-        if (this.#connection !== connection || !connection.open || connection.broken) return;
+        if (this.#connection !== connection || !connection.open || connection.broken) {
+          this.stats.discarded++;
+          return 'discarded';
+        }
         if (this.conditions.dropRate > 0 && this.random() < this.conditions.dropRate) {
           this.stats.dropped++;
           connection.broken = true;
           this.scheduler.after(0, () => {
             if (this.#connection !== connection) return;
             this.#reset();
-            this.refresh();
+            this.scheduler.after(RETRY_AFTER_LOSS_MS, () => this.refresh());
           });
-          return;
+          return 'dropped';
         }
         if (from === 'a') {
           this.stats.framesUp++;
@@ -242,6 +273,7 @@ export class VirtualLink {
         this.scheduler.at(at, () => {
           if (this.#connection === connection) this.#handlers[to]?.message(copy);
         });
+        return 'transmitted';
       },
     };
   }
