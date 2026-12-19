@@ -101,7 +101,7 @@ fn run(n: usize, ops: &[Op], seed: u64) -> Vec<Doc> {
         let mut order: Vec<usize> = (0..messages.len()).chain(0..messages.len() / 2).collect();
         shuffle(
             &mut order,
-            seed.wrapping_add(i as u64 * 0x9e37_79b9_7f4a_7c15) | 1,
+            seed.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1,
         );
         for m in order {
             doc.apply_update_bytes(&messages[m]).unwrap();
