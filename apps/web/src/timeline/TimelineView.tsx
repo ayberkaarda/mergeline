@@ -13,12 +13,12 @@ import * as Y from 'yjs';
 import { navigate, routePath } from '../router';
 import { describeError, useStore } from '../storeContext';
 import { Button, ClientChip, Icon, Segmented, cx } from '../ui';
-import { buildTimeline, positionAt, type Timeline, type TimelineOp } from './derive';
+import { opAt, positionAt, type Timeline, timeOf, type TimelineOp } from './derive';
 import { describeOp, formatAxis, formatTime, originTexts } from './format';
 import type { History, HistoryClient } from './history';
 import { replayTree } from './render';
 import { ReplayDocument } from './ReplayDocument';
-import { Replayer } from './replay';
+import type { Replayer } from './replay';
 
 const SPEEDS = [
   { value: '1', label: '1×', name: 'Normal speed' },
@@ -75,11 +75,19 @@ const plural = (count: number, word: string) => `${count} ${word}${count === 1 ?
 const laneLeft = (fraction: number) =>
   `calc(var(--space-4) + var(--lane-label) + (100% - 2 * var(--space-4) - var(--lane-label)) * ${fraction.toFixed(5)})`;
 
-export function TimelineView({ history }: { readonly history: History }) {
-  const timeline = useMemo(() => buildTimeline(history), [history]);
-  const replayer = useMemo(() => new Replayer(timeline), [timeline]);
-  useEffect(() => () => replayer.destroy(), [replayer]);
+export function TimelineView({
+  timeline,
+  replayer,
+  persisted,
+}: {
+  readonly timeline: Timeline;
+  readonly replayer: Replayer;
+  /** Whether a reload of the tab keeps the recording. */
+  readonly persisted: boolean;
+}) {
+  const { history } = timeline;
   const total = timeline.ops.length;
+  const updates = history.updates.length;
   const title = useMemo(() => titleOf(history), [history]);
 
   const clients = useMemo(() => {
@@ -103,7 +111,7 @@ export function TimelineView({ history }: { readonly history: History }) {
     [clients],
   );
 
-  const [head, setHead] = useState<Head>({ position: total, time: timeline.duration });
+  const [head, setHead] = useState<Head>({ position: updates, time: timeline.duration });
   const timeRef = useRef(head.time);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<Speed>('1');
@@ -111,38 +119,43 @@ export function TimelineView({ history }: { readonly history: History }) {
   const [tint, setTint] = useState(true);
   const [showDeleted, setShowDeleted] = useState(true);
 
-  /** Moves the playhead to a time; the position follows. */
+  /** Moves the playhead to a time; the position is every update made by then. */
   const seek = useCallback(
     (time: number) => {
       const clamped = Math.min(Math.max(0, time), timeline.duration);
       timeRef.current = clamped;
-      setHead({ time: clamped, position: positionAt(timeline.ops, clamped) });
+      setHead({ time: clamped, position: positionAt(history, clamped) });
     },
-    [timeline],
+    [history, timeline.duration],
   );
 
-  /** Moves the playhead to a position; the time is when that operation started. */
+  /** Moves the playhead to a position; the time is when its last update was made. */
   const goTo = useCallback(
     (position: number) => {
-      const clamped = Math.min(Math.max(0, position), timeline.ops.length);
-      // The end of the recording is the last position; every other one sits on its op's tick.
-      const time =
-        clamped === 0
-          ? 0
-          : clamped === timeline.ops.length
-            ? timeline.duration
-            : (timeline.ops[clamped - 1] as TimelineOp).at;
+      const clamped = Math.min(Math.max(0, position), updates);
+      // The end of the recording is the last position; every other one sits on its update.
+      const time = clamped === updates ? timeline.duration : timeOf(history, clamped);
       timeRef.current = time;
       setHead({ time, position: clamped });
     },
-    [timeline],
+    [history, timeline.duration, updates],
   );
 
   const step = useCallback(
     (direction: 1 | -1, count = 1) => {
       setPlaying(false);
       if (stepBy === 'op' || count > 1) {
-        goTo(head.position + direction * count);
+        // Stops are the positions where an operation is complete, and the start.
+        const stops = timeline.stops;
+        let position = head.position;
+        for (let left = count; left > 0; left--) {
+          if (direction > 0) {
+            position = stops.find((stop) => stop > position) ?? updates;
+          } else {
+            position = stops.findLast((stop) => stop < position) ?? 0;
+          }
+        }
+        goTo(position);
         return;
       }
       const now = timeRef.current;
@@ -150,21 +163,22 @@ export function TimelineView({ history }: { readonly history: History }) {
         const next = timeline.syncs.find((sync) => sync.at > now + 0.5);
         seek(next ? next.at : timeline.duration);
       } else {
-        const previous = [...timeline.syncs].reverse().find((sync) => sync.at < now - 0.5);
+        const previous = timeline.syncs.findLast((sync) => sync.at < now - 0.5);
         seek(previous ? previous.at : 0);
       }
     },
-    [goTo, head.position, seek, stepBy, timeline],
+    [goTo, head.position, seek, stepBy, timeline, updates],
   );
 
   const togglePlay = useCallback(() => {
+    if (updates === 0) return;
     if (playing) {
       setPlaying(false);
       return;
     }
     if (timeRef.current >= timeline.duration) seek(0);
     setPlaying(true);
-  }, [playing, seek, timeline.duration]);
+  }, [playing, seek, timeline.duration, updates]);
 
   // Playback follows the clock directly, at the chosen speed; no easing.
   useEffect(() => {
@@ -189,22 +203,28 @@ export function TimelineView({ history }: { readonly history: History }) {
     [replayer, position, showDeleted],
   );
 
-  const current = position > 0 ? timeline.ops[position - 1] : undefined;
-  const description = current
-    ? describeOp(current, replayer.summaries[position - 1], letterOf)
-    : undefined;
+  const currentIndex = opAt(timeline, position);
+  const current = currentIndex === undefined ? undefined : timeline.ops[currentIndex];
+  const opNumber = currentIndex === undefined ? 0 : currentIndex + 1;
+  const description =
+    current && currentIndex !== undefined
+      ? describeOp(current, replayer.summaries[currentIndex], letterOf)
+      : undefined;
+  /** Updates of the current operation applied so far. */
+  const applied = current ? current.updates.filter((update) => update < position).length : 0;
   const flag =
     current && description && description.verb !== 'deleted'
-      ? { client: current.client, label: `${nameOf(current.client)} · op ${position}` }
+      ? { client: current.client, label: `${nameOf(current.client)} · op ${opNumber}` }
       : undefined;
 
+  // Operations started by the playhead, per client.
   const counts = new Map<number, number>();
-  for (let index = 0; index < position; index++) {
-    const op = timeline.ops[index] as TimelineOp;
+  for (const op of timeline.ops) {
+    if ((op.updates[0] ?? Infinity) >= position) break;
     counts.set(op.client, (counts.get(op.client) ?? 0) + 1);
   }
 
-  const valueText = `${formatTime(time)}, op ${position} of ${total}${
+  const valueText = `${formatTime(time)}, op ${opNumber} of ${total}${
     current && description ? `: ${nameOf(current.client)} ${description.verb}` : ''
   }`;
 
@@ -261,7 +281,7 @@ export function TimelineView({ history }: { readonly history: History }) {
         break;
       case 'End':
         setPlaying(false);
-        goTo(total);
+        goTo(updates);
         break;
       case ' ':
         togglePlay();
@@ -285,7 +305,15 @@ export function TimelineView({ history }: { readonly history: History }) {
               <b id="tl-title">{title}</b>
             </div>
             <span className="sc-spacer" />
-            <span className="ml-faint tl-readonly">Read-only replay</span>
+            <span className="ml-faint tl-readonly">
+              Read-only replay
+              {!persisted && (
+                <span title="Too large for this tab's storage: reloading the page loses it">
+                  {' '}
+                  · in memory only
+                </span>
+              )}
+            </span>
             <SaveVersion replayer={replayer} position={position} title={title} />
           </div>
           <div className="sc-editor tl-editor">
@@ -303,7 +331,8 @@ export function TimelineView({ history }: { readonly history: History }) {
         <aside className="sc-side sc-side--right tl-side" aria-label="Replay details">
           <OpCard
             current={current}
-            position={position}
+            number={opNumber}
+            applied={applied}
             time={time}
             description={description}
             history={history}
@@ -312,7 +341,7 @@ export function TimelineView({ history }: { readonly history: History }) {
             colourSlot={current ? clients.get(current.client)?.slot : undefined}
           />
           <div className="sc-card__label tl-side__label">
-            {position === 0 ? 'Authors before the first op' : `Authors up to op ${position}`}
+            {position === 0 ? 'Authors before the first op' : `Authors by ${formatTime(time)}`}
           </div>
           <div className="sc-legend">
             {history.clients.map((client) => (
@@ -337,28 +366,41 @@ export function TimelineView({ history }: { readonly history: History }) {
           </label>
           <p className="sc-anno tl-anno">
             <Icon name="timeline" size="sm" />
-            <span>{explain(timeline, nameOf, clients)}</span>
+            <span>{explain(timeline, nameOf)}</span>
           </p>
         </aside>
       </div>
       <section className="sc-scrub" aria-label="Timeline scrubber">
         <div className="sc-scrub__bar">
-          <Button iconOnly icon="stepBack" aria-label="Step back" onClick={() => step(-1)} />
+          <Button
+            iconOnly
+            icon="stepBack"
+            aria-label="Step back"
+            disabled={updates === 0}
+            onClick={() => step(-1)}
+          />
           <Button
             iconOnly
             variant="primary"
             className="tl-play"
             icon={playing ? 'pause' : 'play'}
             aria-label={playing ? 'Pause' : 'Play'}
+            disabled={updates === 0}
             onClick={togglePlay}
           />
-          <Button iconOnly icon="stepForward" aria-label="Step forward" onClick={() => step(1)} />
+          <Button
+            iconOnly
+            icon="stepForward"
+            aria-label="Step forward"
+            disabled={updates === 0}
+            onClick={() => step(1)}
+          />
           <span className="sc-scrub__time tl-clock" aria-hidden="true">
             {formatTime(time)} <span>/ {formatTime(timeline.duration)}</span>
           </span>
           <span className="sc-sep" />
           <span className="sc-scrub__time tl-count" aria-hidden="true">
-            op {position} <span>/ {total}</span>
+            op {opNumber} <span>/ {total}</span>
           </span>
           <span className="sc-spacer" />
           <span className="ml-field__label" aria-hidden="true">
@@ -378,8 +420,8 @@ export function TimelineView({ history }: { readonly history: History }) {
           aria-label="Playhead"
           aria-orientation="horizontal"
           aria-valuemin={0}
-          aria-valuemax={total}
-          aria-valuenow={position}
+          aria-valuemax={Math.round(timeline.duration)}
+          aria-valuenow={Math.round(time)}
           aria-valuetext={valueText}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
@@ -405,6 +447,7 @@ export function TimelineView({ history }: { readonly history: History }) {
             <span
               key={sync.at}
               className="sc-syncline"
+              data-at={Math.round(sync.at)}
               style={{ left: laneLeft(sync.at / timeline.duration) }}
               aria-hidden="true"
             />
@@ -435,7 +478,7 @@ function Lanes({ timeline, fraction }: { readonly timeline: Timeline; readonly f
             />
           ));
         const spans = timeline.spans
-          .filter((span) => span.slot === client.slot)
+          .filter((span) => span.client === client.clientId)
           .map((span) => (
             <span
               key={span.from}
@@ -474,7 +517,8 @@ function Lanes({ timeline, fraction }: { readonly timeline: Timeline; readonly f
 
 function OpCard({
   current,
-  position,
+  number,
+  applied,
   time,
   description,
   history,
@@ -483,7 +527,10 @@ function OpCard({
   colourSlot,
 }: {
   readonly current: TimelineOp | undefined;
-  readonly position: number;
+  /** Its number, counting from 1. */
+  readonly number: number;
+  /** Its updates applied at the playhead. */
+  readonly applied: number;
   readonly time: number;
   readonly description: ReturnType<typeof describeOp> | undefined;
   readonly history: History;
@@ -506,12 +553,16 @@ function OpCard({
     current.reachedAt === undefined
       ? 'Never reached the relay.'
       : current.offline
-        ? `Made offline; reached the others at ${formatTime(current.reachedAt)}.`
+        ? `Made offline; reached the relay at ${formatTime(current.reachedAt)}.`
         : `Reached the relay after ${formatDelay(current.reachedAt - current.end)}.`;
+  const partial =
+    applied < current.updates.length
+      ? `${applied} of ${plural(current.updates.length, 'update')} replayed so far. `
+      : '';
   return (
     <div className="sc-card tl-card" aria-live="polite">
       <span className="sc-card__label">
-        At {formatTime(current.at)} · op {position}
+        At {formatTime(current.at)} · op {number}
       </span>
       <div className="tl-card__title">
         {colourSlot && <ClientChip slot={colourSlot} letter={letterOf(current.client)} />}
@@ -531,29 +582,31 @@ function OpCard({
           ))}
         </div>
       )}
-      <p className="tl-card__meta">{reached}</p>
+      {description.cascade && <p className="tl-card__meta">{description.cascade}.</p>}
+      <p className="tl-card__meta">
+        {partial}
+        {reached}
+      </p>
     </div>
   );
 }
 
 /** The note under the legend: what the hatches and the dashed lines mean in this run. */
-function explain(
-  timeline: Timeline,
-  nameOf: (client: number) => string,
-  clients: ReadonlyMap<number, HistoryClient>,
-): string {
+function explain(timeline: Timeline, nameOf: (client: number) => string): string {
   const { spans, syncs } = timeline;
   if (spans.length === 0) {
     return 'No client went offline in this run: every edit went to the relay as it was made.';
   }
-  const who = (slot: string) => {
-    const client = [...clients.values()].find((candidate) => candidate.slot === slot);
-    return client ? nameOf(client.clientId) : `Client ${slot.toUpperCase()}`;
-  };
   const shown = spans.slice(0, 3).map((span, index) => {
-    const until = span.open ? 'the end' : formatTime(span.to);
-    const from = `from ${formatTime(span.from)} to ${until}`;
-    return index === 0 ? `${who(span.slot)} was offline ${from}` : `${who(span.slot)} ${from}`;
+    const until =
+      span.until === 'end'
+        ? 'to the end'
+        : span.until === 'left'
+          ? `until it left at ${formatTime(span.to)}`
+          : `to ${formatTime(span.to)}`;
+    const from = `from ${formatTime(span.from)} ${until}`;
+    const who = nameOf(span.client);
+    return index === 0 ? `${who} was offline ${from}` : `${who} ${from}`;
   });
   const rest = spans.length > 3 ? `, and ${plural(spans.length - 3, 'more span')}` : '';
   const edited = timeline.ops.some((op) => op.offline);
@@ -564,8 +617,8 @@ function explain(
     syncs.length === 0
       ? ''
       : syncs.length === 1
-        ? ' The dashed line marks the sync that delivered those edits to the others.'
-        : ' The dashed lines mark the syncs that delivered those edits to the others.';
+        ? ' The dashed line marks when those edits reached the relay.'
+        : ' The dashed lines mark when those edits reached the relay.';
   return offline + lines;
 }
 
@@ -592,19 +645,29 @@ function SaveVersion({
       .toArray()
       .filter((node) => node instanceof Y.XmlElement || node instanceof Y.XmlText)
       .map((node) => node.clone());
+    let created: string | undefined;
+    let target: YjsDocument | undefined;
+    let failure: unknown;
     try {
-      const meta = await store.create(title);
-      const target = new YjsDocument(meta.id);
+      created = (await store.create(title)).id;
+      target = new YjsDocument(created);
       await target.whenLoaded;
-      target.ydoc.transact(() => {
-        target.ydoc.getXmlFragment(CONTENT_FIELD).insert(0, nodes);
-      });
+      const fragment = target.ydoc.getXmlFragment(CONTENT_FIELD);
+      target.ydoc.transact(() => fragment.insert(0, nodes));
       await target.flush();
-      await target.destroy();
-      navigate(routePath({ name: 'editor', id: meta.id }));
     } catch (error) {
-      setState({ saving: false, error: describeError(error) });
+      failure = error ?? new Error('Saving failed');
+    } finally {
+      // Close the document's database whatever happened, before anything else touches it.
+      await target?.destroy().catch(() => undefined);
     }
+    if (failure !== undefined) {
+      // Leave no empty document behind in the list.
+      if (created) await store.delete(created).catch(() => undefined);
+      setState({ saving: false, error: describeError(failure) });
+      return;
+    }
+    if (created) navigate(routePath({ name: 'editor', id: created }));
   };
   return (
     <>
