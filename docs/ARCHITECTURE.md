@@ -33,14 +33,15 @@ flowchart LR
   Server -.-> OTEL
 ```
 
-| Path                 | Role                                                                 |
-| -------------------- | -------------------------------------------------------------------- |
-| `apps/web`           | Vite + React app: document list, editor, lab page, timeline          |
-| `apps/relay`         | Node 22 + `ws` relay: rooms, update log, compaction                  |
-| `packages/editor`    | Editor binding (TipTap on top of the CRDT document)                  |
-| `packages/sync`      | Custom sync provider: state-vector handshake, delta queue, reconnect |
-| `packages/inspector` | Reads CRDT internals: decoded op log, item list with origins, ties   |
-| `deploy/`            | Docker Compose stack: Postgres, relay, web (nginx)                   |
+| Path                 | Role                                                                   |
+| -------------------- | ---------------------------------------------------------------------- |
+| `apps/web`           | Vite + React app: document list, editor, lab page, timeline, benchmark |
+| `apps/relay`         | Node 22 + `ws` relay: rooms, update log, compaction                    |
+| `packages/editor`    | Editor binding (TipTap on top of the CRDT document)                    |
+| `packages/sync`      | Custom sync provider: state-vector handshake, delta queue, reconnect   |
+| `packages/inspector` | Reads CRDT internals: decoded op log, item list with origins, ties     |
+| `packages/crdt-wasm` | Own FugueMax CRDT (Rust, WebAssembly) wrapper and benchmark harness    |
+| `deploy/`            | Docker Compose stack: Postgres, relay, web (nginx)                     |
 
 ## Critical path: offline edits on two clients, then reconnect
 
@@ -172,6 +173,35 @@ The timeline replays one recorded lab run (`apps/web/src/timeline`).
   operations, checkpoints and summaries takes about 0.1 s and a random scrub step, replay plus
   view tree, has a median of about 1 ms. The lanes draw their ticks twice, faint and full, and
   clip the full layer at the playhead, so moving the playhead restyles one element per lane.
+
+## Lab engine: the own CRDT
+
+The lab runs its clients on Yjs or on the own CRDT (`apps/web/src/lab/crdt`). The own CRDT covers
+plain text only, so the switch is a second lab session rather than another `CollaborativeDocument`
+behind the editor.
+
+- **Module.** The WebAssembly build (`packages/crdt-wasm/dist/wasm`) is found with
+  `import.meta.glob`, so a checkout without the Rust toolchain still builds; the lab then says the
+  engine is not included. The web image builds the module in its own stage.
+- **Clients.** Each client is a `WasmTextDoc` with its own replica id, bound to a text field: a
+  change in the field becomes one delete and one insert (the field is not rewritten between the
+  two, so the browser's selection stays), and a change from elsewhere rewrites the field and maps
+  the caret through the same diff.
+- **Relay.** `CrdtRelay` keeps one replica and speaks the sync protocol's Hello, Diff, Update and
+  Ack frames with the CRDT's update and state-vector bytes inside; clients connect over the same
+  `SimulatedLink`s as on Yjs. `CrdtSyncClient` keeps every update queued until the relay
+  acknowledges that very update (the link may lose an earlier one), sends one catch-up update
+  after a handshake when the relay lacks items or deletions (the Diff carries the relay's delete
+  set) or an acknowledgement is overdue, and repeats the handshake every 1.5 s to repair lost
+  frames. A Diff or update it cannot read or apply leaves it unsynced until a later handshake
+  succeeds.
+- **Convergence.** A replica's canonical state is its state vector and every item in document
+  order with its id, origins, deleted flag and content. The verdict is the same function as on
+  Yjs, with the relay's copy taking part like a client and buffered update parts on any replica
+  counting as unsettled.
+
+The benchmark page reads the harness output (`packages/crdt-wasm/bench/results.json`) and can run
+a smaller trace in a Web Worker (`apps/web/src/benchmark`) through the same engines.
 
 ## Client documents and persistence
 

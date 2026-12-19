@@ -1,11 +1,11 @@
 # Status
 
-| Field          | Value                                                   |
-| -------------- | ------------------------------------------------------- |
-| Current phase  | Optional modules                                        |
-| Open PR        | M6b OT vs CRDT page (`feat/ot-compare`)                 |
-| Last CI result | Green on `main`                                         |
-| Next step      | Engine toggle and benchmark page, end-to-end encryption |
+| Field          | Value                                                      |
+| -------------- | ---------------------------------------------------------- |
+| Current phase  | Optional modules                                           |
+| Open PR        | M1b engine toggle and benchmark page (`feat/engine-bench`) |
+| Last CI result | Green on `main`                                            |
+| Next step      | End-to-end encryption                                      |
 
 ## Phases
 
@@ -26,7 +26,8 @@
 | M6     | OT engine, scenario runner and OT vs CRDT comparison | Done      |
 | M2     | Timeline scrubber                                    | Done      |
 | M3     | Presence: names, colours, carets and selections      | Done      |
-| M6b    | OT vs CRDT page in the web app                       | In review |
+| M6b    | OT vs CRDT page in the web app                       | Done      |
+| M1b    | Mergeline CRDT as a lab engine, benchmark page       | In review |
 
 ## P1 — Local-only editor
 
@@ -251,3 +252,50 @@
   table against `RunResult`, seed parsing and determinism per seed. Playwright: the table against
   `compareScenario` for every scenario and for a seed before and after a reload, keyboard use of
   the picker, stepping both columns in sync.
+
+## M1b — Mergeline CRDT in the lab, benchmark page
+
+- The lab has an engine switch, **Yjs | Mergeline CRDT** (kept in the address as
+  `/lab?engine=mergeline`). On the Mergeline engine every client is its own WebAssembly replica
+  (`WasmTextDoc`) in a plain text field; the same scenarios, simulated links (latency, jitter,
+  loss, cable cuts), fuzzer and convergence badge run on it. A note under the toolbar says what
+  the engine leaves out: formatting, blocks, undo, presence carets and the timeline. The main
+  editor stays on Yjs.
+- Sync goes through an in-page relay for the CRDT's own update and state-vector bytes, carried in
+  the same Hello, Diff, Update and Ack frames as the Yjs relay, so the relay lane and packet
+  counts read the same. Edits made offline go out as one catch-up update after the next
+  handshake; a periodic handshake repairs lost frames, deletions included; an acknowledgement
+  clears only the update it names. Diffs and updates that cannot be read or applied leave the
+  client unsynced until a later handshake succeeds.
+- Convergence compares a canonical state of each replica (its state vector and every item in
+  document order with its id, origins, deleted flag and content) across the clients and the
+  relay's copy, and needs no buffered update part anywhere.
+- The inspector reads the WebAssembly document: Items lists runs with ids, left and right origins
+  and tombstones per client or the relay, Clocks lists every party's state vector with deficits.
+  Op log and Delete set read Yjs internals and are not offered on this engine, which the panel
+  says.
+- `/benchmark` (nav "Benchmark") shows the published run of the Node harness from
+  `packages/crdt-wasm/bench/results.json` (written by `bench:publish` with machine and date):
+  throughput and encoded size cards with Mergeline against Yjs bars and a one-line verdict, a
+  memory card that names each engine's measurement method and draws no verdict, a cumulative
+  replay-time chart with a data table, every run, and all measurements. **Run in this browser**
+  replays a 20,000-edit synthetic trace against both engines in a Web Worker, the engines taking
+  turns in alternating order, and shows those numbers separately, labelled with the browser and
+  time; a run too short for the browser's clock gets no rate.
+- The web image builds the WebAssembly module in its own stage (pinned Rust and a checksummed
+  `wasm-bindgen` release); CI builds it for the Playwright job and runs the lab engine and
+  benchmark unit tests on it in the Rust job. A checkout without the Rust toolchain still builds
+  and runs; the engine switch then says the module is not included.
+- Tests: Vitest for the engine adapter (every lab scenario converges with every client equal to
+  the relay's copy, ten fuzz seeds with cuts and packet loss, a late joiner, an offline catch-up,
+  a quiet relay lane when nothing changes, a deletion only the relay holds, the canonical state),
+  the sync client and relay driven frame by frame (a dropped deletion followed by an acknowledged
+  insertion, a deletion without a queue entry, duplicated and reordered frames, a lost
+  dependency, clients buffering different parts after their author left, malformed Diffs and
+  updates), the text field binding, the update and state-vector decoders and plain-text helpers,
+  results parsing and derived numbers, worker messages and the in-browser runner, and the lab
+  and benchmark pages in a build without the module. Playwright: the same-sentence scenario to
+  Converged on both engines, typing across a cut on the Mergeline engine, the benchmark page's
+  published numbers and a finished run in the browser (the module-dependent tests require it
+  when `MERGELINE_REQUIRE_WASM=1`, as in CI), and the not-included messages in a build without
+  the module.

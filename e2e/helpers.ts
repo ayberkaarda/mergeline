@@ -1,4 +1,34 @@
-import { expect, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test';
+import { existsSync } from 'node:fs';
+import {
+  expect,
+  type BrowserContext,
+  type Page,
+  test,
+  type WebSocketRoute,
+} from '@playwright/test';
+
+/**
+ * Whether this checkout has the WebAssembly CRDT built; the app build includes it only then.
+ * A checkout without the Rust toolchain has none, and the app runs on Yjs alone.
+ */
+export const wasmBuilt = existsSync(
+  new URL('../packages/crdt-wasm/dist/wasm/mergeline_crdt_bg.wasm', import.meta.url),
+);
+
+/**
+ * For a test that needs the WebAssembly CRDT: skipped in a checkout without it, unless
+ * `MERGELINE_REQUIRE_WASM=1` (CI) demands the build, which then fails the test when missing.
+ */
+export function requireWasm(): void {
+  if (process.env.MERGELINE_REQUIRE_WASM === '1') {
+    expect(wasmBuilt, 'MERGELINE_REQUIRE_WASM=1 but the WebAssembly CRDT is not built').toBe(true);
+    return;
+  }
+  test.skip(
+    !wasmBuilt,
+    'needs the WebAssembly CRDT: pnpm --filter @mergeline/crdt-wasm build:wasm',
+  );
+}
 
 /** Editable area of the document editor. */
 export const editorContent = (page: Page) =>

@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); iki ila dört simüle istemcinin kendi ağ kabloları arkasında düzenleme yaptığı ve bir rozetin yakınsamayı bildirdiği Lab sayfası (P3); CI'da ve her gece çalışan bir yakınsama fuzz testi, OpenTelemetry ile relay telemetrisi ve bir Grafana panosu (P5); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Uygulamanın kendisi hâlâ Yjs ile çalışıyor; kendi CRDT'miz henüz editöre bağlanmadı. `main` dalında ayrıca kaydedilmiş bir Lab çalıştırmasını düzenleme düzenleme yeniden oynatan bir zaman çizelgesi kaydırıcısı (M2 modülü) ve adlar, renkler, canlı imleçler ve seçimlerle varlık bilgisi (presence, M3 modülü) var. OT vs CRDT sayfası bu karşılaştırmayı tarayıcıda çalıştırır (M6b modülü, incelemede); gezinme çubuğundaki Benchmark sayfası şimdilik yer tutucu. Bkz. [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); iki ila dört simüle istemcinin kendi ağ kabloları arkasında düzenleme yaptığı ve bir rozetin yakınsamayı bildirdiği Lab sayfası (P3); CI'da ve her gece çalışan bir yakınsama fuzz testi, OpenTelemetry ile relay telemetrisi ve bir Grafana panosu (P5); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Editör Yjs ile çalışıyor; kendi CRDT'miz Lab'in ikinci, düz metin motoru olarak çalışıyor. `main` dalında ayrıca kaydedilmiş bir Lab çalıştırmasını düzenleme düzenleme yeniden oynatan bir zaman çizelgesi kaydırıcısı (M2 modülü) ve adlar, renkler, canlı imleçler ve seçimlerle varlık bilgisi (presence, M3 modülü) var. OT vs CRDT sayfası bu karşılaştırmayı tarayıcıda çalıştırır (M6b modülü). Lab istemcilerini kendi CRDT'mize geçirebilir; Benchmark sayfası yayımlanan sayıları Yjs'e karşı gösterir ve tarayıcıda daha küçük bir iz çalıştırır (M1b modülü, incelemede). Bkz. [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -21,7 +21,7 @@
 - **Tek sayfaya sığan bir senkronizasyon protokolü.** Belge başına bir WebSocket üzerinde yedi ikili mesaj türü. El sıkışma bir state vector alışverişidir: `Hello` istemcinin state vector'ünü taşır, `Diff` tam olarak istemcide eksik olanı ve relay'in state vector'ünü döndürür, istemci de ne kadar uzun süre uzak kalmış olursa olsun çevrimdışı yaptığı her şeyi kapsayan tek bir `Update` ile yanıt verir ([Sync protocol](docs/protocol.md), [ADR 0002](docs/adr/0002-custom-sync-provider.md)).
 - **Önce kalıcı kıl, sonra uygula.** Relay her odada aynı anda tek bir güncelleme işler: güncellemeyi önce bir hazırlık (staging) kopyasına entegre eder, başarısız olursa reddeder, bir tekrarı günlüğü büyütmeden onaylar; aksi halde önce günlüğe ekler, ancak ondan sonra uygular, yayınlar ve onaylar. Ack'ler kümülatif değil, güncelleme başınadır; böylece kayıplı bir bağlantı hiç saklanmamış bir güncellemeyi onaylayamaz ([Session](docs/protocol.md#session)).
 - **Bütün sekmelerin paylaştığı bir giden kuyruk.** Onaylanmamış güncellemeler IndexedDB'de yazıcıya göre anahtarlanarak tutulur; böylece bir yeniden yükleme ya da ikinci bir sekme hiçbir düzenlemeyi kaybetmez veya iki kez göndermez. 100 kaydı aşınca kuyruk, hangi güncellemeleri kapsadığını hatırlayan tek bir satırda birleştirilir. Yeniden bağlanma full jitter'lı üstel backoff kullanır (250 ms ile 30 sn arası); gelmeyen bir Diff ya da Ack 15 sn sonra yeniden bağlanmayı tetikler ([Session](docs/protocol.md#session), [Recovery](docs/protocol.md#recovery)).
-- **Kendi CRDT'miz, Yjs'in 7-9 katı throughput.** `crates/mergeline-crdt`, aynı yere eşzamanlı yazılan metinleri asla iç içe geçirmeyen FugueMax'i `unsafe_code = "forbid"` ile Rust'ta uygular ve `wasm-bindgen` üzerinden tarayıcıya taşır. 259.778 işlemlik automerge-paper izinde saniyede 1.514.775 yerel ve 1.969.671 uzak işlem uygular; Yjs'te bu sayılar 159.226 ve 231.748. Öğeler UTF-16 kod birimi başına tutulduğu için tüm belgeyi yükleme daha yavaş, bellek kullanımı daha yüksek ([Benchmarks](docs/benchmarks.md), [ADR 0004](docs/adr/0004-own-crdt-fugue.md)).
+- **Kendi CRDT'miz, Yjs'in 7-8 katı throughput.** `crates/mergeline-crdt`, aynı yere eşzamanlı yazılan metinleri asla iç içe geçirmeyen FugueMax'i `unsafe_code = "forbid"` ile Rust'ta uygular ve `wasm-bindgen` üzerinden tarayıcıya taşır. 259.778 işlemlik automerge-paper izinde saniyede 1.468.137 yerel ve 2.005.543 uzak işlem uygular; Yjs'te bu sayılar 179.014 ve 277.919. Öğeler UTF-16 kod birimi başına tutulduğu için tüm belgeyi yükleme daha yavaş, bellek kullanımı daha yüksek ([Benchmarks](docs/benchmarks.md), [ADR 0004](docs/adr/0004-own-crdt-fugue.md)).
 - **Saf bir referansa karşı denetlenir.** Property testleri beşe kadar replikayla rastgele ekleme ve silmeler yapar; güncellemeler rastgele sırayla ve tekrarlarla teslim edilir ya da yalnızca state vector'ler üzerinden senkronize edilir. Her replika, bilerek saf yazılmış bir FugueMax gerçekleştirmesiyle öğe öğe aynı olmak zorundadır. Kendine referans veren ya da bilinen id'leri farklı içerikle yeniden kullanan güncellemeler, hiçbir şey değişmeden önce reddedilir ([ADR 0004](docs/adr/0004-own-crdt-fugue.md#consequences)).
 - **OT tartışılmadı, ölçüldü.** `packages/ot`, düz metin için eksiksiz bir OT sistemidir (`transform`, `compose` ve `invert` içeren işlemler, merkezi bir sunucu, üç durumlu Jupiter istemcisi) ve CRDT ile aynı senaryolu düzenlemeleri, ağ kesintilerini ve çökmeleri deterministik, sanal zamanlı bir ağ üzerinde oynatır. Sunucu kesintisi senaryosunda OT kesinti sırasında üç farklı belge gösterirken, doğrudan bağlantısı olan iki CRDT istemcisi zaten aynı metinde buluşmuş durumdadır ([OT vs CRDT](docs/ot-vs-crdt.md), [ADR 0001](docs/adr/0001-crdt-over-ot.md)).
 - **Her katmanda sınırlar.** 1 MiB WebSocket frame'leri ve daha büyük mesajlar için parçalama (chunking), relay'de 32 MiB birleştirilmiş mesaj, yavaş bir okuyucu düşürülmeden önce eş başına 8 MiB giden tampon, oda başına eksik bağımlılık bekleyen en fazla 4 MiB güncelleme, 1000 bellekte tutulan oda ve 10 sn'lik el sıkışma süresi ([Chunking](docs/protocol.md#chunking), [Relay configuration](docs/protocol.md#relay-configuration)).
@@ -66,7 +66,7 @@ flowchart LR
   COMPACT --> STORE
 ```
 
-Kendi CRDT'miz (`crates/mergeline-crdt`, `packages/crdt-wasm`) ve OT motoru (`packages/ot`) bu yolun yanında ayrı paketlerdir; ikisi de henüz uygulama tarafından kullanılmıyor.
+Kendi CRDT'miz (`crates/mergeline-crdt`, `packages/crdt-wasm`) ve OT motoru (`packages/ot`) bu yolun yanında ayrı paketlerdir: uygulama CRDT'yi Lab'in ikinci motoru olarak ve Benchmark sayfasında, OT motorunu da OT vs CRDT sayfasında kullanır.
 
 **Kritik yol: iki istemcide çevrimdışı düzenleme, ardından yeniden bağlanma**
 
@@ -132,6 +132,13 @@ Telefon boyutunda bir ekranda editör ve belge listesi, iki temada.
 
 Tasarım, kodlama ve testler: [ADR 0004](docs/adr/0004-own-crdt-fugue.md). Sayılar: [docs/benchmarks.md](docs/benchmarks.md).
 
+Uygulamada (M1b modülü) Lab'deki **Yjs | Mergeline CRDT** anahtarı aynı senaryoları, simüle bağlantıları, fuzzer'ı ve yakınsama rozetini kendi CRDT'miz üzerinde çalıştırır: her istemci düz bir metin alanında kendi WebAssembly kopyasıdır ve CRDT'nin güncelleme ve durum vektörü baytlarını Yjs relay'iyle aynı çerçevelerde taşıyan sayfa içi bir relay üzerinden senkronize olur. Motor yalnızca düz metindir (biçimlendirme, geri alma ve presence yok); inceleyicisi öğeleri kökenleri ve tombstone'larıyla, ayrıca her durum vektörünü listeler. **Benchmark** sayfası (`/benchmark`) `packages/crdt-wasm/bench/results.json` dosyasındaki yayımlanmış çalıştırmayı kartlar, birikimli yeniden oynatma süresi grafiği ve tüm çalıştırmalarla gösterir; **Run in this browser** 20.000 düzenlemelik bir izi bir Web Worker içinde iki motora karşı oynatır ve sonuçları ayrı olarak, o tarayıcının sayıları diye gösterir.
+
+<p>
+<img src="docs/images/app/lab-mergeline-dark.png" alt="Koyu temada, aynı cümle senaryosundan sonra Mergeline CRDT motorundaki Lab: iki düz metin istemcisi de 'Ship the signed tested release by Friday.' gösteriyor, her istemcinin kelimeleri kendi rengine boyanmış, aralarında relay şeridi, Converged rozeti ve A istemcisinin öğelerini kimlikleri, kökenleri ve bir tombstone ile listeleyen inceleyici" width="900">
+<img src="docs/images/app/benchmark-dark.png" alt="Koyu temada automerge-paper izi için Benchmark sayfası: yeniden oynatma throughput'u (saniyede 1,47 M'ye karşı 179 k işlem, 8,2 kat hızlı), yeniden oynatma sonrası bellek ve kodlanmış boyut kartları, Yjs'in 1.451 ms'ye, Mergeline'ın 177 ms'ye ulaştığı birikimli süre grafiği ve üç çalıştırmanın tablosu" width="900">
+</p>
+
 ### OT motoru ve karşılaştırma (M6)
 
 `packages/ot` düz metin için küçük ama eksiksiz bir OT sistemi içerir: `apply`, `compose`, `invert` ve `transform` destekleyen, `retain`, `insert` ve `delete` bileşenlerinden oluşan işlemler; her gönderimi kaçırdıklarına karşı transform eden, yeniden gönderimleri oturum başına ayıklayan ve kabul edilen işlemlerin dondurulmuş kopyalarını tutan tek doğrusal geçmişli bir sunucu; ve Jupiter / ot.js tasarımının üç durumlu istemcisi. Kablo formatı senkronizasyon protokolüyle aynı varint'leri kullanır, böylece bayt sayıları karşılaştırılabilir.
@@ -173,7 +180,7 @@ Her tarayıcı bir ad ve dört replika renginden birini seçer (yerelde saklanı
 | relay       | [`apps/relay`](apps/relay)                                     | Node 22, `ws`, `node:sqlite` veya Postgres (`pg`); sürümlü migration'lar                                |
 | editor      | [`packages/editor`](packages/editor)                           | TipTap 3, Yjs, `y-indexeddb`                                                                            |
 | sync        | [`packages/sync`](packages/sync)                               | İkili protokol (lib0 kodlamaları), `SyncProvider`, `RoomHost`, IndexedDB kuyruğu, y-protocols awareness |
-| kendi CRDT  | [`crates`](crates), [`packages/crdt-wasm`](packages/crdt-wasm) | Rust 2024 edition (araç zinciri 1.99), `wasm-bindgen`, proptest                                         |
+| kendi CRDT  | [`crates`](crates), [`packages/crdt-wasm`](packages/crdt-wasm) | Rust 2024 edition (araç zinciri 1.99.1), `wasm-bindgen`, proptest                                       |
 | OT          | [`packages/ot`](packages/ot)                                   | TypeScript, fast-check                                                                                  |
 | testler     |                                                                | Vitest, Playwright (headless Chromium), `fake-indexeddb`, `cargo test`                                  |
 | build ve CI | [`deploy`](deploy), [`.github/workflows`](.github/workflows)   | pnpm workspaces, Postgres 17 ile Docker Compose, GitHub Actions                                         |
@@ -223,19 +230,20 @@ Grafana http://127.0.0.1:3000, Prometheus http://127.0.0.1:9090 adresindedir. `d
 
 ## Benchmark'lar
 
-WebAssembly'ye derlenmiş kendi CRDT'miz, iki düzenleme izinde Yjs 13.6.33'e karşı. Ölçüm makinesi: AMD Ryzen 5 7600 (6 çekirdek), 31 GiB RAM, Windows 11, Node 22. Süreler 5 çalıştırmanın (synthetic) ya da 3 çalıştırmanın (automerge-paper) medyanıdır; her gerçekleştirme ve iz kendi Node sürecinde çalışır.
+WebAssembly'ye derlenmiş kendi CRDT'miz, iki düzenleme izinde Yjs 13.6.33'e karşı. Çalıştırma tarihi 2026-12-19. Ölçüm makinesi: AMD Ryzen 5 7600 (6 çekirdek), 31 GiB RAM, Windows 11, Node 22. Süreler 5 çalıştırmanın (synthetic) ya da 3 çalıştırmanın (automerge-paper) medyanıdır; her gerçekleştirme ve iz kendi Node sürecinde çalışır.
 
 | İz              | Gerçekleştirme        |   İşlem | Yerel işlem/sn | Uzak işlem/sn | Durum yükleme | Kodlanmış durum |                       Bellek |
 | --------------- | --------------------- | ------: | -------------: | ------------: | ------------: | --------------: | ---------------------------: |
-| synthetic       | mergeline-crdt (Wasm) | 100.000 |      1.419.499 |     1.886.365 |       12,2 ms |       371,5 KiB |  6,4 MiB linear + 0,1 MiB JS |
-| synthetic       | Yjs                   | 100.000 |        175.890 |       266.513 |       10,7 ms |       242,7 KiB |                   5,7 MiB JS |
-| automerge-paper | mergeline-crdt (Wasm) | 259.778 |      1.514.775 |     1.969.671 |        9,5 ms |       266,6 KiB | 12,4 MiB linear + 0,1 MiB JS |
-| automerge-paper | Yjs                   | 259.778 |        159.226 |       231.748 |        4,9 ms |       218,2 KiB |                   3,7 MiB JS |
+| synthetic       | mergeline-crdt (Wasm) | 100.000 |      1.378.379 |     1.948.786 |       12,1 ms |       371,5 KiB |  6,4 MiB linear + 0,1 MiB JS |
+| synthetic       | Yjs                   | 100.000 |        175.785 |       266.420 |       11,1 ms |       242,7 KiB |                   5,1 MiB JS |
+| automerge-paper | mergeline-crdt (Wasm) | 259.778 |      1.468.137 |     2.005.543 |        9,3 ms |       266,6 KiB | 12,4 MiB linear + 0,1 MiB JS |
+| automerge-paper | Yjs                   | 259.778 |        179.014 |       277.919 |        4,8 ms |       218,2 KiB |                   3,4 MiB JS |
 
-WebAssembly CRDT'nin öne çıktığı yer throughput: yerel düzenlemelerde yaklaşık 9 kat, uzak güncellemelerde 7-8,5 kat. Tüm belgeyi yükleme daha yavaş ve uzun izde bellek daha yüksek, çünkü Yjs ardışık karakterleri tek öğe olarak saklarken bu CRDT her kod birimi için bir öğe saklar; sıradaki adım run-length öğeler.
+WebAssembly CRDT'nin öne çıktığı yer throughput: yerel düzenlemelerde yaklaşık 8 kat, uzak güncellemelerde 7 kat. Tüm belgeyi yükleme daha yavaş ve uzun izde bellek daha yüksek, çünkü Yjs ardışık karakterleri tek öğe olarak saklarken bu CRDT her kod birimi için bir öğe saklar; sıradaki adım run-length öğeler.
 
 ```sh
-pnpm --filter @mergeline/crdt-wasm bench
+pnpm --filter @mergeline/crdt-wasm bench           # tabloyu yazdırır
+pnpm --filter @mergeline/crdt-wasm bench:publish   # Benchmark sayfasının okuduğu JSON'u da yazar
 ```
 
 **OT ve CRDT.** Yerleşik senaryolarda `compareScenario`, sanal milisaniye cinsinden:
@@ -308,7 +316,8 @@ Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
 | M6    | OT motoru, senaryo çalıştırıcısı ve OT ile CRDT karşılaştırması ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Tamamlandı |
 | M2    | Zaman çizelgesi kaydırıcısı: kaydedilmiş bir Lab çalıştırmasının istemci renkleriyle yeniden oynatılması   | Tamamlandı |
 | M3    | Varlık bilgisi (presence): adlar, renkler, canlı imleçler ve seçimler, belge araç çubuğunda yüzler         | Tamamlandı |
-| M6b   | OT vs CRDT sayfası: iki çalıştırma adım adım, sanal zamanda eşzamanlı, bir ölçüm tablosuyla                | İncelemede |
+| M6b   | OT vs CRDT sayfası: iki çalıştırma adım adım, sanal zamanda eşzamanlı, bir ölçüm tablosuyla                | Tamamlandı |
+| M1b   | Kendi CRDT'miz Lab'in ikinci motoru olarak; yayımlanmış ve tarayıcı içi çalıştırmalarla Benchmark sayfası  | İncelemede |
 | M4    | Uçtan uca şifreleme                                                                                        | Planlandı  |
 
 ### Bilinen sınırlamalar
@@ -316,7 +325,7 @@ Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
 - **Demo düzeyinde erişim denetimi.** Kullanıcı hesabı yok; demo token uç noktası açıkken bir belgenin id'sini bilmek onu açmaya yeter (bkz. [Güvenlik notları](#güvenlik-notları)).
 - **Veritabanı başına tek relay.** Aynı Postgres veritabanındaki ikinci bir relay başlamayı reddeder ([ADR 0003](docs/adr/0003-single-relay-instance.md)).
 - **Silme relay'e ulaşmaz.** Relay'de silme henüz protokolün parçası değil.
-- **Editör hâlâ Yjs ile çalışıyor.** Kendi CRDT'miz yalnızca düz metni kapsar; zengin metin işaretleri, geri alma ve tombstone'ların çöp toplaması kapsam dışıdır ve uygulama onu henüz kullanmıyor.
+- **Editör hâlâ Yjs ile çalışıyor.** Kendi CRDT'miz yalnızca düz metni kapsar; zengin metin işaretleri, geri alma ve tombstone'ların çöp toplaması kapsam dışıdır; bu yüzden yalnızca Lab'de ve Benchmark sayfasında çalışır.
 - **Karakter başına öğeler.** Kendi CRDT'miz UTF-16 kod birimi başına bir öğe saklar ve silinen karakterlerin içeriğini kodlanmış durumda tutar; bu yüzden uzun belgeler Yjs'e göre daha yavaş yüklenir ve daha fazla bellek kullanır ([Benchmarks](docs/benchmarks.md#reading-the-numbers)).
 - **Çok büyük çevrimdışı delta'lar.** Relay'in 32 MiB mesaj sınırından büyük bir çevrimdışı delta tek bir el sıkışmada teslim edilemez.
 

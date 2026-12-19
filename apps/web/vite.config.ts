@@ -46,7 +46,8 @@ export default defineConfig({
       },
       workbox: {
         // Latin font subsets are precached so offline reloads keep the type; others load on demand.
-        globPatterns: ['**/*.{js,css,html,svg,png,webmanifest}', '**/*-latin-*.woff2'],
+        // The Mergeline CRDT module is precached too, so its lab engine works offline.
+        globPatterns: ['**/*.{js,css,html,svg,png,webmanifest,wasm}', '**/*-latin-*.woff2'],
         navigateFallback: '/index.html',
         // Relay endpoints must always hit the network.
         navigateFallbackDenylist: [/^\/rooms\//, /^\/healthz(?:\?|$)/, /^\/token(?:\?|$)/],
