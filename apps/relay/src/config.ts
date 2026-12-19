@@ -9,7 +9,7 @@ export interface RelayConfig {
   sqlitePath: string;
   /** HMAC secret for room tokens. */
   tokenSecret: string;
-  /** False when no secret was configured and a random one was generated for this process. */
+  /** False when no secret was configured and a random one was created for this process. */
   tokenSecretConfigured: boolean;
   tokenTtlSeconds: number;
   /** Browser origins allowed to open rooms and request tokens; `*` allows any. */

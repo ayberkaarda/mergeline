@@ -94,7 +94,7 @@ describe('protocol codec', () => {
     expect(Array.from(encodeMessage({ type: MessageType.Ack, ref: 5 }))).toEqual([1, 3, 5]);
   });
 
-  it('round-trips randomly generated messages', () => {
+  it('round-trips random messages', () => {
     const random = prng(1);
     for (let i = 0; i < 2_000; i++) {
       const message = randomMessage(random);
