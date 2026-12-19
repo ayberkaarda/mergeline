@@ -132,7 +132,6 @@ interface Rotation {
   sent: boolean;
   resolve: () => void;
   reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /** A SealedDiff download in progress (it may come in several pages). */
@@ -151,6 +150,7 @@ interface Download {
 
 /** A client snapshot refused by a relay limit is not retried before this long. */
 const SNAPSHOT_RETRY_MS = 15_000;
+const ROTATION_TIMEOUT_MS = 15_000;
 
 const CLOSE_NORMAL = 1000;
 const CLOSE_PROTOCOL_ERROR = 4000;
@@ -260,6 +260,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   /** A snapshot that did not open covers everything up to this sequence number. */
   #failedBase = 0;
   #rotation: Rotation | undefined;
+  #rotationAbort: AbortController | undefined;
   #locked: LockReason | undefined;
 
   constructor(
@@ -353,12 +354,8 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   /**
    * Replaces the key of an encrypted document with `next`: the relay stores a snapshot encrypted
    * under it and closes every other connection, whose key stops working. Waits until the
-   * provider is synced, and retries when the document changes during the attempt.
-   */
-  /**
-   * Replaces the key of an encrypted document with `next`: the relay stores a snapshot encrypted
-   * under it and closes every other connection, whose key stops working. Waits until the
-   * provider is synced, and retries when the document changes during the attempt.
+   * provider is synced, and retries when the document changes during the attempt. The whole
+   * operation ends when the transport closes or its deadline expires.
    *
    * Rejects with {@link RotationRefusedError} when the rotation certainly did not happen, and
    * with {@link RotationOutcomeUnknownError} when it was sent but the answer was lost: then
@@ -366,10 +363,41 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
    */
   async rotateKey(next: DocumentCipher): Promise<void> {
     if (!this.#cipher) throw new RotationRefusedError('this document is not end-to-end encrypted');
+    if (!this.#shouldConnect || this.#destroyed || this.#locked) {
+      throw new RotationRefusedError('not connected to the relay');
+    }
+    if (this.#rotationAbort) throw new RotationRefusedError('a key rotation is already in progress');
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.#rotationAbort = controller;
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    const ackTimeout = this.#ackTimeoutMs;
+    const timer = setTimeout(
+      () => {
+        const rotating = this.#rotation !== undefined;
+        this.#abortRotation('the key rotation timed out');
+        if (rotating) this.#transport?.close(CLOSE_ACK_TIMEOUT, 'rotation timeout');
+      },
+      ackTimeout > 0 ? ackTimeout : ROTATION_TIMEOUT_MS,
+    );
+    try {
+      await Promise.race([this.#retryRotation(next, signal), cancelled]);
+    } finally {
+      clearTimeout(timer);
+      this.#rotationAbort = undefined;
+    }
+  }
+
+  async #retryRotation(next: DocumentCipher, signal: AbortSignal): Promise<void> {
     for (let attempt = 0; ; attempt++) {
-      await this.whenSynced();
+      signal.throwIfAborted();
+      await this.#waitForRotationSync(signal);
+      signal.throwIfAborted();
       try {
-        await this.#rotateOnce(next);
+        await this.#rotateOnce(next, signal);
         return;
       } catch (error) {
         if (!(error instanceof StaleRotation)) throw error;
@@ -380,9 +408,46 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     }
   }
 
-  #rotateOnce(next: DocumentCipher): Promise<void> {
+  #waitForRotationSync(signal: AbortSignal): Promise<void> {
+    if (this.synced) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        this.off('status', onStatus);
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(signal.reason);
+      };
+      const onStatus = (status: SyncStatus) => {
+        if (status !== 'synced') return;
+        cleanup();
+        resolve();
+      };
+      this.on('status', onStatus);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  #abortRotation(reason: string): void {
+    const controller = this.#rotationAbort;
+    if (!controller || controller.signal.aborted) return;
+    const rotation = this.#rotation;
+    this.#rotation = undefined;
+    const error = rotation?.sent
+      ? new RotationOutcomeUnknownError(reason)
+      : new RotationRefusedError(reason);
+    controller.abort(error);
+    rotation?.reject(error);
+  }
+
+  #rotateOnce(next: DocumentCipher, signal: AbortSignal): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       this.#enqueueWork(async () => {
+        if (signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
         if (!this.#transport || !this.#handshaken || this.#rotation) {
           reject(new RotationRefusedError('not connected to the relay'));
           return;
@@ -392,7 +457,8 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
           reject(new RotationRefusedError('some stored updates cannot be decrypted with this key'));
           return;
         }
-        if (this.#outstanding.size > 0 || this.#cursor !== this.#knownSeq) {
+        if (this.#awaitingDiff || this.#outstanding.size > 0 || this.#cursor !== this.#knownSeq) {
+          this.#setStatus('syncing');
           reject(new StaleRotation());
           if (!this.#awaitingDiff) this.#sendHello();
           return;
@@ -410,7 +476,6 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
           sent: false,
           resolve,
           reject,
-          timer: undefined,
         };
         this.#rotation = rotation;
         let snapshot: Uint8Array;
@@ -423,12 +488,6 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
         }
         // A lost connection meanwhile already rejected it (as refused: nothing was sent).
         if (this.#rotation !== rotation || generation !== this.#generation) return;
-        if (this.#ackTimeoutMs > 0) {
-          rotation.timer = setTimeout(
-            () => this.#transport?.close(CLOSE_ACK_TIMEOUT, 'rotation timeout'),
-            this.#ackTimeoutMs,
-          );
-        }
         rotation.sent = true;
         this.#send({
           type: MessageType.Rotate,
@@ -472,6 +531,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   /** Closes the connection and stops reconnecting. Local edits keep queueing. */
   disconnect(): void {
     this.#shouldConnect = false;
+    this.#abortRotation('disconnected before the relay confirmed the key rotation');
     clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = undefined;
     this.#attempt = 0;
@@ -644,6 +704,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #lock(reason: LockReason): void {
     if (this.#locked) return;
     this.#locked = reason;
+    this.#abortRotation('the relay closed access during the key rotation');
     // The relay closes the connection next; do not come back with the same key.
     this.#shouldConnect = false;
     clearTimeout(this.#reconnectTimer);
@@ -945,7 +1006,6 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   }
 
   #finishRotation(rotation: Rotation, status: AckStatus): void {
-    clearTimeout(rotation.timer);
     this.#rotation = undefined;
     if (status !== AckStatus.Stored) {
       rotation.reject(
@@ -954,6 +1014,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
           : new RotationRefusedError('the relay refused the key rotation'),
       );
       // Local edits held back for the new key go out under the old one after all.
+      this.#setStatus('syncing');
       if (!this.#awaitingDiff) this.#sendHello();
       return;
     }
@@ -970,6 +1031,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#badLatest = false;
     // The next Diff flushes what was held back and announces our presence under the new key.
     this.#handshaken = false;
+    this.#setStatus('syncing');
     rotation.resolve();
     this.#sendHello();
   }
@@ -1239,18 +1301,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #onClose(info: CloseInfo): void {
     // Messages of this connection still waiting to be decrypted are dropped.
     if (this.#cipher) this.#generation++;
-    const rotation = this.#rotation;
-    if (rotation) {
-      clearTimeout(rotation.timer);
-      this.#rotation = undefined;
-      rotation.reject(
-        rotation.sent
-          ? new RotationOutcomeUnknownError(
-              'the connection was lost before the relay answered the key rotation',
-            )
-          : new RotationRefusedError('the connection was lost before the key rotation was sent'),
-      );
-    }
+    this.#abortRotation('the connection was lost before the relay confirmed the key rotation');
     this.#snapshotRef = undefined;
     this.#relayDoc?.destroy();
     this.#relayDoc = undefined;
@@ -1374,7 +1425,8 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     if (!this.#handshaken || !this.#transport) return;
     // A periodic re-handshake only checks for anything missed; while it is out the session is
     // still synced, unless the document is waiting for updates it knows it lacks.
-    const handshaking = this.#awaitingDiff && (!this.#handshaken || this.#hasPendingStructs());
+    const handshaking =
+      this.#awaitingDiff && (this.#rotationAbort !== undefined || this.#hasPendingStructs());
     // Updates the relay refused for lack of room are still waiting to be stored.
     const busy =
       this.#outstanding.size > 0 || handshaking || this.#unsent > 0 || this.#quotaBlocked;

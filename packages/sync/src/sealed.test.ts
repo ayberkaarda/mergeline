@@ -334,6 +334,39 @@ describe('end-to-end encrypted rooms', () => {
     expect(a.provider.keyEpoch).toBe(1);
   });
 
+  it.each(['destroy', 'disconnect', 'lock', 'timeout'] as const)(
+    'ends a rotation waiting for sync on %s',
+    async (ending) => {
+      const { client, frames } = setup();
+      const cipher = await cipherFor();
+      const next = await cipherFor();
+      if (ending === 'lock') {
+        const other = client({ encryption: next });
+        await other.provider.whenSynced();
+      }
+      const a = client(
+        ending === 'lock'
+          ? { encryption: cipher }
+          : {
+              encryption: cipher,
+              token: () => new Promise<string>(() => undefined),
+              ackTimeoutMs: ending === 'timeout' ? 30 : 2_000,
+            },
+      );
+      const rotating = a.provider.rotateKey(next);
+      const result = expect(rotating).rejects;
+      const rejected =
+        ending === 'timeout'
+          ? result.toThrow('the key rotation timed out')
+          : result.toBeInstanceOf(RotationRefusedError);
+      if (ending === 'destroy') await a.provider.destroyAsync();
+      else if (ending === 'disconnect') a.provider.disconnect();
+      else if (ending === 'lock') await waitFor(() => a.provider.locked === 'key-rejected');
+      await rejected;
+      expect(frames.map(decodeMessage).some(({ type }) => type === MessageType.Rotate)).toBe(false);
+    },
+  );
+
   it('reports an unknown outcome when the answer to a committed rotation is lost', async () => {
     const { client, log } = setup();
     const secret = generateSecret();
