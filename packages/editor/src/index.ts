@@ -9,7 +9,27 @@ export {
   type DocumentStoreOptions,
 } from './documentStore';
 export { MemoryDocument, type MemoryDocumentOptions } from './memoryDocument';
-export { Presence, type PresenceOptions, type PresenceUser } from './presence';
+export {
+  Awareness,
+  MAX_PRESENCE_NAME,
+  PRESENCE_COLORS,
+  PRESENCE_SLOTS,
+  PRESENCE_TIMEOUT_MS,
+  Presence,
+  cleanPresenceName,
+  fallbackName,
+  isPresenceSlot,
+  isStale,
+  listPeers,
+  presenceUser,
+  readPresence,
+  slotForClient,
+  slotForColor,
+  type PresenceOptions,
+  type PresencePeer,
+  type PresenceSlot,
+  type PresenceUser,
+} from './presence';
 export { MAX_TITLE_LENGTH, UNTITLED, normalizeTitle } from './title';
 export {
   CONTENT_FIELD,

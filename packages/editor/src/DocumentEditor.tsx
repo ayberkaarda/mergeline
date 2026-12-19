@@ -2,6 +2,7 @@ import type { Editor } from '@tiptap/core';
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import type { CollaborativeDocument } from './document';
+import { Presence, type PresenceOptions } from './presence';
 
 export interface DocumentEditorProps {
   /** A loaded document (await `whenLoaded` before rendering). */
@@ -12,6 +13,10 @@ export interface DocumentEditorProps {
   readonly toolbar?: boolean;
   /** Accessible name of the editable area. */
   readonly label?: string;
+  /**
+   * Collaborators' carets and selections. Keep the object stable: a new one rebuilds the editor.
+   */
+  readonly presence?: PresenceOptions | undefined;
 }
 
 /** Schema kept deliberately small: paragraphs, headings, lists, bold and italic. */
@@ -41,10 +46,15 @@ export function DocumentEditor({
   autoFocus = false,
   toolbar = true,
   label = 'Document content',
+  presence,
 }: DocumentEditorProps) {
   const editor = useEditor(
     {
-      extensions: [...baseExtensions(), ...document.editorBinding()],
+      extensions: [
+        ...baseExtensions(),
+        ...document.editorBinding(),
+        ...(presence ? [Presence.configure(presence)] : []),
+      ],
       autofocus: autoFocus ? 'end' : false,
       editorProps: {
         attributes: {
@@ -56,7 +66,7 @@ export function DocumentEditor({
         },
       },
     },
-    [document],
+    [document, presence],
   );
 
   return (
