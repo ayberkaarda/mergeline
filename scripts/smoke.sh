@@ -51,7 +51,8 @@ check_web_proxy() {
 
 check_token() {
   local body
-  body="$(curl -fsS -X POST -H 'content-type: application/json' -d '{"docId":"smoke"}' "$WEB_URL/token")" || return 1
+  body="$(curl -fsS -X POST -H 'content-type: application/json' -H "Origin: ${TOKEN_ORIGIN:-$WEB_URL}" \
+    -d '{"docId":"smoke"}' "$WEB_URL/token")" || return 1
   [[ "$body" == *'"token":'* ]] || return 1
   echo "web /token (proxied to relay): issues room tokens"
 }
