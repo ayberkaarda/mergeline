@@ -133,7 +133,8 @@ The web app never loses the only working key, and never lets two tabs rotate at 
   certainly did not happen (refused, stale after retries, never sent), the pending key is
   dropped. If the connection is lost after the Rotate left, the outcome is unknown and **both
   keys are kept**: the next connection tries the old key, and if the relay refuses it, the
-  pending one, which is promoted only once the relay accepts it.
+  pending ones. The accepted key becomes current. A reconnect that accepts the current key
+  clears the pending rotations that preceded its handshake.
 - Keys from a share link (at startup, on a fragment change or on history navigation) or pasted
   into the locked page are **staged**: they are tried first, but replace the stored key only once
   the relay accepts them. An outdated or wrong link is refused, dropped, and the stored key keeps

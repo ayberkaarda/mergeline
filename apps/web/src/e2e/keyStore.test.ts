@@ -106,6 +106,34 @@ describe('key store', () => {
     expect(record.pending).toBeUndefined();
   });
 
+  it('clears earlier pending rotations when a reconnect accepts the current key', async () => {
+    const id = newId();
+    const { secret } = await createKey(id);
+    for (let attempt = 0; attempt < MAX_PENDING_KEYS; attempt++) {
+      await beginRotation(id, secret, generateSecret());
+    }
+    const beforeHandshake = (await getKey(id))!;
+    expect(beforeHandshake.pending).toHaveLength(MAX_PENDING_KEYS);
+
+    await promoteKey(id, secret, beforeHandshake);
+    expect((await getKey(id))?.pending).toBeUndefined();
+    const next = generateSecret();
+    await beginRotation(id, secret, next);
+    expect((await getKey(id))?.pending).toEqual([next]);
+  });
+
+  it('keeps a pending rotation started after the accepted handshake began', async () => {
+    const id = newId();
+    const { secret } = await createKey(id);
+    await beginRotation(id, secret, generateSecret());
+    const beforeHandshake = (await getKey(id))!;
+
+    const inFlight = generateSecret();
+    await beginRotation(id, secret, inFlight);
+    await promoteKey(id, secret, beforeHandshake);
+    expect((await getKey(id))?.pending).toEqual([inFlight]);
+  });
+
   it('forgets a pending key only when the rotation certainly did not happen', async () => {
     const id = newId();
     const { secret } = await createKey(id);

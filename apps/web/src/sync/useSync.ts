@@ -132,6 +132,7 @@ export function useSync(
     let started: Uint8Array | undefined;
     let trusted = false;
     let accepted = false;
+    let handshake: { key: Uint8Array; record: KeyRecord } | undefined;
     let stopTitleSync: (() => void) | undefined;
     let cancelled = false;
     let refusedHere = refused.current.get(doc.id);
@@ -172,17 +173,23 @@ export function useSync(
     };
 
     const onAccepted = () => {
-      if (accepted) return;
+      if (cancelled) return;
+      const confirmed = handshake;
+      handshake = undefined;
+      if (accepted && !confirmed) return;
       accepted = true;
       update();
       const key = activeKey();
-      const remembered = key
-        ? promoteKey(doc.id, key).then((next) => {
+      if (!key) {
+        void markPlain(doc.id).catch(() => undefined);
+      } else if (confirmed && sameBytes(confirmed.key, key)) {
+        void promoteKey(doc.id, key, confirmed.record)
+          .then((next) => {
             record = next;
             update();
           })
-        : markPlain(doc.id);
-      remembered.catch(() => undefined);
+          .catch(() => undefined);
+      }
     };
 
     const onLocked = (reason: LockReason) => {
@@ -230,7 +237,16 @@ export function useSync(
           const cipher = outcome === 'connect' ? undefined : outcome.cipher;
           stopTitleSync = syncTitle(doc, store);
           provider = new SyncProvider(doc.ydoc, doc.id, webSocketTransport(roomUrl(doc.id)), {
-            token: () => fetchRoomToken(doc.id),
+            token: async () => {
+              const key = activeKey();
+              if (key) {
+                // A pending rotation may still be in flight in another tab. Wait for it to
+                // leave the lock before deciding which pending keys this connection can resolve.
+                const before = await withDocumentLock(doc.id, () => getKey(doc.id));
+                handshake = before && { key, record: before };
+              }
+              return fetchRoomToken(doc.id);
+            },
             queue: new IndexedDbQueueStore(doc.id),
             awareness,
             ...(cipher ? { encryption: cipher } : {}),

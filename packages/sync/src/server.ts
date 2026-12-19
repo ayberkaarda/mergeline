@@ -994,32 +994,38 @@ class Peer {
     const rejoin = this.#room !== undefined;
     const room = await this.#enter(docId, token);
     if (!room) return;
-    if (!room.sealed) {
-      const outcome = await this.host.withLock(room, () => this.host.claim(room, verifier));
+    // A reconnect must see the outcome of any rotation already being committed for this room.
+    const handshake = await this.host.withLock(room, async () => {
       if (this.#closed) return;
-      if (outcome === 'failed') {
+      if (!room.sealed) {
+        const outcome = await this.host.claim(room, verifier);
+        if (this.#closed) return;
+        if (outcome === 'failed') {
+          this.fail(ErrorCode.Storage, 'storage failure');
+          return;
+        }
+        if (outcome === 'refused') {
+          this.fail(ErrorCode.PlainRoom, 'document is not end-to-end encrypted');
+          return;
+        }
+      }
+      if (room.failed) {
         this.fail(ErrorCode.Storage, 'storage failure');
         return;
       }
-      if (outcome === 'refused') {
-        this.fail(ErrorCode.PlainRoom, 'document is not end-to-end encrypted');
+      const sealed = room.sealed!;
+      if (!constantTimeEqual(verifier, sealed.verifier)) {
+        this.fail(ErrorCode.KeyRejected, 'key does not open this document');
         return;
       }
-    }
-    const sealed = room.sealed!;
-    if (!constantTimeEqual(verifier, sealed.verifier)) {
-      this.fail(ErrorCode.KeyRejected, 'key does not open this document');
-      return;
-    }
-    if (room.failed) {
-      this.fail(ErrorCode.Storage, 'storage failure');
-      return;
-    }
-    this.mode = 'sealed';
-    this.#join(room);
-    // Computed in the same turn as joining: every later commit is broadcast to this member.
-    const diff = sealedDiff(room, sealed, afterSeq, this.host.options.sealedPageBytes);
-    const sent = await this.#sendPaced(diff);
+      this.mode = 'sealed';
+      this.#join(room);
+      const diff = sealedDiff(room, sealed, afterSeq, this.host.options.sealedPageBytes);
+      return { diff, sending: this.#sendPaced(diff) };
+    });
+    if (!handshake) return;
+    const { diff, sending } = handshake;
+    const sent = await sending;
     if (sent) {
       this.host.observer.handshake?.({
         docId,
