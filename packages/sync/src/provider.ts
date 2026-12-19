@@ -111,7 +111,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #attempt = 0;
   #transferId = 0;
 
-  #pending: QueuedUpdate[] = [];
+  #pending: PendingEntry[] = [];
+  /** Store rows whose removal failed; retried with the next removal. */
+  #staleRows: QueueKey[] = [];
+  #persistRetry: ReturnType<typeof setTimeout> | undefined;
   #nextId = 1;
   /** Update refs sent on this connection and not acknowledged yet, with the entries each covers. */
   #outstanding = new Map<number, { keys: QueueKey[]; sentAt: number }>();
@@ -223,6 +226,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     if (this.#destroyed) return;
     this.disconnect();
     this.#destroyed = true;
+    clearTimeout(this.#persistRetry);
     this.doc.off('update', this.#onDocUpdate);
     this.awareness.off('update', this.#onAwarenessUpdate);
     if (this.#ownsAwareness) this.awareness.destroy();
@@ -238,7 +242,11 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       // Entries of other writers (e.g. a tab that closed before its edits were delivered) are
       // adopted: they are applied here and covered by our next handshake, and removed by key
       // only once the relay has acknowledged that handshake.
-      this.#pending = entries;
+      this.#pending = entries.map((entry) => ({
+        ...entry,
+        parts: new Set([keyString(entry)]),
+        persisted: true,
+      }));
       for (const entry of entries) {
         if (entry.writer === this.#writer) this.#nextId = Math.max(this.#nextId, entry.id + 1);
       }
@@ -385,32 +393,55 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#updateSyncStatus();
     this.#enqueueWork(async () => {
       this.#unsent--;
-      const entry: QueuedUpdate = { writer: this.#writer, id: this.#nextId++, update };
-      try {
-        if (this.#pending.length >= this.#maxQueueEntries) {
-          // Merge everything (ours and adopted entries) into one entry under our writer id.
-          const merged: QueuedUpdate = {
-            ...entry,
-            update: Y.mergeUpdates([...this.#pending.map((queued) => queued.update), update]),
-          };
-          await this.#queue.replace(this.#pending.map(keyOf), merged);
-          this.#retarget(this.#pending.map(keyOf), merged);
-          this.#pending = [merged];
-        } else {
-          await this.#queue.append(entry);
-          this.#pending.push(entry);
-        }
-        this.#queueFailed = false;
-      } catch (error) {
-        // Keep the edit in memory and still send it; the relay's Ack makes it durable there.
-        this.#queueFailed = true;
-        this.#pending.push(entry);
-        this.#reportLocal('could not persist a local update', error);
-      }
-      if (this.#handshaken && this.#transport) this.#sendUpdate(update, [keyOf(entry)]);
+      const key = { writer: this.#writer, id: this.#nextId++ };
+      this.#pending.push({ ...key, update, parts: new Set([keyString(key)]), persisted: false });
+      await this.#persist();
+      if (this.#handshaken && this.#transport) this.#sendUpdate(update, [key]);
       this.#updateSyncStatus();
     });
   };
+
+  /**
+   * Writes queued entries that are not in the store yet, merging the queue into one entry once it
+   * grows too long. On failure the entries stay in memory (and are still sent), `queueFailed` is
+   * set, and the write is retried a little later.
+   */
+  async #persist(): Promise<void> {
+    clearTimeout(this.#persistRetry);
+    this.#persistRetry = undefined;
+    try {
+      if (this.#pending.length > this.#maxQueueEntries) {
+        // Merge everything (ours and adopted entries) into one row under a fresh id of ours. It
+        // remembers which updates it contains and leaves the queue only when all of them, or the
+        // row itself, are acknowledged.
+        const key = { writer: this.#writer, id: this.#nextId++ };
+        const parts = new Set<string>();
+        for (const entry of this.#pending) for (const part of entry.parts) parts.add(part);
+        const merged: PendingEntry = {
+          ...key,
+          update: Y.mergeUpdates(this.#pending.map((entry) => entry.update)),
+          parts,
+          persisted: false,
+        };
+        await this.#queue.replace(this.#pending.map(keyOf), rowOf(merged));
+        merged.persisted = true;
+        this.#pending = [merged];
+      } else {
+        for (const entry of this.#pending) {
+          if (entry.persisted) continue;
+          await this.#queue.append(rowOf(entry));
+          entry.persisted = true;
+        }
+      }
+      this.#queueFailed = false;
+    } catch (error) {
+      this.#queueFailed = true;
+      this.#reportLocal('could not persist a local update', error);
+      if (!this.#destroyed) {
+        this.#persistRetry = setTimeout(() => this.#enqueueWork(() => this.#persist()), 2_000);
+      }
+    }
+  }
 
   #onAwarenessUpdate = (
     changes: { added: number[]; updated: number[]; removed: number[] },
@@ -465,23 +496,30 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#armAckTimer();
   }
 
-  /** Drops acknowledged entries from memory and from the store. */
+  /**
+   * Drops acknowledged entries from memory and from the store. An entry goes when its own key was
+   * acknowledged, or when every update merged into it was.
+   */
   async #forget(keys: QueueKey[]): Promise<void> {
-    if (keys.length > 0) {
-      const gone = new Set(keys.map(keyString));
-      this.#pending = this.#pending.filter((entry) => !gone.has(keyString(entry)));
-      await this.#queue.remove(keys);
-    }
-    this.#updateSyncStatus();
-  }
-
-  /** After merging queue entries, outstanding refs that covered them now cover the merged one. */
-  #retarget(merged: QueueKey[], into: QueueKey): void {
-    const gone = new Set(merged.map(keyString));
-    for (const sent of this.#outstanding.values()) {
-      if (sent.keys.some((key) => gone.has(keyString(key)))) {
-        sent.keys = [...sent.keys.filter((key) => !gone.has(keyString(key))), into];
+    const acked = new Set(keys.map(keyString));
+    const rows = [...this.#staleRows];
+    this.#pending = this.#pending.filter((entry) => {
+      if (!acked.has(keyString(entry))) {
+        for (const key of acked) entry.parts.delete(key);
+        if (entry.parts.size > 0) return true;
       }
+      if (entry.persisted) rows.push(keyOf(entry));
+      return false;
+    });
+    try {
+      if (rows.length > 0) await this.#queue.remove(rows);
+      this.#staleRows = [];
+    } catch (error) {
+      // The edits are on the relay; only the cleanup failed. Retry with the next removal.
+      this.#staleRows = rows;
+      this.#reportLocal('could not remove acknowledged updates from the queue', error);
+    } finally {
+      this.#updateSyncStatus();
     }
   }
 
@@ -546,7 +584,16 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   }
 }
 
+/** A queue entry as the provider tracks it in memory. */
+interface PendingEntry extends QueuedUpdate {
+  /** Keys of the local updates this entry contains (itself, or everything merged into it). */
+  parts: Set<string>;
+  /** Whether the entry is in the queue store. */
+  persisted: boolean;
+}
+
 const keyOf = ({ writer, id }: QueueKey): QueueKey => ({ writer, id });
+const rowOf = ({ writer, id, update }: QueuedUpdate): QueuedUpdate => ({ writer, id, update });
 const keyString = ({ writer, id }: QueueKey) => `${writer}\u0000${id}`;
 
 function randomId(): string {

@@ -310,4 +310,87 @@ describe('SyncProvider with RoomHost over a simulated link', () => {
     expect(tabC.text.toString()).toMatch(/from A/);
     expect(tabC.text.toString()).toMatch(/from B/);
   });
+
+  it('keeps a merged queue row until every update in it is acknowledged', async () => {
+    const log = new MemoryUpdateLog();
+    const host = new RoomHost({ log });
+    cleanups.push(() => host.close());
+    let updates = 0;
+    const link = new SimulatedLink({
+      latencyMs: 20,
+      accept: (socket) => {
+        const handle = host.accept(DOC, socket, 'merge');
+        return {
+          receive: (frame) => {
+            if (decodeMessage(frame).type === MessageType.Update && ++updates === 1) return;
+            handle.receive(frame);
+          },
+          closed: () => handle.closed(),
+        };
+      },
+    });
+    const queue = new MemoryQueueStore();
+    const doc = new Y.Doc();
+    const provider = new SyncProvider(doc, DOC, link.transport, {
+      queue,
+      maxQueueEntries: 2,
+      ackTimeoutMs: 10_000,
+    });
+    cleanups.push(() => provider.destroyAsync());
+    await provider.whenSynced();
+    const text = doc.getText('t');
+    text.insert(0, 'A');
+    text.insert(1, 'B');
+    text.insert(2, 'C');
+    // B and C are acknowledged, A (lost) is not: the merged row must survive.
+    await waitFor(() => log.size(DOC) === 2);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const rows = await queue.load();
+    expect(rows).toHaveLength(1);
+    const restored = new Y.Doc();
+    Y.applyUpdate(restored, rows[0]!.update);
+    expect(restored.getText('t').toString()).toContain('A');
+  });
+
+  it('retries failed queue writes and cleanups, and still reaches synced', async () => {
+    const { client } = setup();
+    const queue = new MemoryQueueStore();
+    const append = queue.append.bind(queue);
+    const remove = queue.remove.bind(queue);
+    let failAppend = true;
+    let failRemove = true;
+    queue.append = (entry) => {
+      if (failAppend) {
+        failAppend = false;
+        return Promise.reject(new Error('quota'));
+      }
+      return append(entry);
+    };
+    queue.remove = (keys) => {
+      if (failRemove) {
+        failRemove = false;
+        return Promise.reject(new Error('busy'));
+      }
+      return remove(keys);
+    };
+    const a = client({ queue, conditions: { online: false } });
+    a.text.insert(0, 'x');
+    await waitFor(() => a.provider.queueFailed);
+    a.text.insert(1, 'y');
+    await waitFor(() => !a.provider.queueFailed);
+    expect(await queue.load()).toHaveLength(2);
+
+    a.link.setOnline(true);
+    await a.provider.whenSynced();
+    // The first cleanup failed, but the status still settled; the next one removes the rows.
+    expect((await queue.load()).length).toBeGreaterThan(0);
+    a.text.insert(2, 'z');
+    await waitFor(() => a.provider.synced && a.provider.pendingUpdates === 0);
+    let rows = await queue.load();
+    for (let i = 0; i < 100 && rows.length > 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      rows = await queue.load();
+    }
+    expect(rows).toEqual([]);
+  });
 });
