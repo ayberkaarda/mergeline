@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { OtClient } from './client.js';
 import { CodecError, decodeMessage, encodeMessage, OtMessageType } from './codec.js';
-import { deleteAt, insertAt, type Operation } from './operation.js';
+import { apply, deleteAt, insertAt, OperationError, type Operation } from './operation.js';
 import { OtServer } from './server.js';
 
 interface Submitted {
@@ -18,6 +18,7 @@ function setup(document: string) {
     const c = new OtClient({
       site,
       document,
+      session: 1,
       submit: (revision, seq, op) => outbox.get(site)!.push({ revision, seq, op }),
     });
     c.connect();
@@ -27,10 +28,12 @@ function setup(document: string) {
   const deliver = (from: OtClient, others: OtClient[]) => {
     const msg = outbox.get(from.site)!.shift();
     if (!msg) throw new Error('nothing to deliver');
-    const result = server.receive(from.site, msg.revision, msg.seq, msg.op);
+    const result = server.receive(from.site, from.session, msg.revision, msg.seq, msg.op);
     if (result.kind !== 'applied') return result;
     from.acknowledge(result.revision, msg.seq);
-    for (const other of others) other.applyRemote(result.revision, from.site, msg.seq, result.op);
+    for (const other of others) {
+      other.applyRemote(result.revision, from.site, from.session, msg.seq, result.op);
+    }
     return result;
   };
   return { server, client, deliver, outbox };
@@ -40,10 +43,10 @@ describe('codec', () => {
   it('round-trips every message type', () => {
     const op = deleteAt(10, 2, 3);
     const messages = [
-      { type: OtMessageType.Hello, site: 'ä', revision: 300 },
+      { type: OtMessageType.Hello, site: 'ä', session: 2 ** 32 - 1, revision: 300 },
       { type: OtMessageType.Submit, revision: 1, seq: 2, op: insertAt(3, 1, 'héllo') },
       { type: OtMessageType.Welcome, revision: 0 },
-      { type: OtMessageType.Broadcast, revision: 7, site: 'B', seq: 9, op },
+      { type: OtMessageType.Broadcast, revision: 7, site: 'B', session: 3, seq: 9, op },
       { type: OtMessageType.Ack, revision: 2 ** 40, seq: 0 },
     ] as const;
     for (const message of messages) {
@@ -52,6 +55,16 @@ describe('codec', () => {
     expect(encodeMessage({ type: OtMessageType.Ack, revision: 5, seq: 1 })).toEqual(
       Uint8Array.from([1, 4, 5, 1]),
     );
+  });
+
+  it('keeps byte-order marks and lone surrogates intact', () => {
+    for (const text of ['\uFEFFa', '\uD83D', '\uDE00x', 'a\uD83D\uDE00b', '\u0000']) {
+      const op = insertAt(0, 0, text);
+      const message = { type: OtMessageType.Submit, revision: 0, seq: 0, op } as const;
+      const decoded = decodeMessage(encodeMessage(message));
+      expect(decoded).toEqual(message);
+      expect(decoded.type === OtMessageType.Submit && apply('', decoded.op)).toBe(text);
+    }
   });
 
   it('rejects malformed frames', () => {
@@ -104,14 +117,49 @@ describe('OtServer and OtClient', () => {
   it('ignores a duplicate submission', () => {
     const server = new OtServer('x');
     const op = insertAt(1, 1, 'y');
-    expect(server.receive('A', 0, 0, op).kind).toBe('applied');
-    expect(server.receive('A', 0, 0, op)).toEqual({ kind: 'duplicate', revision: 1 });
+    expect(server.receive('A', 1, 0, 0, op).kind).toBe('applied');
+    expect(server.receive('A', 1, 0, 0, op)).toEqual({ kind: 'duplicate', revision: 1 });
     expect(server.document).toBe('xy');
+  });
+
+  it('accepts a recreated client whose sequence numbers start again', () => {
+    const server = new OtServer('');
+    expect(server.receive('A', 1, 0, 0, insertAt(0, 0, 'a')).kind).toBe('applied');
+    expect(server.receive('A', 1, 1, 1, insertAt(1, 1, 'b')).kind).toBe('applied');
+    // Site A restarts from saved state: a new instance gets a new session.
+    const restored = new OtClient({ site: 'A', document: 'ab', revision: 2, submit: () => {} });
+    expect(restored.session).not.toBe(1);
+    const result = server.receive('A', restored.session, 2, 0, insertAt(2, 2, 'c'));
+    expect(result.kind).toBe('applied');
+    expect(server.document).toBe('abc');
+  });
+
+  it('keeps its own copy of accepted operations', () => {
+    const server = new OtServer('x');
+    const op = insertAt(1, 1, 'y');
+    server.receive('A', 1, 0, 0, op);
+    (op.components[1] as { insert: string }).insert = 'zzz';
+    expect(server.history[0]!.op.components[1]).toEqual({ insert: 'y' });
+    expect(Object.isFrozen(server.history[0]!.op.components[1])).toBe(true);
+    expect(server.document).toBe('xy');
+  });
+
+  it('leaves the client unchanged when a remote operation does not apply', () => {
+    const { client } = setup('abc');
+    const a = client('A');
+    a.applyLocal(insertAt(3, 0, '>'));
+    expect(() => a.applyRemote(1, 'B', 1, 0, insertAt(5, 0, 'bad'))).toThrow(OperationError);
+    expect(a.revision).toBe(0);
+    expect(a.document).toBe('>abc');
+    expect(a.transforms).toBe(0);
+    a.applyRemote(1, 'B', 1, 0, insertAt(3, 3, '!'));
+    expect(a.revision).toBe(1);
+    expect(a.document).toBe('>abc!');
   });
 
   it('rejects unknown revisions', () => {
     const server = new OtServer('x');
-    expect(() => server.receive('A', 1, 0, insertAt(1, 0, 'y'))).toThrow();
+    expect(() => server.receive('A', 1, 1, 0, insertAt(1, 0, 'y'))).toThrow();
   });
 
   it('treats its own operation in the catch-up as the acknowledgement', () => {
@@ -120,10 +168,10 @@ describe('OtServer and OtClient', () => {
     a.applyLocal(deleteAt(3, 0, 1));
     a.disconnect();
     a.applyLocal(insertAt(2, 2, 'd'));
-    server.receive('A', 0, 0, deleteAt(3, 0, 1));
+    server.receive('A', a.session, 0, 0, deleteAt(3, 0, 1));
     const catchUp = server.since(a.revision);
     for (const [i, entry] of catchUp.entries()) {
-      expect(a.applyRemote(i + 1, entry.site, entry.seq, entry.op)).toBe('ack');
+      expect(a.applyRemote(i + 1, entry.site, entry.session, entry.seq, entry.op)).toBe('ack');
     }
     expect(a.state.kind).toBe('awaiting-confirm');
   });

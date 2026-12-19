@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compareScenario, runScenario } from './compare.js';
+import type { RunResult } from './runner.js';
 import {
   concurrentInsert,
   flakyNetwork,
@@ -8,6 +9,7 @@ import {
   randomScenario,
   scenarios,
   serverOutage,
+  type Scenario,
 } from './scenario.js';
 
 describe('classic scenarios', () => {
@@ -98,14 +100,48 @@ describe('classic scenarios', () => {
   });
 });
 
+/**
+ * Independent oracle: with every character unique, the converged text must hold exactly the
+ * initial characters plus everything inserted minus everything deleted, each once.
+ */
+function expectCharactersPreserved(scenario: Scenario, result: RunResult): void {
+  const inserted = [...scenario.initialText];
+  const removed = new Set<string>();
+  for (const event of result.timeline) {
+    if (event.kind !== 'edit') continue;
+    if (event.inserted) inserted.push(...event.inserted);
+    // Two clients may delete the same character concurrently; it is gone once either way.
+    if (event.removed) for (const ch of event.removed) removed.add(ch);
+  }
+  expect(new Set(inserted).size, 'scenario characters are unique').toBe(inserted.length);
+  const want = inserted.filter((ch) => !removed.has(ch)).sort();
+  expect([...result.serverText].sort()).toEqual(want);
+}
+
+function expectHealthy(scenario: Scenario, result: RunResult): void {
+  const label = `${result.engine} seed ${scenario.seed}`;
+  expect(result.converged, `${label}: ${JSON.stringify(result.finalTexts)}`).toBe(true);
+  expect(
+    Object.values(result.pendingAtEnd).every((n) => n === 0),
+    label,
+  ).toBe(true);
+  expectCharactersPreserved(scenario, result);
+}
+
 describe('randomised convergence', () => {
-  it('OT converges over random latencies, outages and partitions', () => {
+  // Coverage: OT 300 lossless + 100 lossy runs, CRDT 100 lossless + 100 lossy runs. Every run
+  // has random latency and jitter, offline periods, a server outage and a peer link; lossy runs
+  // lose 3% of frames on every link. Characters are unique, half of them surrogate pairs.
+  const options = (seed: number, dropRate: number) =>
+    randomScenario(seed, { clients: 2 + (seed % 3), edits: 30, dropRate, uniqueText: true });
+
+  it('OT converges without losing or duplicating characters', () => {
     let serverTransforms = 0;
     let clientTransforms = 0;
     for (let seed = 1; seed <= 300; seed++) {
-      const scenario = randomScenario(seed, { clients: 2 + (seed % 3), edits: 30 });
+      const scenario = options(seed, 0);
       const result = runScenario(scenario, 'ot');
-      expect(result.converged, `seed ${seed}: ${JSON.stringify(result.finalTexts)}`).toBe(true);
+      expectHealthy(scenario, result);
       serverTransforms += result.serverWork.transforms;
       clientTransforms += result.clientTransforms;
     }
@@ -117,23 +153,89 @@ describe('randomised convergence', () => {
   it('OT converges over lossy links', () => {
     let dropped = 0;
     for (let seed = 1; seed <= 100; seed++) {
-      const scenario = randomScenario(seed, { clients: 3, edits: 25, dropRate: 0.03 });
+      const scenario = options(seed, 0.03);
       const result = runScenario(scenario, 'ot');
-      expect(result.converged, `seed ${seed}`).toBe(true);
+      expectHealthy(scenario, result);
       dropped += result.dropped;
+      expect(result.messages.attempted).toBe(
+        result.messages.count + result.messages.dropped + result.messages.discarded,
+      );
     }
     expect(dropped).toBeGreaterThan(100);
   });
 
   it('the CRDT converges on the same scenarios', () => {
-    for (let seed = 1; seed <= 100; seed++) {
-      const scenario = randomScenario(seed, {
-        clients: 3,
-        edits: 25,
-        dropRate: seed % 2 ? 0.03 : 0,
-      });
+    let dropped = 0;
+    for (let seed = 1; seed <= 200; seed++) {
+      const scenario = options(seed, seed > 100 ? 0.03 : 0);
       const result = runScenario(scenario, 'crdt');
-      expect(result.converged, `seed ${seed}`).toBe(true);
+      expectHealthy(scenario, result);
+      dropped += result.dropped;
     }
+    expect(dropped).toBeGreaterThan(100);
+  });
+});
+
+describe('runner details', () => {
+  it('keeps surrogate pairs together when typing at a fixed offset', () => {
+    const scenario: Scenario = {
+      id: 'emoji',
+      title: 'emoji',
+      summary: '',
+      initialText: '',
+      clients: [{ id: 'A' }, { id: 'B' }],
+      steps: [{ at: 0, kind: 'type', client: 'A', index: 0, text: '😀x🎉', intervalMs: 10 }],
+    };
+    for (const engine of ['ot', 'crdt'] as const) {
+      expect(runScenario(scenario, engine).serverText).toBe('😀x🎉');
+    }
+  });
+
+  it('moves edits off the middle of a surrogate pair', () => {
+    const scenario: Scenario = {
+      id: 'split',
+      title: 'split',
+      summary: '',
+      initialText: 'a😀b',
+      clients: [{ id: 'A' }],
+      steps: [
+        { at: 0, kind: 'insert', client: 'A', index: 2, text: '|' },
+        { at: 10, kind: 'delete', client: 'A', index: 0, length: 3 },
+      ],
+    };
+    for (const engine of ['ot', 'crdt'] as const) {
+      const result = runScenario(scenario, engine);
+      expect(result.serverText).toBe('b');
+      expect(result.timeline.find((e) => e.removed)?.removed).toBe('a|😀');
+    }
+  });
+
+  it('dates convergence by the last visible change', () => {
+    // Both delete the same character: the late duplicate delete changes nothing.
+    const scenario: Scenario = {
+      id: 'same-delete',
+      title: 'same delete',
+      summary: '',
+      initialText: 'abc',
+      clients: [
+        { id: 'A', link: { latencyMs: 50 } },
+        { id: 'B', link: { latencyMs: 60 } },
+      ],
+      steps: [
+        { at: 100, kind: 'delete', client: 'A', index: 1, length: 1 },
+        { at: 100, kind: 'delete', client: 'B', index: 1, length: 1 },
+      ],
+    };
+    const ot = runScenario(scenario, 'ot');
+    expect(ot.serverText).toBe('ac');
+    const lastIntegration = Math.max(
+      ...ot.timeline.filter((e) => e.kind === 'receive' || e.kind === 'transform').map((e) => e.t),
+    );
+    // Later messages that change nothing visible do not delay convergence.
+    expect(ot.convergedAt).toBeLessThan(lastIntegration);
+    // OT: A's session is ready at 150, its delete reaches the server at 200; B's arrives at 240
+    // and is transformed into a no-op.
+    expect(ot.convergedAt).toBe(200);
+    expect(runScenario(scenario, 'crdt').serverText).toBe('ac');
   });
 });

@@ -70,4 +70,40 @@ describe('VirtualLink', () => {
     expect(log.filter((l) => l.includes('close'))).toHaveLength(2);
     expect(link.stats.connections).toBe(2);
   });
+
+  it('reports what happened to each frame', () => {
+    const { scheduler, link, ports } = pair();
+    scheduler.run();
+    expect(ports.a!.send(Uint8Array.of(1))).toBe('transmitted');
+    link.set({ dropRate: 1 });
+    expect(ports.a!.send(Uint8Array.of(2))).toBe('dropped');
+    link.set({ dropRate: 0 });
+    expect(ports.a!.send(Uint8Array.of(3))).toBe('discarded');
+    expect(link.stats).toMatchObject({ framesUp: 1, dropped: 1, discarded: 1 });
+  });
+
+  it('retries with a delay under total loss instead of spinning', () => {
+    const { scheduler, link, ports, log } = pair();
+    const reopen = () => ports.a!.send(Uint8Array.of(0));
+    scheduler.run();
+    link.set({ dropRate: 1 });
+    // Every reopened connection immediately loses a frame.
+    let opens = 0;
+    const timer = () => {
+      if (scheduler.now < 100) {
+        if (link.open) {
+          opens++;
+          reopen();
+        }
+        scheduler.after(10, timer);
+      }
+    };
+    timer();
+    scheduler.at(100, () => link.set({ dropRate: 0 }));
+    scheduler.run(1_000, 10_000);
+    expect(opens).toBeGreaterThan(0);
+    expect(opens).toBeLessThanOrEqual(3);
+    expect(link.open).toBe(true);
+    expect(log.filter((l) => l.includes('close')).length).toBe(2 * link.stats.dropped);
+  });
 });
