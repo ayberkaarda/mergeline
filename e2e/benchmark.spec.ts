@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
+import { requireWasm } from './helpers';
 
 interface Engine {
   readonly localMs: number[];
@@ -20,7 +21,7 @@ const opsPerSecond = (ops: number, times: number[]) => Math.round(ops / (median(
 
 test.describe.configure({ timeout: 120_000 });
 
-test('shows the published numbers and completes a run in this browser', async ({ page }) => {
+test('shows the published numbers of every trace', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('link', { name: 'Benchmark' }).click();
   await expect(page).toHaveURL(/\/benchmark$/);
@@ -45,7 +46,15 @@ test('shows the published numbers and completes a run in this browser', async ({
   // The chart has a table of its data.
   await page.getByText('Chart data as a table').first().click();
   await expect(page.getByRole('table', { name: /Cumulative replay time/ }).first()).toBeVisible();
+  // Memory is measured differently per engine: each figure names its method, with no verdict.
+  const memory = page.getByRole('region', { name: 'Memory after replay' });
+  await expect(memory).toContainText('Measured differently');
+  await expect(memory).not.toContainText(/more memory|less memory/);
+});
 
+test('completes a run in this browser', async ({ page }) => {
+  requireWasm();
+  await page.goto('/benchmark');
   const live = page.locator('[data-live-state]');
   await expect(live).toHaveAttribute('data-live-state', 'idle');
   await page.getByRole('button', { name: 'Run in this browser' }).click();

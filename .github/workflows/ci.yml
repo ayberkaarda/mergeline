@@ -106,6 +106,9 @@ jobs:
         run: pnpm --filter @mergeline/crdt-wasm build:wasm
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm exec playwright test
+        env:
+          # The lab engine and benchmark tests fail instead of skipping without the module.
+          MERGELINE_REQUIRE_WASM: '1'
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

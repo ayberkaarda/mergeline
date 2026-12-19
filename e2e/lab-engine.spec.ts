@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { requireWasm } from './helpers';
 
 const pane = (page: Page, letter: string) => page.getByRole('region', { name: `Client ${letter}` });
 const field = (page: Page, letter: string) =>
@@ -29,6 +30,7 @@ async function playToConverged(page: Page) {
 }
 
 test('plays the same-sentence scenario to converged on both engines', async ({ page }) => {
+  requireWasm();
   await page.goto('/lab');
   await expect(engineButton(page, 'Yjs')).toHaveAttribute('aria-pressed', 'true');
   await expect(badge(page)).toHaveAttribute('data-state', 'converged', { timeout: 20_000 });
@@ -60,6 +62,7 @@ test('plays the same-sentence scenario to converged on both engines', async ({ p
 });
 
 test('typing in one Mergeline client reaches the other, also after a cut', async ({ page }) => {
+  requireWasm();
   await page.goto('/lab?engine=mergeline');
   await expect(badge(page)).toHaveAttribute('data-state', 'converged', { timeout: 20_000 });
 
