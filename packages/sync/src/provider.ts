@@ -390,7 +390,14 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     const missing = Y.encodeStateAsUpdate(this.doc, relayStateVector);
     // Everything queued so far is in the document, so `missing` covers all of it.
     const covered = this.#pending.map(keyOf);
-    if (!isEmptyUpdate(missing)) {
+    // `missing` always carries the whole delete set. On a periodic re-handshake with nothing
+    // queued, every local deletion has already been acknowledged and every other one came from
+    // the relay, so unless there are insertions the relay lacks there is nothing to send.
+    const redundant =
+      !firstSync && covered.length === 0 && Y.parseUpdateMeta(missing).to.size === 0;
+    if (redundant) {
+      // Nothing to deliver.
+    } else if (!isEmptyUpdate(missing)) {
       this.#sendUpdate(missing, covered);
     } else if (covered.length > 0) {
       // The relay already has everything we queued (e.g. the Ack was lost with the connection).

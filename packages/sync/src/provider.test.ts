@@ -320,6 +320,34 @@ describe('SyncProvider with RoomHost over a simulated link', () => {
     expect(log.size(DOC)).toBe(1);
   });
 
+  it('does not resend acknowledged deletions on a periodic re-handshake', async () => {
+    const host = new RoomHost({ log: new MemoryUpdateLog() });
+    cleanups.push(() => host.close());
+    const sentUpdates: number[] = [];
+    const link = new SimulatedLink({
+      accept: (socket) => host.accept(DOC, socket, 'idle'),
+      onFrame: (frame) => {
+        if (frame.direction === 'up' && decodeMessage(frame.frame).type === MessageType.Update) {
+          sentUpdates.push(frame.sentAt);
+        }
+      },
+    });
+    const doc = new Y.Doc();
+    const provider = new SyncProvider(doc, DOC, link.transport, { resyncIntervalMs: 20 });
+    cleanups.push(() => provider.destroyAsync());
+    await provider.whenSynced();
+    doc.getText('t').insert(0, 'abc');
+    doc.getText('t').delete(1, 1);
+    await waitFor(() => provider.synced && provider.pendingUpdates === 0);
+    const before = sentUpdates.length;
+    let handshakes = 0;
+    const hellos = link.stats.framesUp;
+    await waitFor(() => (handshakes = link.stats.framesUp - hellos) >= 5, 3_000, 'handshakes');
+    expect(handshakes).toBeGreaterThanOrEqual(5);
+    expect(sentUpdates.length).toBe(before);
+    expect(provider.status).toBe('synced');
+  });
+
   it('keeps the queues of two tabs apart in a shared store', async () => {
     const { client } = setup();
     const queue = new MemoryQueueStore();
