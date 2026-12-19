@@ -32,7 +32,7 @@ function randomUint(random: () => number): number {
 }
 
 function randomMessage(random: () => number): Message {
-  switch (Math.floor(random() * 7)) {
+  switch (Math.floor(random() * 12)) {
     case 0:
       return {
         type: MessageType.Hello,
@@ -58,6 +58,45 @@ function randomMessage(random: () => number): Message {
       return { type: MessageType.Awareness, update: randomBytes(random, 128) };
     case 5:
       return { type: MessageType.Error, code: randomUint(random), message: randomString(random) };
+    case 7:
+      return {
+        type: MessageType.SealedHello,
+        docId: randomString(random),
+        token: randomString(random),
+        proof: randomBytes(random, 40),
+        afterSeq: randomUint(random),
+      };
+    case 8:
+      return {
+        type: MessageType.SealedDiff,
+        epoch: randomUint(random),
+        lastSeq: randomUint(random),
+        sinceSnapshot: randomUint(random),
+        snapshotSeq: randomUint(random),
+        snapshot: randomBytes(random, 256),
+        entries: Array.from({ length: Math.floor(random() * 4) }, () => ({
+          seq: randomUint(random),
+          bytes: randomBytes(random, 64),
+        })),
+      };
+    case 9:
+      return { type: MessageType.SealedAck, ref: randomUint(random), seq: randomUint(random) };
+    case 10:
+      return {
+        type: MessageType.SealedSnapshot,
+        ref: randomUint(random),
+        uptoSeq: randomUint(random),
+        snapshot: randomBytes(random, 256),
+      };
+    case 11:
+      return {
+        type: MessageType.Rotate,
+        ref: randomUint(random),
+        epoch: randomUint(random),
+        verifier: randomBytes(random, 40),
+        uptoSeq: randomUint(random),
+        snapshot: randomBytes(random, 256),
+      };
     default: {
       const total = 1 + Math.floor(random() * 10);
       return {
@@ -78,6 +117,35 @@ describe('protocol codec', () => {
       { type: MessageType.Diff, update: Uint8Array.of(0, 0), stateVector: Uint8Array.of() },
       { type: MessageType.Update, ref: 42, update: Uint8Array.of(9, 8, 7) },
       { type: MessageType.Ack, ref: Number.MAX_SAFE_INTEGER },
+      {
+        type: MessageType.SealedHello,
+        docId: 'doc-1',
+        token: 'tok',
+        proof: new Uint8Array(32).fill(7),
+        afterSeq: 12,
+      },
+      {
+        type: MessageType.SealedDiff,
+        epoch: 2,
+        lastSeq: 9,
+        sinceSnapshot: 2,
+        snapshotSeq: 7,
+        snapshot: Uint8Array.of(1, 2, 3),
+        entries: [
+          { seq: 8, bytes: Uint8Array.of(4) },
+          { seq: 9, bytes: Uint8Array.of(5, 6) },
+        ],
+      },
+      { type: MessageType.SealedAck, ref: 3, seq: 0 },
+      { type: MessageType.SealedSnapshot, ref: 4, uptoSeq: 9, snapshot: Uint8Array.of(1) },
+      {
+        type: MessageType.Rotate,
+        ref: 5,
+        epoch: 3,
+        verifier: new Uint8Array(32),
+        uptoSeq: 9,
+        snapshot: Uint8Array.of(2),
+      },
       { type: MessageType.Awareness, update: Uint8Array.of(5) },
       { type: MessageType.Error, code: ErrorCode.Unauthorized, message: 'nope' },
       { type: MessageType.Chunk, transferId: 1, index: 2, total: 3, bytes: Uint8Array.of(1) },
@@ -152,5 +220,11 @@ describe('protocol codec', () => {
   it('recognises the empty Yjs update', () => {
     expect(isEmptyUpdate(Uint8Array.of(0, 0))).toBe(true);
     expect(isEmptyUpdate(Uint8Array.of(0, 1))).toBe(false);
+  });
+
+  it('refuses a SealedDiff whose entry count the frame cannot hold', () => {
+    // version, type, epoch 0, lastSeq 0, since 0, snapshotSeq 0, empty snapshot, count 100.
+    const frame = Uint8Array.of(PROTOCOL_VERSION, MessageType.SealedDiff, 0, 0, 0, 0, 0, 100);
+    expect(() => decodeMessage(frame)).toThrow(ProtocolError);
   });
 });
