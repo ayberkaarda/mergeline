@@ -114,6 +114,30 @@ async function shareLinkPath(page) {
   return `${url.pathname}${url.hash}`;
 }
 
+/**
+ * A fixed, made-up key and fingerprint in place of the real ones before a capture: a picture of
+ * the Share dialog must never publish a working key, least of all one of an external deployment.
+ */
+const DISPLAY_KEY = '#k=EXAMPLE-not-a-real-key-00000000000000000000';
+const DISPLAY_FINGERPRINT = 'AES-GCM 256 · fingerprint 3A9F 61C2 0B7E';
+
+async function showSyntheticKey(page) {
+  await page.evaluate(
+    ({ key, fingerprint }) => {
+      for (const element of document.querySelectorAll('.sc-link__key')) element.textContent = key;
+      for (const element of document.querySelectorAll('.share-dialog__url')) {
+        element.setAttribute('title', `${element.textContent ?? ''}`);
+      }
+      for (const element of document.querySelectorAll('.share-dialog__fingerprint')) {
+        element.textContent = fingerprint;
+      }
+    },
+    { key: DISPLAY_KEY, fingerprint: DISPLAY_FINGERPRINT },
+  );
+  const shown = await page.locator('.share-dialog').innerHTML();
+  if (/#k=(?!EXAMPLE)/.test(shown)) throw new Error('a real key is still visible in the dialog');
+}
+
 async function writeKitchenPlan(page) {
   const content = page.getByRole('textbox', { name: 'Document content' });
   await content.click();
@@ -469,6 +493,7 @@ async function captureShare(browser, device) {
     await page.getByRole('button', { name: 'Share', exact: true }).click();
     await page.getByRole('dialog').waitFor();
     await settle(page);
+    await showSyntheticKey(page);
     const shareFile = join(outDir, `share${device.name}-${theme}.png`);
     await page.screenshot({ path: shareFile });
     files.push(shareFile);
