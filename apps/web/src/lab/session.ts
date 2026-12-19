@@ -314,7 +314,14 @@ export class LabSession {
       title: scenario.label,
       room: scenario.room,
       base: seed,
-      relay: this.inspector.relayDoc,
+      relay: {
+        doc: this.inspector.relayDoc,
+        // The inspector names relay connections after the client's letter.
+        subscribe: (listener) =>
+          this.inspector.onRelayCommit((update, peerId) =>
+            listener(update, this.#clientOfPeer(peerId)),
+          ),
+      },
     });
     for (const { slot, doc } of docs) {
       this.#replicas.push(
@@ -478,6 +485,14 @@ export class LabSession {
     );
   }
 
+  /** Client id behind a relay connection (`client-A`, …), while that client is in the lab. */
+  #clientOfPeer(peerId: string | undefined): number | undefined {
+    const letter = peerId ? /^client-(\w+)$/.exec(peerId)?.[1] : undefined;
+    return letter
+      ? this.#replicas.find((replica) => replica.letter === letter)?.clientId
+      : undefined;
+  }
+
   #find(slot: Slot): ReplicaEntry | undefined {
     return this.#replicas.find((replica) => replica.slot === slot);
   }
@@ -513,7 +528,17 @@ export class LabSession {
       slot,
     });
     this.inspector.attach(slot, letter, doc, provider, seed);
-    this.history.attach({ slot, letter, name: `Client ${letter}` }, doc, provider);
+    this.history.attach({ slot, letter, name: `Client ${letter}` }, doc, provider, {
+      settled: () => provider.synced && provider.pendingUpdates === 0,
+      watch: (listener) => {
+        provider.on('pending', listener);
+        provider.on('status', listener);
+        return () => {
+          provider.off('pending', listener);
+          provider.off('status', listener);
+        };
+      },
+    });
     const onChange = () => this.#changed();
     provider.on('status', onChange);
     provider.on('pending', onChange);
