@@ -1,4 +1,3 @@
-import { CONTENT_FIELD } from '@mergeline/editor';
 import * as Y from 'yjs';
 import type { StructId } from './ids';
 import { type ContentKind, describeContent } from './oplog';
@@ -57,12 +56,15 @@ function toStoreItem(item: Y.Item, parent: string): StoreItem {
 
 const keyOf = (item: Y.Item) => `${item.id.client}:${item.id.clock}`;
 
+/** Parent key of the items directly under the root type. */
+export const ROOT_PARENT = 'root';
+
 /**
- * Walks the struct store behind the document's content (default: the editor's fragment) in
- * document order, tombstones included: it follows each type's linked list of items rather than
- * its visible children. Attributes are left out.
+ * Walks the struct store behind a root type (e.g. the editor's XML fragment) in document order,
+ * tombstones included: it follows each type's linked list of items rather than its visible
+ * children, and descends into nested elements. Attributes are left out.
  */
-export function walkItems(doc: Y.Doc, field = CONTENT_FIELD): ItemWalk {
+export function walkItems<Event>(root: Y.AbstractType<Event>): ItemWalk {
   const items: StoreItem[] = [];
   const blocks: ItemBlock[] = [];
   const visit = (
@@ -86,7 +88,7 @@ export function walkItems(doc: Y.Doc, field = CONTENT_FIELD): ItemWalk {
     }
     if (isText) blocks.push({ key: parent, path, deleted, items: own });
   };
-  visit(doc.getXmlFragment(field) as Y.AbstractType<unknown>, field, [], false);
+  visit(root as Y.AbstractType<unknown>, ROOT_PARENT, [], false);
   return { items, blocks };
 }
 

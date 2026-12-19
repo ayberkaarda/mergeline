@@ -15,6 +15,7 @@
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource-variable/newsreader": "^5.3.1",
     "@mergeline/editor": "workspace:*",
+    "@mergeline/inspector": "workspace:*",
     "@mergeline/sync": "workspace:*",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

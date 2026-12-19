@@ -1,13 +1,63 @@
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { locate, plain, textNodes, writeBlocks } from '../content';
 import { deficits, deleteRanges, gapSize, unionVector, vectorDelta } from './clocks';
 import { decisiveTie, findTies } from './decisive';
 import { idText, printable, rangeText } from './ids';
 import { walkItems } from './items';
 import { decodeOps, extendRun, OpLog, type OpRecord, storedText } from './oplog';
-import { InspectorRecorder } from './recorder';
 import { RingBuffer } from './ring';
+
+/** The editor's content: an XML fragment of blocks, each holding one text node. */
+const root = (doc: Y.Doc) => doc.getXmlFragment('content');
+
+function block(name: string, text: string): Y.XmlElement {
+  const element = new Y.XmlElement(name);
+  element.insert(0, [new Y.XmlText(text)]);
+  return element;
+}
+
+type Block = { kind: 'paragraph'; text: string } | { kind: 'bullets'; items: string[] };
+
+function writeBlocks(doc: Y.Doc, blocks: readonly Block[]) {
+  root(doc).insert(
+    0,
+    blocks.map((each) => {
+      if (each.kind === 'paragraph') return block('paragraph', each.text);
+      const list = new Y.XmlElement('bulletList');
+      list.insert(
+        0,
+        each.items.map((text) => {
+          const item = new Y.XmlElement('listItem');
+          item.insert(0, [block('paragraph', text)]);
+          return item;
+        }),
+      );
+      return list;
+    }),
+  );
+}
+
+function textNodes(doc: Y.Doc): Y.XmlText[] {
+  const nodes: Y.XmlText[] = [];
+  const visit = (type: Y.XmlFragment | Y.XmlElement) => {
+    for (const child of type.toArray()) {
+      if (child instanceof Y.XmlText) nodes.push(child);
+      else if (child instanceof Y.XmlElement) visit(child);
+    }
+  };
+  visit(root(doc));
+  return nodes;
+}
+
+const plain = (text: Y.XmlText) => text.toString();
+
+function locate(doc: Y.Doc, needle: string, edge: 'start' | 'end') {
+  for (const text of textNodes(doc)) {
+    const at = plain(text).indexOf(needle);
+    if (at >= 0) return { text, index: edge === 'start' ? at : at + needle.length };
+  }
+  throw new Error(`Text not found: ${needle}`);
+}
 
 const A = 1873;
 const B = 4120;
@@ -56,7 +106,7 @@ describe('item walker', () => {
   it('lists the items of each text node in document order, tombstones included', () => {
     const { a, b } = sameSentence();
     expect(paragraph(a)).toBe('Ship the signed tested release Friday.');
-    const walk = walkItems(a);
+    const walk = walkItems(root(a));
     expect(walk.blocks).toHaveLength(1);
     const block = walk.blocks[0];
     expect(block?.path).toEqual(['paragraph']);
@@ -66,7 +116,7 @@ describe('item walker', () => {
     expect(tomb).toMatchObject({ content: 'on ', client: A, length: 3 });
     // Both replicas hold the same list.
     const strip = (doc: Y.Doc) =>
-      walkItems(doc).items.map(({ client, clock, length, deleted }) => ({
+      walkItems(root(doc)).items.map(({ client, clock, length, deleted }) => ({
         client,
         clock,
         length,
@@ -77,7 +127,7 @@ describe('item walker', () => {
 
   it('records the left and right origins of every run', () => {
     const { a } = sameSentence();
-    const items = walkItems(a).blocks[0]?.items ?? [];
+    const items = walkItems(root(a)).blocks[0]?.items ?? [];
     const signed = items.find((item) => item.content === 'signed ');
     const tested = items.find((item) => item.content === 'tested ');
     const ship = items[0];
@@ -97,7 +147,7 @@ describe('item walker', () => {
     writeBlocks(doc, [{ kind: 'paragraph', text: 'keep drop keep' }]);
     const spot = locate(doc, 'drop ', 'start');
     spot.text.delete(spot.index, 5);
-    const items = walkItems(doc).blocks[0]?.items ?? [];
+    const items = walkItems(root(doc)).blocks[0]?.items ?? [];
     const gone = items.find((item) => item.deleted);
     expect(gone).toMatchObject({ content: null, contentKind: 'collected', length: 5 });
   });
@@ -107,7 +157,7 @@ describe('item walker', () => {
     writeBlocks(a, [{ kind: 'bullets', items: ['first', 'second'] }]);
     const list = a.getXmlFragment('content').get(0) as Y.XmlElement;
     list.delete(1, 1);
-    const walk = walkItems(a);
+    const walk = walkItems(root(a));
     expect(walk.blocks.map((block) => [block.path.join('>'), block.deleted])).toEqual([
       ['bulletList>listItem>paragraph', false],
       ['bulletList>listItem>paragraph', true],
@@ -120,7 +170,7 @@ describe('decisive item', () => {
   it('finds the tie of the same-sentence scenario and the client-id rule that ordered it', () => {
     const { a, b } = sameSentence();
     for (const doc of [a, b]) {
-      const ties = findTies(walkItems(doc).items);
+      const ties = findTies(walkItems(root(doc)).items);
       expect(ties).toHaveLength(1);
       const tie = decisiveTie(ties);
       expect(tie?.left).toMatchObject({ client: A, content: 'signed ' });
@@ -148,7 +198,7 @@ describe('decisive item', () => {
       sync(...docs);
       for (const doc of docs) {
         expect(paragraph(doc)).toBe('xaby');
-        const tie = decisiveTie(findTies(walkItems(doc).items));
+        const tie = decisiveTie(findTies(walkItems(root(doc)).items));
         expect([tie?.left.client, tie?.right.client]).toEqual([A, B]);
       }
     }
@@ -165,7 +215,7 @@ describe('decisive item', () => {
       return doc;
     });
     sync(...docs);
-    const ties = findTies(walkItems(docs[0] as Y.Doc).items);
+    const ties = findTies(walkItems(root(docs[0] as Y.Doc)).items);
     expect(ties.map((tie) => [tie.left.client, tie.right.client])).toEqual([
       [A, B],
       [B, C],
@@ -183,7 +233,7 @@ describe('decisive item', () => {
     typeBefore(b, 'ay', 'b');
     sync(a, b);
     expect(paragraph(a)).toBe('xbay');
-    expect(findTies(walkItems(a).items)).toEqual([]);
+    expect(findTies(walkItems(root(a)).items)).toEqual([]);
   });
 
   it('ignores a run split by a later insert', () => {
@@ -196,12 +246,12 @@ describe('decisive item', () => {
     typeBefore(b, 'c', 'Z');
     sync(a, b);
     expect(paragraph(a)).toBe('xabZcy');
-    expect(findTies(walkItems(a).items)).toEqual([]);
+    expect(findTies(walkItems(root(a)).items)).toEqual([]);
   });
 
   it('prefers a visible tie over one between tombstones', () => {
     const { a } = sameSentence();
-    const ties = findTies(walkItems(a).items);
+    const ties = findTies(walkItems(root(a)).items);
     const tomb = { ...ties[0]!, left: { ...ties[0]!.left, deleted: true } };
     expect(decisiveTie([ties[0]!, tomb])).toBe(ties[0]);
   });
@@ -350,56 +400,5 @@ describe('ids', () => {
     expect(rangeText(A, 27, 7, label)).toBe('A:27–33');
     expect(rangeText(B, 4, 1, label)).toBe('B:4');
     expect(printable('a\nb\u0001')).toBe('a\\nb\\u0001');
-  });
-});
-
-describe('recorder', () => {
-  it('logs local and remote updates per party and mirrors the relay', async () => {
-    const recorder = new InspectorRecorder();
-    recorder.reset('room');
-    const a = replica(A);
-    const b = replica(B);
-    const remote = {};
-    recorder.attach('a', 'A', a, remote);
-    recorder.attach('b', 'B', b, remote);
-    const relayLog = recorder.createRelayLog();
-    let notified = 0;
-    const stop = recorder.subscribe(() => notified++);
-
-    a.getText('t').insert(0, 'hi');
-    const update = Y.encodeStateAsUpdate(a);
-    await relayLog.appendUpdate('room', update, 'client-A');
-    Y.applyUpdate(b, update, remote);
-    recorder.network('a', 'cable cut on A');
-
-    expect(recorder.rows('a').map((row) => [row.kind, row.source])).toEqual([
-      ['ins', 'local'],
-      ['net', 'local'],
-    ]);
-    expect(recorder.rows('b').map((row) => [row.kind, row.source, row.from])).toEqual([
-      ['ins', 'remote', 'relay'],
-    ]);
-    expect(recorder.rows('relay').map((row) => [row.kind, row.from])).toEqual([['ins', 'A']]);
-    expect(recorder.relayDoc.getText('t').toString()).toBe('hi');
-    expect(recorder.parties().map((party) => party.key)).toEqual(['a', 'b', 'relay']);
-    expect(notified).toBeGreaterThanOrEqual(4);
-
-    // A deletion names its actor only where that is known.
-    const before = Y.encodeStateVector(b);
-    a.getText('t').delete(0, 1);
-    const deletion = Y.encodeStateAsUpdate(a, before);
-    await relayLog.appendUpdate('room', deletion, 'client-A');
-    Y.applyUpdate(b, deletion, remote);
-    const lastDel = (party: 'a' | 'b' | 'relay') =>
-      recorder.rows(party).findLast((row) => row.kind === 'del');
-    expect(lastDel('a')).toMatchObject({ actor: A, content: 'h' });
-    expect(lastDel('relay')?.actor).toBe(A);
-    expect(lastDel('b')).toMatchObject({ actor: undefined, content: 'h' });
-
-    recorder.detach('b');
-    expect(recorder.label(B)).toBe(String(B));
-    expect(recorder.slotOf(B)).toBe('b');
-    expect(recorder.rows('b')).toEqual([]);
-    stop();
   });
 });

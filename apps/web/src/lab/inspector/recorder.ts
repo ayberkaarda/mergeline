@@ -1,8 +1,7 @@
 import { MemoryUpdateLog } from '@mergeline/sync/server';
 import * as Y from 'yjs';
 import type { Slot } from '../scenarios';
-import type { ClientLabel } from './ids';
-import { decodeOps, OpLog, type OpRecord } from './oplog';
+import { type ClientLabel, decodeOps, OpLog, type OpRecord } from '@mergeline/inspector';
 
 /** Whose state the inspector shows: one of the clients, or the relay. */
 export type PartyKey = Slot | 'relay';

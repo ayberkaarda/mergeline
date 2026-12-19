@@ -30,18 +30,29 @@ import {
   visibleSpaces,
 } from '../ui';
 import {
+  type ClientLabel,
+  type ClockGap,
+  clip,
+  decisiveTie,
   deficits,
   deleteRanges,
+  findTies,
+  idText,
+  type ItemBlock,
+  type ItemWalk,
+  type OpRecord,
+  rangeText,
   type StateVector,
   stateVectorOf,
+  type StoreItem,
+  storedText,
+  type StructId,
+  type Tie,
   unionVector,
   vectorDelta,
-  type ClockGap,
-} from './inspector/clocks';
-import { decisiveTie, findTies, type Tie } from './inspector/decisive';
-import { clip, idText, rangeText, type ClientLabel, type StructId } from './inspector/ids';
-import { type ItemBlock, type ItemWalk, type StoreItem, walkItems } from './inspector/items';
-import { storedText, type OpRecord } from './inspector/oplog';
+  walkItems,
+} from '@mergeline/inspector';
+import { CONTENT_FIELD } from '@mergeline/editor';
 import type { InspectorRecorder, Party, PartyKey } from './inspector/recorder';
 import type { Slot } from './scenarios';
 
@@ -202,7 +213,7 @@ function OpenInspector({
   // The item walk feeds the Items tab, the decisive row of the op log and the tab counts; it is
   // redone only when the followed document changes.
   const walk = useMemo(
-    () => (doc ? walkItems(doc) : { items: [], blocks: [] }),
+    () => (doc ? walkItems(doc.getXmlFragment(CONTENT_FIELD)) : { items: [], blocks: [] }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the revision marks doc changes
     [doc, followedRevision],
   );
