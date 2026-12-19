@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.build.json",
-    "start": "node dist/index.js",
+    "start": "node --conditions=mergeline-dist dist/index.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
