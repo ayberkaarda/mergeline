@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Captures README screenshots of the web app (documents list and editor, desktop and phone, dark
 // and light; the lab with two clients diverged and converged and with four clients, and the
-// inspector dock) into docs/images/app. Runs headless Chromium against a production build.
+// inspector dock; the timeline replaying a lab run, desktop and phone) into docs/images/app. Runs
+// headless Chromium against a production build.
 //
 //   node scripts/screenshots.mjs              build, serve on a free port, capture
 //   node scripts/screenshots.mjs --url URL    capture from a server that is already running
+//   node scripts/screenshots.mjs --only NAME  capture one group: documents, lab or timeline
 import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -18,6 +20,9 @@ const PORT = 4179;
 const urlFlag = process.argv.indexOf('--url');
 const externalUrl = urlFlag > -1 ? process.argv[urlFlag + 1] : undefined;
 const baseURL = externalUrl ?? `http://127.0.0.1:${PORT}`;
+const onlyFlag = process.argv.indexOf('--only');
+const only = onlyFlag > -1 ? process.argv[onlyFlag + 1] : undefined;
+const wanted = (group) => only === undefined || only === group;
 
 const THEMES = ['dark', 'light'];
 const DEVICES = [
@@ -205,6 +210,75 @@ async function captureLab(browser) {
   return files;
 }
 
+/**
+ * The timeline replaying a real lab run: the same-sentence scenario, then a few edits typed by
+ * hand on both clients, with B's cable cut for some of them, so the lanes show runs of typing,
+ * an offline span and the sync that delivered it.
+ */
+async function captureTimeline(browser) {
+  const files = [];
+  for (const device of DEVICES) {
+    for (const theme of THEMES) {
+      const context = await browser.newContext({
+        baseURL,
+        viewport: device.viewport,
+        deviceScaleFactor: device.deviceScaleFactor,
+        isMobile: device.isMobile ?? false,
+        hasTouch: device.isMobile ?? false,
+        reducedMotion: 'reduce',
+        serviceWorkers: 'block',
+      });
+      const page = await context.newPage();
+      await page.goto('/');
+      await page.evaluate((value) => localStorage.setItem('mergeline:theme', value), theme);
+      await page.goto('/lab');
+      const converged = () =>
+        page.locator('.ml-converge[data-state="converged"]').waitFor({ timeout: 30_000 });
+      await converged();
+      await page.getByRole('button', { name: 'Play scenario' }).click();
+      await page.getByRole('button', { name: 'Playing scenario' }).waitFor();
+      await page.getByRole('button', { name: 'Play scenario' }).waitFor({ timeout: 30_000 });
+      await converged();
+
+      const pane = (letter) => page.getByRole('region', { name: `Client ${letter}` });
+      const type = async (letter, where, text) => {
+        await pane(letter)
+          .getByRole('textbox', { name: `Client ${letter} document` })
+          .click();
+        await page.keyboard.press(where === 'end' ? 'Control+End' : 'Control+Home');
+        await page.keyboard.type(text, { delay: 45 });
+        await page.waitForTimeout(900);
+      };
+      const cable = (letter) => pane(letter).getByRole('switch').click();
+      await type('A', 'end', ' Tag the build first.');
+      await cable('B');
+      await type('B', 'end', ' Notes go out on Monday.');
+      await type('A', 'start', 'Draft: ');
+      await type('B', 'end', ' Ask design for the banner.');
+      await cable('B');
+      await converged();
+      await type('A', 'end', ' Done.');
+      await converged();
+      await page.getByRole('button', { name: 'Open in timeline' }).click();
+      const slider = page.getByRole('slider', { name: 'Playhead' });
+      await slider.waitFor();
+      // Part-way: B's offline edits are in, later typing is still to come.
+      const ops = Number(await slider.getAttribute('aria-valuemax'));
+      await slider.focus();
+      await page.keyboard.press('Home');
+      for (let step = 0; step < Math.ceil(ops * 0.6); step++)
+        await page.keyboard.press('ArrowRight');
+      await slider.blur();
+      await settle(page);
+      const file = join(outDir, `timeline${device.name}-${theme}.png`);
+      await page.screenshot({ path: file, fullPage: device.isMobile ?? false });
+      files.push(file);
+      await context.close();
+    }
+  }
+  return files;
+}
+
 async function main() {
   mkdirSync(outDir, { recursive: true });
   let server;
@@ -223,10 +297,13 @@ async function main() {
   }
   const browser = await chromium.launch({ headless: true });
   try {
-    for (const device of DEVICES) {
-      for (const file of await capture(browser, device)) console.log(file);
+    if (wanted('documents')) {
+      for (const device of DEVICES) {
+        for (const file of await capture(browser, device)) console.log(file);
+      }
     }
-    for (const file of await captureLab(browser)) console.log(file);
+    if (wanted('lab')) for (const file of await captureLab(browser)) console.log(file);
+    if (wanted('timeline')) for (const file of await captureTimeline(browser)) console.log(file);
   } finally {
     await browser.close();
     if (server) {
