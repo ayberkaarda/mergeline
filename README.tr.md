@@ -26,6 +26,12 @@
 - **OT tartışılmadı, ölçüldü.** `packages/ot`, düz metin için eksiksiz bir OT sistemidir (`transform`, `compose` ve `invert` içeren işlemler, merkezi bir sunucu, üç durumlu Jupiter istemcisi) ve CRDT ile aynı senaryolu düzenlemeleri, ağ kesintilerini ve çökmeleri deterministik, sanal zamanlı bir ağ üzerinde oynatır. Sunucu kesintisi senaryosunda OT kesinti sırasında üç farklı belge gösterirken, doğrudan bağlantısı olan iki CRDT istemcisi zaten aynı metinde buluşmuş durumdadır ([OT vs CRDT](docs/ot-vs-crdt.md), [ADR 0001](docs/adr/0001-crdt-over-ot.md)).
 - **Her katmanda sınırlar.** 1 MiB WebSocket frame'leri ve daha büyük mesajlar için parçalama (chunking), relay'de 32 MiB birleştirilmiş mesaj, yavaş bir okuyucu düşürülmeden önce eş başına 8 MiB giden tampon, oda başına eksik bağımlılık bekleyen en fazla 4 MiB güncelleme, 1000 bellekte tutulan oda ve 10 sn'lik el sıkışma süresi ([Chunking](docs/protocol.md#chunking), [Relay configuration](docs/protocol.md#relay-configuration)).
 
+## Demo
+
+<img src="docs/images/app/demo.webp" alt="Mergeline lab kaydı: A istemcisi çevrimdışıyken A ve B aynı cümleyi düzenler ve rozet iki durum hash'iyle Diverged gösterir; A yeniden bağlanır, güncellemeler relay'den geçer ve iki kopya 'Ship the signed tested release by Friday.' metninde birleşir. Inspector 'signed' kelimesinin neden 'tested' kelimesinden önce geldiğini açıklar (1873 < 4120, A solda), ardından kayıt timeline'da taranır" width="900">
+
+Kayıt gerçek uygulamayı gösterir: lab'ın bir istemcisi çevrimdışı aynı cümle senaryosu, yeniden bağlanma ve birleşme, inspector'ın belirleyici kuralı açıklaması ve çalışmanın timeline'da yeniden oynatılması. `node scripts/demo.mjs` kaydı yeniden üretir.
+
 ## Özellikler
 
 - **Zengin metin editörü.** Paragraflar, başlıklar (1-3. düzey), madde işaretli ve numaralı listeler, kalın ve italik destekleyen TipTap; başka bir motor Yjs'in yerini alabilsin diye bir `CollaborativeDocument` arayüzünün arkasındaki bir Yjs belgesine bağlı (`packages/editor`).
