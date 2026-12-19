@@ -163,10 +163,24 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
     const verifier = new Uint8Array(32).fill(3);
     expect(await storage.claimRoomKey(id, verifier)).toBe(true);
     await append(id, 6);
-    const put = (baseSeq: number, uptoSeq: number, epoch = 0) =>
-      storage.putSealedSnapshot(id, { epoch, baseSeq, uptoSeq, snapshot: Uint8Array.of(uptoSeq) });
+    const put = (
+      baseSeq: number,
+      uptoSeq: number,
+      epoch = 0,
+      baseSnapshot = baseSeq === 0 ? undefined : Uint8Array.of(baseSeq),
+    ) =>
+      storage.putSealedSnapshot(id, {
+        epoch,
+        baseSeq,
+        baseSnapshot,
+        uptoSeq,
+        snapshot: Uint8Array.of(uptoSeq),
+      });
     expect(await put(0, 2, 1)).toBe(false); // another key epoch
     expect(await put(0, 2)).toBe(true);
+    expect((await storage.readUpdates(id, 0)).updates).toHaveLength(6);
+    expect(await put(2, 4, 0, Uint8Array.of(9))).toBe(false);
+    expect((await storage.roomKey(id))?.baseSeq).toBe(0);
     expect((await storage.readUpdates(id, 0)).updates).toHaveLength(6);
     expect(await put(2, 4)).toBe(true);
     expect((await storage.roomKey(id))?.baseSeq).toBe(2);
@@ -291,12 +305,14 @@ describe.each(injectedFactories)('%s key rotation and snapshot rollback', (_name
     await storage.putSealedSnapshot(id, {
       epoch: 0,
       baseSeq: 0,
+      baseSnapshot: undefined,
       uptoSeq: 1,
       snapshot: Uint8Array.of(1),
     });
     await storage.putSealedSnapshot(id, {
       epoch: 0,
       baseSeq: 1,
+      baseSnapshot: Uint8Array.of(1),
       uptoSeq: 2,
       snapshot: Uint8Array.of(2),
     });
@@ -339,6 +355,7 @@ describe.each(injectedFactories)('%s key rotation and snapshot rollback', (_name
         db.storage.putSealedSnapshot(id, {
           epoch: 0,
           baseSeq: 2,
+          baseSnapshot: Uint8Array.of(2),
           uptoSeq: 4,
           snapshot: Uint8Array.of(4),
         }),

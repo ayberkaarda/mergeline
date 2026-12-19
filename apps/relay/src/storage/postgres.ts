@@ -267,11 +267,28 @@ export class PostgresStorage implements Storage {
   putSealedSnapshot(docId: string, checkpoint: SealedCheckpointRecord): Promise<boolean> {
     if (this.#ownershipLost) return Promise.reject(this.#ownershipLost);
     return this.#withTransaction(async (client) => {
-      const updated = await client.query(
-        'UPDATE room_key SET base_seq = $1 WHERE doc_id = $2 AND epoch = $3',
-        [checkpoint.baseSeq, docId, checkpoint.epoch],
+      if (checkpoint.uptoSeq <= checkpoint.baseSeq) return false;
+      const key = await client.query(
+        'SELECT 1 FROM room_key WHERE doc_id = $1 AND epoch = $2 FOR UPDATE',
+        [docId, checkpoint.epoch],
       );
-      if (updated.rowCount !== 1) return false;
+      if (key.rowCount !== 1) return false;
+      const {
+        rows: [base],
+      } = await client.query<{ bytes: Buffer }>(
+        'SELECT bytes FROM snapshot WHERE doc_id = $1 AND upto_seq = $2',
+        [docId, checkpoint.baseSeq],
+      );
+      const matches =
+        base && checkpoint.baseSnapshot
+          ? base.bytes.equals(checkpoint.baseSnapshot)
+          : !base && !checkpoint.baseSnapshot && checkpoint.baseSeq === 0;
+      if (!matches) return false;
+
+      await client.query('UPDATE room_key SET base_seq = $1 WHERE doc_id = $2', [
+        checkpoint.baseSeq,
+        docId,
+      ]);
       await client.query(
         `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES ($1, $2, $3)
          ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
