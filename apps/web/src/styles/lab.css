@@ -1,0 +1,319 @@
+/* Lab page: the pieces the screen layouts (sc-lab2, sc-relay, sc-strip) leave open. */
+
+.lab-topnote {
+  font: 500 12px/16px var(--font-sans);
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.lab-body {
+  min-height: 0;
+}
+
+.lab {
+  min-height: 0;
+  background: var(--surface-0);
+}
+
+/* Toolbar */
+.lab-bar__label {
+  font: 500 13px/18px var(--font-sans);
+  color: var(--ink-2);
+  margin-left: var(--space-2);
+}
+
+.lab-select {
+  position: relative;
+  padding-right: 8px;
+}
+
+.lab-select select {
+  appearance: none;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0 18px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-1);
+  font: inherit;
+  cursor: pointer;
+}
+
+.lab-select select:focus-visible {
+  outline: none;
+}
+
+.lab-select:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.lab-select select option {
+  background: var(--surface-2);
+  color: var(--ink-1);
+}
+
+.lab-select .ml-icon {
+  position: absolute;
+  right: 8px;
+  pointer-events: none;
+  color: var(--ink-2);
+}
+
+/* The evidence cell fades in whenever the verdict or its hash changes. */
+.lab-verdict .ml-converge__hash {
+  animation: lab-fade-in var(--dur-base) var(--ease-standard);
+}
+
+@keyframes lab-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Grids */
+.lab-grid {
+  min-height: 0;
+}
+
+.lab-grid--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+
+/* Client pane */
+.lab-pane {
+  min-height: 0;
+}
+
+.ml-pane__controls--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-4);
+}
+
+.lab-pane__body {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.lab-pane__body .ml-editor {
+  flex: 1;
+}
+
+.lab-pane .ml-editor__content {
+  min-height: 100%;
+  font: 400 17px/28px var(--font-serif);
+}
+
+.lab-pane .ml-editor__content h1 {
+  margin: 0 0 var(--space-3);
+  font: 600 22px/30px var(--font-serif);
+  letter-spacing: -0.01em;
+}
+
+.lab-pane .ml-editor__content > p {
+  margin: 0 0 var(--space-3);
+}
+
+.lab-pane .ml-editor__content ul {
+  margin: 0;
+}
+
+/* Remote carets are widgets inside the text; keep their flags above the line. */
+.lab-pane .ml-caret {
+  pointer-events: none;
+}
+
+.lab-pane__foot {
+  gap: var(--space-3);
+}
+
+.lab-pane__sv {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lab-pane__stats {
+  color: var(--ink-3);
+}
+
+.lab-pane__queue {
+  color: var(--ink-3);
+}
+
+.lab-pane__queue--wait {
+  color: var(--wait);
+  font-weight: 500;
+}
+
+/* Compact header: latency and drop summary that reveals the ranges. */
+.lab-netbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font: 500 12px/16px var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lab-netbtn:hover {
+  background: var(--surface-2);
+  color: var(--ink-1);
+}
+
+.lab-netbtn[aria-expanded='true'] .ml-icon {
+  transform: rotate(180deg);
+}
+
+/* Relay lane */
+.lab-relay {
+  min-height: 0;
+}
+
+.lab-relay__room {
+  font: 400 11px/14px var(--font-mono);
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lab-wire {
+  padding: 2px 0;
+}
+
+.lab-wire__seg {
+  position: relative;
+}
+
+.lab-wire__seg--wait {
+  background: repeating-linear-gradient(90deg, var(--wait) 0 4px, transparent 4px 7px);
+}
+
+/* A full-width track moved by its own width carries the dot from one end to the other. */
+.lab-wire__track {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.lab-wire__dot {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 8px;
+  height: 8px;
+  margin: -4px 0 0 -4px;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 0 0 2px var(--surface-0);
+}
+
+.lab-wire__dot--control {
+  width: 6px;
+  height: 6px;
+  margin: -3px 0 0 -3px;
+  background: var(--surface-0);
+  box-shadow: inset 0 0 0 1.5px var(--c);
+}
+
+.lab-relay__list {
+  margin: 0;
+  list-style: none;
+  min-height: 0;
+}
+
+.lab-relay__empty {
+  padding: 8px;
+  font: 500 12px/16px var(--font-sans);
+  color: var(--ink-3);
+}
+
+.lab-packet__count {
+  font: 500 11px/14px var(--font-mono);
+  color: var(--ink-2);
+}
+
+.lab-packet__bytes {
+  font: 400 11px/14px var(--font-mono);
+  color: var(--ink-3);
+}
+
+.sc-packet__kind {
+  font-variant-numeric: tabular-nums;
+}
+
+.lab-packet__fail {
+  color: var(--fail);
+}
+
+/* Relay strip above three or four clients */
+.lab-strip__title {
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.lab-strip .ml-icon {
+  color: var(--ink-2);
+}
+
+@media (max-width: 900px) {
+  .lab-topnote {
+    display: none;
+  }
+
+  .lab {
+    overflow-y: auto;
+  }
+
+  .lab-grid,
+  .lab-grid--3 {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+    flex: none;
+  }
+
+  .lab-pane__body {
+    min-height: 220px;
+    overflow: visible;
+  }
+
+  .ml-pane__controls--3 {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+
+  .lab-relay__list {
+    flex: none;
+  }
+
+  /* On a phone the recent messages are a glance, not a log. */
+  .lab-relay__list > li:nth-child(n + 5) {
+    display: none;
+  }
+
+  .lab-verdict {
+    order: -1;
+    width: 100%;
+  }
+
+  .lab-verdict .ml-converge {
+    width: 100%;
+  }
+
+  .lab-verdict .ml-converge__hash {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
