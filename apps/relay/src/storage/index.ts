@@ -34,8 +34,8 @@ function logIdleError(error: Error): void {
   console.error(
     JSON.stringify({
       time: new Date().toISOString(),
-      level: "warn",
-      msg: "postgres idle client error",
+      level: 'warn',
+      msg: 'postgres idle client error',
       error: error.message,
     }),
   );

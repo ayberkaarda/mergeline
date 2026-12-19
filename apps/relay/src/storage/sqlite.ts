@@ -1,7 +1,12 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { MIGRATIONS_TABLE_SQL, NEXT_SEQ_SQL, READ_PAGE_SQL, sqliteMigrations } from './migrations.js';
+import {
+  MIGRATIONS_TABLE_SQL,
+  NEXT_SEQ_SQL,
+  READ_PAGE_SQL,
+  sqliteMigrations,
+} from './migrations.js';
 import {
   resolvePageOptions,
   type ReadUpdatesOptions,
