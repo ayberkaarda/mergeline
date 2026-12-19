@@ -180,6 +180,10 @@
   padding-top: 3px;
 }
 
+.cmp-flag {
+  white-space: nowrap;
+}
+
 .cmp-flag--wait {
   color: var(--wait);
 }
