@@ -303,12 +303,6 @@ interface Room {
   members: Set<Peer>;
   /** Which connection owns each awareness client id. */
   awarenessOwners: Map<number, Peer>;
-  /**
-   * Announcements for a client id another connection still owns, typically a client that
-   * reconnected while the relay still holds its previous (half-open) connection. Applied when
-   * the id is released: the old connection closes, withdraws the state, or its state times out.
-   */
-  pendingClaims: Map<number, { peer: Peer; entry: AwarenessEntry }>;
   lastSeq: number;
   sinceSnapshot: number;
   /** Bytes of the snapshot plus every update after it: what a compaction replaces. */
@@ -462,7 +456,6 @@ export class RoomHost {
       awareness: new Awareness(doc),
       members: new Set(),
       awarenessOwners: new Map(),
-      pendingClaims: new Map(),
       lastSeq: 0,
       sinceSnapshot: 0,
       storedBytes: 0,
@@ -583,7 +576,6 @@ export class RoomHost {
   }
 
   #onAwareness(room: Room, changes: AwarenessChanges, origin: unknown): void {
-    const released: number[] = [];
     if (origin instanceof Peer) {
       for (const id of [...changes.added, ...changes.updated]) {
         origin.awarenessIds.add(id);
@@ -592,14 +584,12 @@ export class RoomHost {
       for (const id of changes.removed) {
         origin.awarenessIds.delete(id);
         room.awarenessOwners.delete(id);
-        released.push(id);
       }
     } else {
       // Removed by the awareness timeout: the owner went silent.
       for (const id of changes.removed) {
         room.awarenessOwners.get(id)?.awarenessIds.delete(id);
         room.awarenessOwners.delete(id);
-        released.push(id);
       }
     }
     const changed = [...changes.added, ...changes.updated, ...changes.removed];
@@ -607,69 +597,37 @@ export class RoomHost {
     for (const member of room.members) {
       if (member !== origin) member.send({ type: MessageType.Awareness, update });
     }
-    for (const id of released) this.#recoverClaim(room, id);
   }
 
   /**
    * @internal Applies a connection's validated awareness entries. A connection speaks only for
    * client ids it owns or newly claims (up to `maxAwarenessClients`), so nobody can overwrite or
-   * remove someone else's presence. A claim on an id another connection owns is parked and
-   * applied once that id is released.
+   * remove someone else's presence. A claimant must announce again once the id is released.
    */
   applyAwareness(room: Room, peer: Peer, entries: readonly AwarenessEntry[]): void {
     if (room.failed || !room.members.has(peer)) return;
     const apply: AwarenessEntry[] = [];
-    const parked: AwarenessEntry[] = [];
     let claims = 0;
     for (const entry of entries) {
       const owner = room.awarenessOwners.get(entry.id);
       if (owner === peer) {
         apply.push(entry);
-      } else if (entry.state === null) {
-        // Withdrawing a state this connection does not hold removes nothing (and must not make
-        // the relay remember a clock for it), but it does cancel a claim parked for it.
-        if (room.pendingClaims.get(entry.id)?.peer === peer) this.#dropClaim(room, entry.id);
-      } else {
+      } else if (entry.state !== null) {
+        if (owner) {
+          this.#observer.rejected?.('awareness_not_owned');
+          continue;
+        }
         claims++;
-        (owner ? parked : apply).push(entry);
+        apply.push(entry);
       }
     }
-    const parkedIds = new Set(parked.map((entry) => entry.id));
-    let otherClaims = 0;
-    for (const id of peer.pendingIds) if (!parkedIds.has(id)) otherClaims++;
-    if (peer.awarenessIds.size + otherClaims + claims > this.#options.maxAwarenessClients) {
+    if (peer.awarenessIds.size + claims > this.#options.maxAwarenessClients) {
       this.#observer.rejected?.('awareness_not_owned');
       return;
-    }
-    for (const entry of parked) {
-      const previous = room.pendingClaims.get(entry.id);
-      if (previous && previous.peer !== peer) previous.peer.pendingIds.delete(entry.id);
-      room.pendingClaims.set(entry.id, { peer, entry });
-      peer.pendingIds.add(entry.id);
-      this.#observer.rejected?.('awareness_not_owned');
     }
     if (apply.length === 0) return;
     this.#pruneAwareness(room);
     applyAwarenessUpdate(room.awareness, encodeAwarenessEntries(apply), peer);
-  }
-
-  /** Applies a claim that was parked for `id`, now that its previous owner let it go. */
-  #recoverClaim(room: Room, id: number): void {
-    if (!room.pendingClaims.has(id)) return;
-    // After the current change has been announced to everyone.
-    queueMicrotask(() => {
-      const pending = room.pendingClaims.get(id);
-      if (!pending || room.awarenessOwners.has(id)) return;
-      this.#dropClaim(room, id);
-      this.applyAwareness(room, pending.peer, [pending.entry]);
-    });
-  }
-
-  #dropClaim(room: Room, id: number): void {
-    const pending = room.pendingClaims.get(id);
-    if (!pending) return;
-    room.pendingClaims.delete(id);
-    pending.peer.pendingIds.delete(id);
   }
 
   /**
@@ -694,7 +652,6 @@ export class RoomHost {
   /** @internal Called when a member leaves; schedules eviction of an empty room. */
   left(room: Room, peer: Peer): void {
     room.members.delete(peer);
-    for (const id of [...peer.pendingIds]) this.#dropClaim(room, id);
     if (peer.awarenessIds.size > 0) this.#dropAwareness(room, peer, [...peer.awarenessIds]);
     this.#scheduleEviction(room);
   }
@@ -717,10 +674,7 @@ export class RoomHost {
     for (const id of ids) {
       if (room.awarenessOwners.get(id) === peer) room.awarenessOwners.delete(id);
     }
-    if (present.length === 0) {
-      for (const id of ids) this.#recoverClaim(room, id);
-      return;
-    }
+    if (present.length === 0) return;
     const update = encodeAwarenessUpdate(
       room.awareness,
       present,
@@ -732,7 +686,6 @@ export class RoomHost {
       room.awareness.meta.delete(id);
     }
     for (const member of room.members) member.send({ type: MessageType.Awareness, update });
-    for (const id of present) this.#recoverClaim(room, id);
   }
 
   /** @internal */
@@ -854,8 +807,6 @@ class Peer {
   readonly awarenessIds = new Set<number>();
   /** Fixed by the first Hello: a connection never switches between plain and encrypted. */
   mode: 'plain' | 'sealed' | undefined;
-  /** Client ids this connection has a parked claim on (see `Room.pendingClaims`). */
-  readonly pendingIds = new Set<number>();
   readonly #assembler: ChunkAssembler;
   #room: Room | undefined;
   #queue: Promise<void> = Promise.resolve();
@@ -1461,7 +1412,12 @@ class Peer {
       return;
     }
     if (this.#heldAwareness || !this.#takeAwarenessToken()) {
-      this.#holdAwareness(entries);
+      const eligible = entries.filter(({ id, state }) => {
+        const owner = room.awarenessOwners.get(id);
+        return owner === this || (!owner && state !== null);
+      });
+      if (eligible.length !== entries.length) this.host.observer.rejected?.('awareness_not_owned');
+      if (eligible.length > 0) this.#holdAwareness(eligible);
       return;
     }
     this.host.applyAwareness(room, this, entries);

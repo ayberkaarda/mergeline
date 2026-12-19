@@ -196,12 +196,9 @@ numbers: one forwarded message per accepted message, each at most the state limi
 
 **Ownership.** A connection owns the client ids it announced first (at most 4) and may only speak
 for those, so nobody can overwrite or remove someone else's presence. An announcement for an id
-another connection owns is parked rather than applied: typically a client that reconnected while
-the relay still holds its previous, half-open connection. The relay applies the parked claim as
-soon as the id is released (the old connection closes, withdraws the state, or its state reaches
-the 30 s awareness timeout), so the client needs no retry of its own; it is dropped if its
-connection leaves first. A withdrawal (`null` state) for an id the connection does not own is
-ignored and leaves nothing behind.
+another connection owns is discarded. A client that reconnects before the relay releases its
+previous connection can claim its id with its next presence renewal after release. A withdrawal
+(`null` state) only affects an id the sending connection owns.
 
 **Departures.** When a connection closes the relay announces the removal of every client id that
 connection controlled, without bumping their clocks, and forgets them. The clocks of clients that
