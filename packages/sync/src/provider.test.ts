@@ -348,6 +348,38 @@ describe('SyncProvider with RoomHost over a simulated link', () => {
     expect(provider.status).toBe('synced');
   });
 
+  it('stays synced while a periodic re-handshake is unanswered', async () => {
+    const host = new RoomHost({ log: new MemoryUpdateLog() });
+    cleanups.push(() => host.close());
+    let diffs = 0;
+    const link = new SimulatedLink({
+      accept: (socket) =>
+        host.accept(
+          DOC,
+          {
+            // Answer the first handshake only: every later Diff is lost.
+            send: (frame) => {
+              if (decodeMessage(frame).type === MessageType.Diff && ++diffs > 1) return;
+              socket.send(frame);
+            },
+            close: (code, reason) => socket.close(code, reason),
+          },
+          'quiet',
+        ),
+    });
+    const doc = new Y.Doc();
+    const provider = new SyncProvider(doc, DOC, link.transport, {
+      resyncIntervalMs: 20,
+      ackTimeoutMs: 10_000,
+    });
+    cleanups.push(() => provider.destroyAsync());
+    await provider.whenSynced();
+    await waitFor(() => diffs > 1, 2_000, 'an unanswered re-handshake');
+    doc.getText('t').insert(0, 'acknowledged while the re-handshake is out');
+    await waitFor(() => provider.pendingUpdates === 0, 2_000, 'acknowledgement');
+    await waitFor(() => provider.status === 'synced', 2_000, 'synced');
+  });
+
   it('keeps the queues of two tabs apart in a shared store', async () => {
     const { client } = setup();
     const queue = new MemoryQueueStore();

@@ -591,7 +591,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #updateSyncStatus(): void {
     this.#emitPending();
     if (!this.#handshaken || !this.#transport) return;
-    const busy = this.#outstanding.size > 0 || this.#awaitingDiff || this.#unsent > 0;
+    // A periodic re-handshake only checks for anything missed; while it is out the session is
+    // still synced, unless the document is waiting for updates it knows it lacks.
+    const handshaking = this.#awaitingDiff && (!this.#handshaken || this.#hasPendingStructs());
+    const busy = this.#outstanding.size > 0 || handshaking || this.#unsent > 0;
     this.#setStatus(busy ? 'syncing' : 'synced');
   }
 
