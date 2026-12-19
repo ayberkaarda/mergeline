@@ -396,6 +396,21 @@ async function captureCompare(browser) {
         if ((await slider.getAttribute('aria-valuetext'))?.startsWith('2,500 ms')) break;
         await page.keyboard.press('ArrowLeft');
       }
+      // A changed scenario must not quietly produce a shot of some other moment.
+      const at = await slider.getAttribute('aria-valuetext');
+      if (!at?.startsWith('2,500 ms ')) throw new Error(`compare: no 2,500 ms moment (at ${at})`);
+      for (const engine of ['ot', 'crdt']) {
+        const result = page.getByTestId(`${engine}-result`);
+        if (!(await result.textContent())?.includes('At 2,500 ms')) {
+          throw new Error(`compare: the ${engine} result does not show 2,500 ms`);
+        }
+      }
+      const checkpoints = page
+        .getByRole('listitem')
+        .filter({ hasText: 'Checkpoint: Server still down.' });
+      if ((await checkpoints.count()) !== 2) {
+        throw new Error('compare: the server-down checkpoint is not shown in both columns');
+      }
       await slider.blur();
       await settle(page);
       const file = join(outDir, `compare${device.name}-${theme}.png`);
