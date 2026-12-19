@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { WasmTextDoc, initCrdt, isCrdtReady } from './index';
 
 const built = existsSync(new URL('../dist/wasm/mergeline_crdt_bg.wasm', import.meta.url));
@@ -23,14 +23,26 @@ function rng(seed: number): () => number {
 }
 
 describe.skipIf(!built)('WasmTextDoc', () => {
+  const live: WasmTextDoc[] = [];
+  /** Creates a document that is destroyed after the test. */
+  const make = (replica: number): WasmTextDoc => {
+    const doc = new WasmTextDoc(replica);
+    live.push(doc);
+    return doc;
+  };
+
   beforeAll(async () => {
     await initCrdt();
     await initCrdt();
   });
 
+  afterEach(() => {
+    for (const doc of live.splice(0)) doc.destroy();
+  });
+
   it('loads once and edits like a string', () => {
     expect(isCrdtReady()).toBe(true);
-    const doc = new WasmTextDoc(1);
+    const doc = make(1);
     doc.insert(0, 'hello world');
     doc.delete(5, 6);
     doc.insert(5, ', wasm 👋');
@@ -41,7 +53,7 @@ describe.skipIf(!built)('WasmTextDoc', () => {
   });
 
   it('emits local updates and skips no-op edits', () => {
-    const doc = new WasmTextDoc(1);
+    const doc = make(1);
     const seen: unknown[] = [];
     const off = doc.onUpdate((update, origin) => {
       expect(update.length).toBeGreaterThan(0);
@@ -57,8 +69,8 @@ describe.skipIf(!built)('WasmTextDoc', () => {
   });
 
   it('syncs with state vectors and exposes items for inspection', () => {
-    const a = new WasmTextDoc(1);
-    const b = new WasmTextDoc(2);
+    const a = make(1);
+    const b = make(2);
     a.insert(0, 'ab');
     b.applyUpdate(a.encodeUpdateSince(b.encodeStateVector()));
     b.insert(1, 'X');
@@ -90,19 +102,65 @@ describe.skipIf(!built)('WasmTextDoc', () => {
     ]);
   });
 
+  it('emits only newly accepted changes, so forwarding loops stop', () => {
+    const a = make(1);
+    const b = make(2);
+    const seen: string[] = [];
+    // Each document forwards whatever it accepts to the other one.
+    a.onUpdate((update, origin) => {
+      seen.push(`a:${String(origin)}`);
+      if (origin !== 'b') b.applyUpdate(update, 'a');
+    });
+    b.onUpdate((update, origin) => {
+      seen.push(`b:${String(origin)}`);
+      a.applyUpdate(update, 'b');
+    });
+    a.insert(0, 'hi');
+    expect(b.text()).toBe('hi');
+    expect(seen).toEqual(['a:local', 'b:a']);
+    const again = a.encodeUpdateSince();
+    seen.length = 0;
+    b.applyUpdate(again, 'replay');
+    expect(seen).toEqual([]);
+  });
+
+  it('keeps raw UTF-16 code units, including split surrogate pairs', () => {
+    const a = make(1);
+    const b = make(2);
+    a.onUpdate((update) => b.applyUpdate(update));
+    a.insert(0, 'x\u{1d11e}y');
+    a.insertUnits(2, new Uint16Array([0x7c]));
+    a.insertUnits(0, new Uint16Array([0xd800]));
+    const expected = new Uint16Array([0xd800, 0x78, 0xd834, 0x7c, 0xdd1e, 0x79]);
+    expect(b.units()).toEqual(expected);
+    expect(b.text()).toBe(String.fromCharCode(...expected));
+  });
+
+  it('rejects conflicting updates without changing the document', () => {
+    const a = make(1);
+    const forger = make(1);
+    const b = make(2);
+    b.applyUpdate(a.encodeUpdateSince());
+    a.insert(0, 'real');
+    forger.insert(0, 'fake');
+    b.applyUpdate(a.encodeUpdateSince());
+    expect(() => b.applyUpdate(forger.encodeUpdateSince())).toThrow(/conflicts/);
+    expect(b.text()).toBe('real');
+  });
+
   it('rejects malformed updates without corrupting the document', () => {
-    const doc = new WasmTextDoc(1);
+    const doc = make(1);
     doc.insert(0, 'safe');
     expect(() => doc.applyUpdate(new Uint8Array([9, 9, 9]))).toThrow();
     expect(doc.text()).toBe('safe');
-    expect(() => new WasmTextDoc(-1)).toThrow(RangeError);
+    expect(() => make(-1)).toThrow(RangeError);
   });
 
   it.each([1, 2, 3, 4, 5, 6, 7, 8])(
     'three replicas converge under random ops and delivery (seed %i)',
     (seed) => {
       const random = rng(seed);
-      const docs = [new WasmTextDoc(10), new WasmTextDoc(20), new WasmTextDoc(30)];
+      const docs = [make(10), make(20), make(30)];
       const inboxes: Uint8Array[][] = [[], [], []];
       docs.forEach((doc, i) =>
         doc.onUpdate((update, origin) => {
@@ -139,7 +197,6 @@ describe.skipIf(!built)('WasmTextDoc', () => {
         expect(doc.items()).toEqual(first!.items());
         expect(doc.pendingCount).toBe(0);
       }
-      docs.forEach((doc) => doc.destroy());
     },
   );
 });
