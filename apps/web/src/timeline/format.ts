@@ -25,6 +25,8 @@ export interface OpDescription {
   /** Quoted text or node names; `null` when there is nothing to show. */
   readonly content: string | null;
   readonly origins: readonly [StructId | null, StructId | null] | null;
+  /** Units that went with a deleted block while it was applied, e.g. `2 units went with a deleted block: "ok"`. */
+  readonly cascade: string | null;
 }
 
 const quote = (text: string) => `"${clip(text, 72)}"`;
@@ -37,6 +39,12 @@ export function describeOp(
 ): OpDescription {
   const inserted = summary?.inserted ?? null;
   const deleted = summary?.deleted ?? null;
+  const cascaded = summary?.cascaded ?? null;
+  const cascade = cascaded
+    ? `${cascaded.units} ${cascaded.units === 1 ? 'unit' : 'units'} went with a deleted block${
+        cascaded.text ? `: ${quote(cascaded.text)}` : ''
+      }`
+    : null;
   if (inserted) {
     const content = inserted.text
       ? quote(inserted.text)
@@ -48,6 +56,7 @@ export function describeOp(
       range: rangeText(inserted.client, inserted.clock, inserted.length, label),
       content: deleted ? `${quote(deleted.text)} → ${content ?? ''}` : content,
       origins: [inserted.origin, inserted.rightOrigin],
+      cascade,
     };
   }
   if (deleted) {
@@ -56,6 +65,7 @@ export function describeOp(
       range: `${deleted.units} ${deleted.units === 1 ? 'unit' : 'units'}`,
       content: deleted.text ? quote(deleted.text) : null,
       origins: null,
+      cascade,
     };
   }
   return {
@@ -63,6 +73,7 @@ export function describeOp(
     range: null,
     content: null,
     origins: null,
+    cascade,
   };
 }
 

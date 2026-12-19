@@ -1,8 +1,16 @@
 import { CONTENT_FIELD } from '@mergeline/editor';
 import * as Y from 'yjs';
+import { opAt } from './derive';
 import type { Replayer } from './replay';
 
-/** A stretch of text with one author and one state. */
+/** Text marks the replay shows; any other formatting is left out. */
+export const REPLAY_MARKS = ['bold', 'italic'] as const;
+export type ReplayMark = (typeof REPLAY_MARKS)[number];
+
+const isReplayMark = (key: string): key is ReplayMark =>
+  (REPLAY_MARKS as readonly string[]).includes(key);
+
+/** A stretch of text with one author, one state and one formatting. */
 export interface Segment {
   readonly text: string;
   /** Who inserted it. */
@@ -12,8 +20,12 @@ export interface Segment {
   /** Deleted by then; `deletedBy` names who deleted it when that is known. */
   readonly deleted: boolean;
   readonly deletedBy: number | undefined;
+  /** It went with a block that `deletedBy` deleted, rather than being deleted by name. */
+  readonly cascade: boolean;
   /** Inserted or deleted by the operation at the playhead. */
   readonly current: boolean;
+  /** Marks from {@link REPLAY_MARKS}, in that order. */
+  readonly marks: readonly ReplayMark[];
 }
 
 export type ReplayNode =
@@ -24,6 +36,7 @@ export type ReplayNode =
       /** The whole block was deleted by then. */
       readonly deleted: boolean;
       readonly deletedBy: number | undefined;
+      readonly cascade: boolean;
       readonly current: boolean;
       readonly children: readonly ReplayNode[];
     }
@@ -69,35 +82,43 @@ export interface ReplayTreeOptions {
  */
 export function replayTree(doc: Y.Doc, options: ReplayTreeOptions): ReplayNode[] {
   const { replayer, position, showDeleted } = options;
-  const current = position > 0 ? replayer.timeline.ops[position - 1] : undefined;
-  const inserted = current ? replayer.summaries[position - 1]?.inserted : undefined;
-  const insertedRange =
-    current && inserted
-      ? { client: inserted.client, from: inserted.clock, to: inserted.clock + inserted.length }
-      : undefined;
+  const currentOp = opAt(replayer.timeline, position);
+  const inserted = currentOp === undefined ? undefined : replayer.summaries[currentOp]?.inserted;
   const isCurrentInsert = (client: number, clock: number) =>
-    insertedRange !== undefined &&
-    client === insertedRange.client &&
-    clock >= insertedRange.from &&
-    clock < insertedRange.to;
+    inserted !== undefined &&
+    inserted !== null &&
+    client === inserted.client &&
+    clock >= inserted.clock &&
+    clock < inserted.clock + inserted.length;
 
   const deletion = (item: Y.Item, clock: number) => {
-    if (!item.deleted) return { deleted: false, by: undefined, current: false };
+    if (!item.deleted) return { deleted: false, by: undefined, cascade: false, current: false };
     const found = replayer.deleterOf(item.id.client, clock, position);
     return {
       deleted: true,
       by: found?.by,
-      current: found !== undefined && found.op === position - 1,
+      cascade: found?.cascade ?? false,
+      current: found !== undefined && found.op === currentOp,
     };
   };
 
   const textSegments = (text: Y.XmlText): Segment[] => {
     const segments: Segment[] = [];
     let open: { -readonly [K in keyof Segment]: Segment[K] } | undefined;
+    // Formatting runs: a format item starts or ends a mark for the text after it.
+    const active = new Set<ReplayMark>();
     for (let item = text._start; item !== null; item = item.right) {
       const content = item.content;
+      if (content instanceof Y.ContentFormat) {
+        if (!item.deleted && isReplayMark(content.key)) {
+          if (content.value === null) active.delete(content.key);
+          else active.add(content.key);
+        }
+        continue;
+      }
       if (!(content instanceof Y.ContentString)) continue;
       if (item.deleted && !showDeleted) continue;
+      const marks = REPLAY_MARKS.filter((mark) => active.has(mark));
       const { client, clock } = item.id;
       const seedEnd = replayer.baseline.get(client) ?? 0;
       const str = content.str;
@@ -109,7 +130,9 @@ export function replayTree(doc: Y.Doc, options: ReplayTreeOptions): ReplayNode[]
           seed: unit < seedEnd,
           deleted: removed.deleted,
           deletedBy: removed.by,
+          cascade: removed.cascade,
           current: removed.deleted ? removed.current : isCurrentInsert(client, unit),
+          marks,
         };
         if (
           open &&
@@ -117,7 +140,9 @@ export function replayTree(doc: Y.Doc, options: ReplayTreeOptions): ReplayNode[]
           open.seed === next.seed &&
           open.deleted === next.deleted &&
           open.deletedBy === next.deletedBy &&
-          open.current === next.current
+          open.cascade === next.cascade &&
+          open.current === next.current &&
+          open.marks.join() === next.marks.join()
         ) {
           open.text += str[offset];
         } else {
@@ -150,6 +175,7 @@ export function replayTree(doc: Y.Doc, options: ReplayTreeOptions): ReplayNode[]
             tag: tagOf(type),
             deleted: removed.deleted,
             deletedBy: removed.by,
+            cascade: removed.cascade,
             current: removed.current,
             children: visit(type, key),
           });

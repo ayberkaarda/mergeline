@@ -21,21 +21,29 @@ export interface ReplayDocumentProps {
 export function ReplayDocument({ nodes, colourOf, nameOf, tint, flag }: ReplayDocumentProps) {
   const flagAt = flag ? lastInsertedKey(nodes) : undefined;
 
+  const deletedTitle = (by: number | undefined, cascade: boolean) =>
+    by === undefined
+      ? 'Deleted'
+      : cascade
+        ? `Removed with a block ${nameOf(by)} deleted`
+        : `Deleted by ${nameOf(by)}`;
+
   const segment = (part: Segment, key: string): ReactNode => {
     const colour = colourOf(part.client);
+    const text = formatted(part);
     if (part.deleted) {
       const by = part.deletedBy === undefined ? undefined : colourOf(part.deletedBy);
       return (
         <del
           key={key}
           className={cx('ml-ghost', part.current && by && cx('tl-now', by))}
-          title={part.deletedBy === undefined ? 'Deleted' : `Deleted by ${nameOf(part.deletedBy)}`}
+          title={deletedTitle(part.deletedBy, part.cascade)}
         >
-          {part.text}
+          {text}
         </del>
       );
     }
-    if (part.seed || !colour) return <span key={key}>{part.text}</span>;
+    if (part.seed || !colour) return <span key={key}>{text}</span>;
     const showFlag = key === flagAt;
     return (
       <span key={key}>
@@ -46,7 +54,7 @@ export function ReplayDocument({ nodes, colourOf, nameOf, tint, flag }: ReplayDo
           )}
           title={`Inserted by ${nameOf(part.client)}`}
         >
-          {part.text}
+          {text}
         </span>
         {showFlag && flag && (
           <span className={cx('ml-caret tl-flag', colourOf(flag.client))} aria-hidden="true">
@@ -72,13 +80,7 @@ export function ReplayDocument({ nodes, colourOf, nameOf, tint, flag }: ReplayDo
             node.deleted && 'tl-gone',
             node.deleted && node.current && by && cx('tl-now', by),
           )}
-          title={
-            node.deleted
-              ? node.deletedBy === undefined
-                ? 'Deleted'
-                : `Deleted by ${nameOf(node.deletedBy)}`
-              : undefined
-          }
+          title={node.deleted ? deletedTitle(node.deletedBy, node.cascade) : undefined}
         >
           {render(node.children)}
         </Tag>
@@ -86,6 +88,14 @@ export function ReplayDocument({ nodes, colourOf, nameOf, tint, flag }: ReplayDo
     });
 
   return <>{render(nodes)}</>;
+}
+
+/** A segment's text inside the elements of its marks. */
+function formatted(part: Segment): ReactNode {
+  let node: ReactNode = part.text;
+  if (part.marks.includes('italic')) node = <em>{node}</em>;
+  if (part.marks.includes('bold')) node = <strong>{node}</strong>;
+  return node;
 }
 
 /** Key of the last text the operation at the playhead inserted: the flag goes after it. */
