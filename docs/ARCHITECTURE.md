@@ -86,3 +86,34 @@ never forces the whole log into memory.
 | ------------------- | ---------------------------------------------------------------------------------------- |
 | `GET /healthz`      | Liveness and storage check: `{"status":"ok","storage":"postgres","rooms":0,"clients":0}` |
 | `WS /rooms/:roomId` | Joins a room; frames are forwarded to the other members (sync protocol lands in P2)      |
+
+## Client documents and persistence
+
+The app never talks to Yjs directly. `packages/editor` exposes a `CollaborativeDocument`
+interface (load, save state, flush, editor binding, destroy) and a `DocumentEngine` that opens and
+removes documents. `YjsDocument` is the current engine; an own CRDT can replace it later by
+providing the same interface and its own TipTap binding.
+
+| Data             | Where                                        | Notes                                                          |
+| ---------------- | -------------------------------------------- | -------------------------------------------------------------- |
+| Document content | IndexedDB `mergeline-doc-<id>` (y-indexeddb) | Append-only Yjs updates, merged into one state every 500       |
+| Document list    | IndexedDB `mergeline`, store `documents`     | `{ id, title, createdAt, updatedAt }`; delete removes both DBs |
+
+**Saved means durable.** `y-indexeddb` writes each update in its own read-write transaction but
+does not say when it commits. Read-write transactions on the same store run in creation order, so
+after every update `YjsDocument` opens an empty read-write transaction on that store; when it
+completes, the update has committed. Only then does the save indicator switch from "Saving…" to
+"Saved".
+
+**Schema.** The editor allows paragraphs, headings (levels 1–3), bulleted and numbered lists,
+bold and italic. The trailing-paragraph helper is disabled because every replica would append its
+own empty paragraph, which duplicates them after a merge.
+
+## Offline shell (PWA)
+
+`vite-plugin-pwa` generates a Workbox service worker that precaches the built app shell (HTML,
+JS, CSS, icons, manifest) and answers navigations with the cached `index.html`, except for the
+relay paths `/rooms/` and `/healthz`. The worker activates immediately and claims open pages, so
+the first visit is enough to make the next load work offline. nginx serves `sw.js` and the
+manifest with `Cache-Control: no-cache` so installed clients pick up new versions. The icons are
+rendered by `scripts/generate-icons.mjs` from the same shape as `favicon.svg`.
