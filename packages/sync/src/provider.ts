@@ -8,8 +8,9 @@ import {
 import * as Y from 'yjs';
 import { backoffDelay, type BackoffOptions } from './backoff.js';
 import { ChunkAssembler, encodeFrames } from './chunking.js';
-import { decodeMessage, isEmptyUpdate, MessageType, ProtocolError } from './protocol.js';
-import type { Message } from './protocol.js';
+import { type DocumentCipher, newSenderId, readEnvelope } from './e2e.js';
+import { decodeMessage, ErrorCode, isEmptyUpdate, MessageType, ProtocolError } from './protocol.js';
+import type { Message, SealedDiffMessage } from './protocol.js';
 import {
   MemoryQueueStore,
   type OutboundQueueStore,
@@ -32,9 +33,17 @@ export interface SyncError {
   message: string;
 }
 
+/**
+ * Why the relay will not let this provider in: `key-required` (the document is end-to-end
+ * encrypted and no key was given) or `key-rejected` (the key is wrong or was rotated, or the
+ * document is not encrypted). A locked provider stops reconnecting.
+ */
+export type LockReason = 'key-required' | 'key-rejected';
+
 export type SyncProviderEvents = {
   status: (status: SyncStatus) => void;
   error: (error: SyncError) => void;
+  locked: (reason: LockReason) => void;
   /** The number of unacknowledged local updates ({@link SyncProvider.pendingUpdates}) changed. */
   pending: (count: number) => void;
 };
@@ -69,6 +78,31 @@ export interface SyncProviderOptions {
    * random id, so two tabs editing the same document never collide.
    */
   writerId?: string;
+  /**
+   * Keys of an end-to-end encrypted document. With it the provider speaks the sealed protocol:
+   * updates, snapshots and presence states leave the device encrypted, and the relay never sees
+   * the key.
+   */
+  encryption?: DocumentCipher;
+  /** Encrypted documents: upload a snapshot once this many updates follow the last one. */
+  compactAfterUpdates?: number;
+}
+
+/** A rotation the relay refused because the document changed meanwhile; retried. */
+class StaleRotation extends Error {
+  constructor() {
+    super('the document changed during the key rotation');
+  }
+}
+
+interface Rotation {
+  ref: number;
+  next: DocumentCipher;
+  epoch: number;
+  uptoSeq: number;
+  resolve: () => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 const CLOSE_NORMAL = 1000;
@@ -137,6 +171,34 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #resyncTimer: ReturnType<typeof setInterval> | undefined;
   #diffTimer: ReturnType<typeof setTimeout> | undefined;
 
+  // End-to-end encrypted documents only.
+  #cipher: DocumentCipher | undefined;
+  /** Key epoch of the room, learnt from the last SealedDiff. */
+  #epoch = 0;
+  #epochKnown = false;
+  /** Every stored update up to this sequence number has been applied (or is our own). */
+  #cursor = 0;
+  /** Sequence numbers above the cursor already applied, waiting for the gap below them. */
+  #seen = new Set<number>();
+  /** Highest sequence number the relay is known to hold. */
+  #knownSeq = 0;
+  #sinceSnapshot = 0;
+  readonly #compactAfter: number;
+  /** `sender:counter` of every update applied or sent this session: replays are dropped. */
+  #replays = new Set<string>();
+  readonly #sender = newSenderId();
+  #senderHex = '';
+  #counter = 0;
+  /** Messages of a sealed room are decrypted, and so handled, in order through this chain. */
+  #inbound: Promise<void> = Promise.resolve();
+  #awarenessOut: Promise<void> = Promise.resolve();
+  #helloAfterSeq = 0;
+  /** After a full download: the relay's content, to compute exactly what it lacks. */
+  #relayDoc: Y.Doc | undefined;
+  #snapshotRef: number | undefined;
+  #rotation: Rotation | undefined;
+  #locked: LockReason | undefined;
+
   constructor(
     doc: Y.Doc,
     docId: string,
@@ -158,6 +220,9 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#maxQueueEntries = options.maxQueueEntries ?? 100;
     this.#assembler = new ChunkAssembler({ maxMessageBytes: options.maxMessageBytes ?? 64 << 20 });
     this.#writer = options.writerId ?? randomId();
+    this.#cipher = options.encryption;
+    this.#compactAfter = options.compactAfterUpdates ?? 200;
+    this.#senderHex = [...this.#sender].map((b) => b.toString(16).padStart(2, '0')).join('');
 
     this.#work = this.ready = this.#loadQueue();
     doc.on('update', this.#onDocUpdate);
@@ -191,6 +256,83 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     return this.#queueFailed;
   }
 
+  /** Whether this provider encrypts end to end. */
+  get encrypted(): boolean {
+    return this.#cipher !== undefined;
+  }
+
+  /** Set once the relay refused the key (or the lack of one); the provider stays offline. */
+  get locked(): LockReason | undefined {
+    return this.#locked;
+  }
+
+  /** Key epoch of an encrypted room, once the relay has answered. */
+  get keyEpoch(): number | undefined {
+    return this.#cipher && this.#epochKnown ? this.#epoch : undefined;
+  }
+
+  /** The keys in use (they change after {@link rotateKey}). */
+  get cipher(): DocumentCipher | undefined {
+    return this.#cipher;
+  }
+
+  /**
+   * Replaces the key of an encrypted document with `next`: the relay stores a snapshot encrypted
+   * under it and closes every other connection, whose key stops working. Waits until the
+   * provider is synced, and retries when the document changes during the attempt.
+   */
+  async rotateKey(next: DocumentCipher): Promise<void> {
+    if (!this.#cipher) throw new Error('this document is not end-to-end encrypted');
+    for (let attempt = 0; ; attempt++) {
+      await this.whenSynced();
+      try {
+        await this.#rotateOnce(next);
+        return;
+      } catch (error) {
+        if (!(error instanceof StaleRotation) || attempt >= 5) throw error;
+      }
+    }
+  }
+
+  #rotateOnce(next: DocumentCipher): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.#enqueueWork(async () => {
+        if (!this.#transport || !this.#handshaken || this.#rotation) {
+          reject(new Error('not connected to the relay'));
+          return;
+        }
+        if (this.#outstanding.size > 0 || this.#cursor !== this.#knownSeq) {
+          reject(new StaleRotation());
+          if (!this.#awaitingDiff) this.#sendHello();
+          return;
+        }
+        const generation = this.#generation;
+        const uptoSeq = this.#cursor;
+        const epoch = this.#epoch + 1;
+        const ref = this.#nextRef++;
+        // Set before sealing: from here on local updates wait for the new key.
+        const rotation: Rotation = { ref, next, epoch, uptoSeq, resolve, reject, timer: undefined };
+        this.#rotation = rotation;
+        const snapshot = await next.sealSnapshot(epoch, uptoSeq, Y.encodeStateAsUpdate(this.doc));
+        if (this.#rotation !== rotation || generation !== this.#generation) return;
+        if (this.#ackTimeoutMs > 0) {
+          rotation.timer = setTimeout(
+            () => this.#transport?.close(CLOSE_ACK_TIMEOUT, 'rotation timeout'),
+            this.#ackTimeoutMs,
+          );
+        }
+        this.#send({
+          type: MessageType.Rotate,
+          ref,
+          epoch,
+          verifier: next.verifier,
+          uptoSeq,
+          snapshot,
+        });
+      });
+    });
+  }
+
   /** When the next reconnect attempt is due (ms since the epoch), while one is scheduled. */
   get reconnectAt(): number | undefined {
     return this.#reconnectTimer === undefined ? undefined : this.#reconnectAt;
@@ -211,7 +353,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
 
   /** Starts connecting, and keeps reconnecting until {@link disconnect} or {@link destroy}. */
   connect(): void {
-    if (this.#destroyed) return;
+    if (this.#destroyed || this.#locked) return;
     this.#shouldConnect = true;
     if (!this.#transport && !this.#opening && this.#reconnectTimer === undefined) {
       void this.#open();
@@ -323,6 +465,17 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
         this.#transport?.close(CLOSE_ACK_TIMEOUT, 'handshake timeout');
       }, this.#ackTimeoutMs);
     }
+    if (this.#cipher) {
+      this.#helloAfterSeq = this.#cursor;
+      this.#send({
+        type: MessageType.SealedHello,
+        docId: this.docId,
+        token: this.#currentToken,
+        proof: this.#cipher.proof,
+        afterSeq: this.#cursor,
+      });
+      return;
+    }
     this.#send({
       type: MessageType.Hello,
       docId: this.docId,
@@ -335,22 +488,308 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     let message: Message | undefined;
     try {
       message = this.#assembler.accept(decodeMessage(data));
-      if (message) this.#handle(message);
+      if (!message) return;
+      if (!this.#cipher) {
+        this.#handle(message);
+        return;
+      }
     } catch (error) {
-      const code = error instanceof ProtocolError ? error.code : 0;
-      this.emit('error', [{ code, message: `invalid message from relay: ${String(error)}` }]);
-      this.#transport?.close(CLOSE_PROTOCOL_ERROR, 'protocol error');
+      this.#protocolError(error);
+      return;
     }
+    // Decryption is asynchronous: keep the messages of a sealed room in order.
+    const sealed = message;
+    const generation = this.#generation;
+    this.#inbound = this.#inbound
+      .then(() => (generation === this.#generation ? this.#handleSealed(sealed) : undefined))
+      .catch((error: unknown) => {
+        if (generation === this.#generation) this.#protocolError(error);
+      });
+  }
+
+  #protocolError(error: unknown): void {
+    const code = error instanceof ProtocolError ? error.code : 0;
+    this.emit('error', [{ code, message: `invalid message from relay: ${String(error)}` }]);
+    this.#transport?.close(CLOSE_PROTOCOL_ERROR, 'protocol error');
+  }
+
+  /** A Diff (plain or sealed) arrived: the handshake is complete. */
+  #diffArrived(): void {
+    this.#awaitingDiff = false;
+    clearTimeout(this.#diffTimer);
+    this.#diffTimer = undefined;
+    this.#attempt = 0;
+  }
+
+  #onRelayError(code: number, message: string): void {
+    this.emit('error', [{ code, message }]);
+    if (code === ErrorCode.KeyRequired) this.#lock('key-required');
+    else if (code === ErrorCode.KeyRejected) this.#lock('key-rejected');
+  }
+
+  #lock(reason: LockReason): void {
+    if (this.#locked) return;
+    this.#locked = reason;
+    // The relay closes the connection next; do not come back with the same key.
+    this.#shouldConnect = false;
+    clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = undefined;
+    this.emit('locked', [reason]);
+  }
+
+  async #handleSealed(message: Message): Promise<void> {
+    const cipher = this.#cipher!;
+    switch (message.type) {
+      case MessageType.SealedDiff: {
+        await this.#applySealedDiff(cipher, message);
+        this.#diffArrived();
+        const generation = this.#generation;
+        const firstSync = !this.#handshaken;
+        this.#enqueueWork(() => this.#flushSealed(generation, firstSync));
+        return;
+      }
+      case MessageType.Update: {
+        await this.#applySealedUpdate(cipher, message.update);
+        this.#markSeq(message.ref);
+        this.#sinceSnapshot++;
+        // A gap below an applied sequence number means an update was lost on the way.
+        if (!this.#awaitingDiff && this.#seen.size > 0) this.#sendHello();
+        this.#scheduleCompaction();
+        return;
+      }
+      case MessageType.SealedAck: {
+        const rotation = this.#rotation;
+        if (rotation && message.ref === rotation.ref) {
+          this.#finishRotation(rotation, message.seq);
+          return;
+        }
+        if (message.ref === this.#snapshotRef) {
+          this.#snapshotRef = undefined;
+          if (message.seq > 0) this.#sinceSnapshot = Math.max(0, this.#knownSeq - message.seq);
+          return;
+        }
+        if (message.seq > 0) {
+          this.#markSeq(message.seq);
+          this.#sinceSnapshot++;
+        }
+        const sent = this.#outstanding.get(message.ref);
+        if (!sent) return;
+        this.#outstanding.delete(message.ref);
+        this.#armAckTimer();
+        this.#enqueueWork(() => this.#forget(sent.keys));
+        this.#scheduleCompaction();
+        return;
+      }
+      case MessageType.Awareness: {
+        const epoch = this.#openEpoch(undefined);
+        const opened = await cipher.openAwareness(epoch, message.update);
+        applyAwarenessUpdate(this.awareness, opened.update, this);
+        return;
+      }
+      case MessageType.Error:
+        this.#onRelayError(message.code, message.message);
+        return;
+      default:
+        throw new ProtocolError(`unexpected message type ${message.type} in an encrypted room`);
+    }
+  }
+
+  /** The epoch to open an envelope with: the room's, or before the first Diff the envelope's. */
+  #openEpoch(envelope: Uint8Array | undefined): number {
+    if (this.#epochKnown || !envelope) return this.#epoch;
+    try {
+      return readEnvelope(envelope).epoch;
+    } catch {
+      return this.#epoch;
+    }
+  }
+
+  async #applySealedDiff(cipher: DocumentCipher, diff: SealedDiffMessage): Promise<void> {
+    if (diff.lastSeq < this.#helloAfterSeq) {
+      // The relay holds less than we have seen (its storage was reset): start over.
+      this.#cursor = 0;
+      this.#seen.clear();
+      this.#helloAfterSeq = 0;
+      this.#knownSeq = 0;
+    }
+    this.#epoch = diff.epoch;
+    this.#epochKnown = true;
+    const full = this.#helloAfterSeq === 0;
+    const forDoc: Uint8Array[] = [];
+    const forRelay: Uint8Array[] = [];
+    if (diff.snapshot.length > 0) {
+      try {
+        const plain = await cipher.openSnapshot(diff.epoch, diff.snapshotSeq, diff.snapshot);
+        forDoc.push(plain);
+        forRelay.push(plain);
+      } catch {
+        this.#reportLocal('could not decrypt the document snapshot');
+      }
+      this.#advanceTo(diff.snapshotSeq);
+    }
+    for (const entry of diff.entries) {
+      if (entry.seq <= this.#cursor && !full) continue;
+      try {
+        const opened = await cipher.openUpdate(diff.epoch, entry.bytes);
+        forRelay.push(opened.update);
+        if (this.#fresh(opened.sender, opened.counter)) forDoc.push(opened.update);
+      } catch {
+        this.#reportLocal(`could not decrypt stored update ${entry.seq}`);
+      }
+      this.#markSeq(entry.seq);
+    }
+    this.#knownSeq = Math.max(this.#knownSeq, diff.lastSeq);
+    this.#sinceSnapshot = diff.sinceSnapshot;
+    if (forDoc.length > 0) {
+      Y.transact(
+        this.doc,
+        () => {
+          for (const update of forDoc) Y.applyUpdate(this.doc, update, this);
+        },
+        this,
+      );
+    }
+    this.#relayDoc?.destroy();
+    this.#relayDoc = undefined;
+    if (full) {
+      const relayDoc = new Y.Doc();
+      for (const update of forRelay) Y.applyUpdate(relayDoc, update);
+      this.#relayDoc = relayDoc;
+    }
+  }
+
+  async #applySealedUpdate(cipher: DocumentCipher, envelope: Uint8Array): Promise<void> {
+    try {
+      const opened = await cipher.openUpdate(this.#openEpoch(envelope), envelope);
+      if (this.#fresh(opened.sender, opened.counter)) {
+        Y.applyUpdate(this.doc, opened.update, this);
+      }
+    } catch {
+      this.#reportLocal('could not decrypt an update from the relay');
+    }
+  }
+
+  /** False for an update already applied or sent this session (a replay). */
+  #fresh(sender: string, counter: number): boolean {
+    const key = `${sender}:${counter}`;
+    if (this.#replays.has(key)) return false;
+    this.#replays.add(key);
+    return true;
+  }
+
+  #markSeq(seq: number): void {
+    this.#knownSeq = Math.max(this.#knownSeq, seq);
+    if (seq <= this.#cursor) return;
+    this.#seen.add(seq);
+    while (this.#seen.delete(this.#cursor + 1)) this.#cursor++;
+  }
+
+  #advanceTo(seq: number): void {
+    if (seq <= this.#cursor) return;
+    this.#cursor = seq;
+    for (const known of this.#seen) if (known <= seq) this.#seen.delete(known);
+    while (this.#seen.delete(this.#cursor + 1)) this.#cursor++;
+  }
+
+  #finishRotation(rotation: Rotation, seq: number): void {
+    clearTimeout(rotation.timer);
+    this.#rotation = undefined;
+    if (seq === 0) {
+      rotation.reject(new StaleRotation());
+      // Local edits held back for the new key go out under the old one after all.
+      if (!this.#awaitingDiff) this.#sendHello();
+      return;
+    }
+    this.#cipher = rotation.next;
+    this.#epoch = rotation.epoch;
+    this.#cursor = rotation.uptoSeq;
+    this.#knownSeq = rotation.uptoSeq;
+    this.#seen.clear();
+    this.#sinceSnapshot = 0;
+    // The next Diff flushes what was held back and announces our presence under the new key.
+    this.#handshaken = false;
+    rotation.resolve();
+    this.#sendHello();
+  }
+
+  /** After a SealedDiff: send what the relay lacks and announce our presence. */
+  async #flushSealed(generation: number, firstSync: boolean): Promise<void> {
+    const relayDoc = this.#relayDoc;
+    this.#relayDoc = undefined;
+    try {
+      if (generation !== this.#generation || !this.#transport) return;
+      this.#handshaken = true;
+      const covered = this.#pending.map(keyOf);
+      let missing: Uint8Array | undefined;
+      if (relayDoc) {
+        // After a full download we know the relay's content: send exactly what it lacks.
+        const candidate = Y.encodeStateAsUpdate(this.doc, Y.encodeStateVector(relayDoc));
+        if (integrate(relayDoc, candidate)) missing = candidate;
+      } else if (this.#pending.length > 0) {
+        missing = Y.mergeUpdates(this.#pending.map((entry) => entry.update));
+      }
+      if (missing && !isEmptyUpdate(missing)) {
+        await this.#sendSealedUpdate(missing, covered);
+      } else if (covered.length > 0) {
+        await this.#forget(covered);
+      }
+      if (firstSync && this.awareness.getLocalState() !== null) {
+        this.awareness.setLocalState(this.awareness.getLocalState());
+      }
+      await this.#compact();
+      this.#updateSyncStatus();
+    } finally {
+      relayDoc?.destroy();
+    }
+  }
+
+  async #sendSealedUpdate(update: Uint8Array, covered: QueueKey[]): Promise<void> {
+    const cipher = this.#cipher!;
+    if (!this.#transport || this.#rotation) return;
+    const generation = this.#generation;
+    const counter = ++this.#counter;
+    this.#replays.add(`${this.#senderHex}:${counter}`);
+    const envelope = await cipher.sealUpdate(this.#epoch, this.#sender, counter, update);
+    if (generation !== this.#generation || !this.#transport || this.#rotation) return;
+    const ref = this.#nextRef++;
+    this.#outstanding.set(ref, { keys: covered, sentAt: Date.now() });
+    this.#send({ type: MessageType.Update, ref, update: envelope });
+    this.#armAckTimer();
+  }
+
+  #scheduleCompaction(): void {
+    if (this.#sinceSnapshot >= this.#compactAfter && this.#snapshotRef === undefined) {
+      this.#enqueueWork(() => this.#compact());
+    }
+  }
+
+  /**
+   * Client-side compaction: the relay cannot read the document, so a caught-up client uploads
+   * an encrypted snapshot covering everything stored, and the relay prunes the covered log.
+   */
+  async #compact(): Promise<void> {
+    const cipher = this.#cipher;
+    if (!cipher || !this.#transport || !this.#handshaken || this.#rotation) return;
+    if (this.#snapshotRef !== undefined || this.#sinceSnapshot < this.#compactAfter) return;
+    if (this.#cursor === 0 || this.#cursor !== this.#knownSeq) return;
+    const generation = this.#generation;
+    const uptoSeq = this.#cursor;
+    const ref = this.#nextRef++;
+    this.#snapshotRef = ref;
+    const snapshot = await cipher.sealSnapshot(
+      this.#epoch,
+      uptoSeq,
+      Y.encodeStateAsUpdate(this.doc),
+    );
+    if (generation !== this.#generation || this.#snapshotRef !== ref) return;
+    this.#send({ type: MessageType.SealedSnapshot, ref, uptoSeq, snapshot });
   }
 
   #handle(message: Message): void {
     switch (message.type) {
       case MessageType.Diff: {
         Y.applyUpdate(this.doc, message.update, this);
-        this.#awaitingDiff = false;
-        clearTimeout(this.#diffTimer);
-        this.#diffTimer = undefined;
-        this.#attempt = 0;
+        this.#diffArrived();
         const generation = this.#generation;
         const firstSync = !this.#handshaken;
         this.#enqueueWork(() => this.#flush(message.stateVector, generation, firstSync));
@@ -376,7 +815,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
         applyAwarenessUpdate(this.awareness, message.update, this);
         return;
       case MessageType.Error:
-        this.emit('error', [{ code: message.code, message: message.message }]);
+        this.#onRelayError(message.code, message.message);
         return;
       default:
         throw new ProtocolError(`unexpected message type ${message.type} from relay`);
@@ -420,7 +859,10 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       const key = { writer: this.#writer, id: this.#nextId++ };
       this.#pending.push({ ...key, update, parts: new Set([keyString(key)]), persisted: false });
       await this.#persist();
-      if (this.#handshaken && this.#transport) this.#sendUpdate(update, [key]);
+      if (this.#handshaken && this.#transport) {
+        if (this.#cipher) await this.#sendSealedUpdate(update, [key]);
+        else this.#sendUpdate(update, [key]);
+      }
       this.#updateSyncStatus();
       this.#emitPending();
     });
@@ -474,13 +916,37 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   ): void => {
     if (origin === this || !this.#handshaken) return;
     const changed = [...changes.added, ...changes.updated, ...changes.removed];
-    this.#send({
-      type: MessageType.Awareness,
-      update: encodeAwarenessUpdate(this.awareness, changed),
-    });
+    const update = encodeAwarenessUpdate(this.awareness, changed);
+    const cipher = this.#cipher;
+    if (!cipher) {
+      this.#send({ type: MessageType.Awareness, update });
+      return;
+    }
+    // Sealed in order, each state bound to its client id and clock.
+    const generation = this.#generation;
+    const epoch = this.#epoch;
+    this.#awarenessOut = this.#awarenessOut
+      .then(async () => {
+        const sealed = await cipher.sealAwareness(epoch, update);
+        if (generation === this.#generation && epoch === this.#epoch) {
+          this.#send({ type: MessageType.Awareness, update: sealed });
+        }
+      })
+      .catch((error: unknown) => this.#reportLocal('could not encrypt presence', error));
   };
 
   #onClose(info: CloseInfo): void {
+    // Messages of this connection still waiting to be decrypted are dropped.
+    if (this.#cipher) this.#generation++;
+    const rotation = this.#rotation;
+    if (rotation) {
+      clearTimeout(rotation.timer);
+      this.#rotation = undefined;
+      rotation.reject(new Error('the connection was lost during the key rotation'));
+    }
+    this.#snapshotRef = undefined;
+    this.#relayDoc?.destroy();
+    this.#relayDoc = undefined;
     this.#transport = undefined;
     this.#opening = false;
     this.#handshaken = false;
@@ -636,6 +1102,19 @@ interface PendingEntry extends QueuedUpdate {
 const keyOf = ({ writer, id }: QueueKey): QueueKey => ({ writer, id });
 const rowOf = ({ writer, id, update }: QueuedUpdate): QueuedUpdate => ({ writer, id, update });
 const keyString = ({ writer, id }: QueueKey) => `${writer}\u0000${id}`;
+
+/** Applies an update and reports whether it changed the document. */
+function integrate(doc: Y.Doc, update: Uint8Array): boolean {
+  let changed = false;
+  const listener = () => (changed = true);
+  doc.on('update', listener);
+  try {
+    Y.applyUpdate(doc, update);
+  } finally {
+    doc.off('update', listener);
+  }
+  return changed;
+}
 
 function randomId(): string {
   const crypto = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
