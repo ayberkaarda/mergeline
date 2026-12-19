@@ -42,6 +42,16 @@ describe('CableToggle', () => {
     expect(onChange).toHaveBeenCalledWith(true);
   });
 
+  it('follows the plug when given, so a reconnecting cable can be cut', () => {
+    const onChange = vi.fn();
+    render(<CableToggle state="reconnecting" plugged meta="retry 1.2 s" onChange={onChange} />);
+
+    const cable = screen.getByRole('switch', { name: /reconnecting/ });
+    expect(cable.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(cable);
+    expect(onChange).toHaveBeenCalledWith(false);
+  });
+
   it('is keyboard operable as a native button', () => {
     render(<CableToggle state="online" onChange={() => undefined} />);
     const cable = screen.getByRole('switch');
