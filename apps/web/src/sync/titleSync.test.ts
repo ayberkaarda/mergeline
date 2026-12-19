@@ -53,4 +53,20 @@ describe('title sync', () => {
     expect(store.title()).toBe('From a friend');
     stop();
   });
+
+  it('shares a deliberate rename back to Untitled', async () => {
+    const ydoc = new Y.Doc();
+    const store = fakeStore('Untitled');
+    const stop = syncTitle({ id: 'doc', ydoc }, store);
+    await settle();
+    await store.rename('doc', 'Plans');
+    await settle();
+    expect(ydoc.getMap(META_MAP).get('title')).toBe('Plans');
+
+    await store.rename('doc', 'Untitled');
+    await settle();
+    expect(store.title()).toBe('Untitled');
+    expect(ydoc.getMap(META_MAP).get('title')).toBe('Untitled');
+    stop();
+  });
 });

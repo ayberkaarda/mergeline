@@ -20,18 +20,41 @@ export interface TextChange {
   readonly inserted: string;
 }
 
-/** Common prefix and suffix diff: what one edit in a text field changed. */
-export function diffText(before: string, after: string): TextChange | undefined {
+/**
+ * Where the field's own edit happened, for texts where several replacements give the same result
+ * (typing `a` into `aa` could be an insert at 0, 1 or 2).
+ */
+export interface EditHint {
+  /** Selection start before the edit: typing and forward deletion start there, backspace before. */
+  readonly from?: number | undefined;
+  /** Caret after the edit: the inserted text ends there. */
+  readonly caret?: number | undefined;
+}
+
+/**
+ * Common prefix and suffix diff: what one edit in a text field changed. Without a `hint` the
+ * longest common prefix is taken; with one, the replacement that matches where the user edited.
+ */
+export function diffText(
+  before: string,
+  after: string,
+  hint: EditHint = {},
+): TextChange | undefined {
   if (before === after) return undefined;
-  let start = 0;
   const shortest = Math.min(before.length, after.length);
-  while (start < shortest && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+  const sameAt = (offset: number) => before.charCodeAt(offset) === after.charCodeAt(offset);
+  const sameFromEnd = (back: number) =>
+    before.charCodeAt(before.length - 1 - back) === after.charCodeAt(after.length - 1 - back);
+  let start = 0;
   let end = 0;
-  while (
-    end < shortest - start &&
-    before.charCodeAt(before.length - 1 - end) === after.charCodeAt(after.length - 1 - end)
-  ) {
-    end++;
+  if (hint.caret === undefined) {
+    while (start < Math.min(shortest, hint.from ?? Infinity) && sameAt(start)) start++;
+    while (end < shortest - start && sameFromEnd(end)) end++;
+  } else {
+    // The inserted text ends at the caret, and the edit starts no later than the selection did.
+    while (end < Math.min(shortest, after.length - hint.caret) && sameFromEnd(end)) end++;
+    const maxStart = Math.min(shortest - end, hint.from ?? Infinity, hint.caret);
+    while (start < maxStart && sameAt(start)) start++;
   }
   return {
     at: start,

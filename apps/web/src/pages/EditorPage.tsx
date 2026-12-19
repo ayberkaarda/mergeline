@@ -27,18 +27,19 @@ const TITLE_SAVE_DELAY_MS = 400;
 export function EditorPage({ id }: { readonly id: string }) {
   const store = useStore();
   const meta = useDocumentMeta(store, id);
-  const [deleted, setDeleted] = useState(false);
+  // Kept by id: the page stays mounted when the route moves to another document.
+  const [deletedId, setDeletedId] = useState<string>();
   const [attempt, setAttempt] = useState(0);
 
   useEffect(
     () =>
-      store.onDeleted((deletedId) => {
-        if (deletedId === id) setDeleted(true);
+      store.onDeleted((deleted) => {
+        if (deleted === id) setDeletedId(deleted);
       }),
     [store, id],
   );
 
-  if (deleted) {
+  if (deletedId === id) {
     return (
       <section className="notice editor-page editor-page--deleted" role="alert">
         <h1 className="notice__title editor-page__notice-title">Document deleted</h1>
