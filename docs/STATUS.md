@@ -1,22 +1,29 @@
 # Status
 
-| Field          | Value                                   |
-| -------------- | --------------------------------------- |
-| Current phase  | P2 — Sync protocol and relay            |
-| Open PR        | P2 sync protocol (`feat/sync-protocol`) |
-| Last CI result | Pending                                 |
-| Next step      | P3 — Lab page                           |
+| Field          | Value                    |
+| -------------- | ------------------------ |
+| Current phase  | P3 — Lab page            |
+| Open PR        | P3 lab page (`feat/lab`) |
+| Last CI result | Green on `main`          |
+| Next step      | P4 — Inspector           |
 
 ## Phases
 
-| Phase | Scope                                  | State     |
-| ----- | -------------------------------------- | --------- |
-| P0    | Workspace, web app, relay, Compose, CI | Done      |
-| P1    | Local-only editor                      | Done      |
-| P2    | Sync protocol and relay                | In review |
-| P3    | Lab page                               | Planned   |
-| P4    | Inspector                              | Planned   |
-| P5    | Hardening and observability            | Planned   |
+| Phase | Scope                                  | State   |
+| ----- | -------------------------------------- | ------- |
+| P0    | Workspace, web app, relay, Compose, CI | Done    |
+| P1    | Local-only editor                      | Done    |
+| P2    | Sync protocol and relay                | Done    |
+| P3    | Lab page                               | Planned |
+| P4    | Inspector                              | Planned |
+| P5    | Hardening and observability            | Planned |
+
+## Modules
+
+| Module | Scope                                                | State |
+| ------ | ---------------------------------------------------- | ----- |
+| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done  |
+| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done  |
 
 ## P1 — Local-only editor
 
