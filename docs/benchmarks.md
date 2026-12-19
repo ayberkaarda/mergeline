@@ -77,3 +77,88 @@ pnpm --filter @mergeline/crdt-wasm bench
 
 The harness (`packages/crdt-wasm/bench/run.mjs`) builds the WebAssembly module, runs every
 combination and prints the table above with a description of the machine it ran on.
+
+## Sync protocol
+
+Measured with `pnpm --filter @mergeline/relay bench` (`apps/relay/bench/sync-bench.ts`) on the
+machine above, Node v22.23.2, Yjs 13.6.33. Documents are built by simulated typing into the same
+rich-text structure the editor uses (paragraphs of `Y.XmlText`), one keystroke per transaction
+with occasional typos.
+
+### Sync payload versus full state
+
+Bytes the provider puts on the wire for one edit (the Update frames, protocol header included)
+against the frame that would carry the whole document state.
+
+| Document      | Edit                 | Sync payload | Full state |  Ratio |
+| ------------- | -------------------- | -----------: | ---------: | -----: |
+| 1,000 chars   | one keystroke        |         24 B |    1.9 KiB |    80x |
+| 1,000 chars   | a word, 6 keystrokes |        159 B |    1.9 KiB |    12x |
+| 1,000 chars   | paste 1 KiB          |       1056 B |    1.9 KiB |     2x |
+| 1,000 chars   | delete 200 chars     |         16 B |    1.9 KiB |   121x |
+| 1,000 chars   | bold a word          |         64 B |    1.9 KiB |    30x |
+| 10,000 chars  | one keystroke        |         24 B |   17.6 KiB |   752x |
+| 10,000 chars  | a word, 6 keystrokes |        159 B |   17.6 KiB |   114x |
+| 10,000 chars  | paste 1 KiB          |       1049 B |   17.6 KiB |    17x |
+| 10,000 chars  | delete 200 chars     |         16 B |   17.6 KiB |  1128x |
+| 10,000 chars  | bold a word          |         64 B |   17.6 KiB |   282x |
+| 100,000 chars | one keystroke        |         26 B |  187.6 KiB |  7389x |
+| 100,000 chars | a word, 6 keystrokes |        172 B |  187.6 KiB |  1117x |
+| 100,000 chars | paste 1 KiB          |       1051 B |  187.6 KiB |   183x |
+| 100,000 chars | delete 200 chars     |         17 B |  187.6 KiB | 11300x |
+| 100,000 chars | bold a word          |         69 B |  187.6 KiB |  2784x |
+
+A keystroke costs about 25 bytes whatever the document size; sending the state instead grows
+linearly with the document. A paste costs roughly its own length.
+
+### Time to converge after reconnect
+
+Two clients share a document of about 10,000 characters. Client A goes offline, both type, A
+reconnects; the clock runs from `connect()` until A is synced, nothing is left unacknowledged
+and both documents are identical. 200 reconnects per row; the document keeps the offline edits, so it grows over the run. "Handshake bytes" are all frames A
+sent and received during the reconnect (Hello, Diff, the catch-up Update, Acks); "full state both
+ways" is what exchanging whole documents would have cost.
+
+| Transport                     | Offline edits (A + B) |      p50 |      p95 | Handshake bytes | Full state both ways |
+| ----------------------------- | --------------------- | -------: | -------: | --------------: | -------------------: |
+| WebSocket + SQLite (loopback) | 20 + 20 keystrokes    |   3.1 ms |   4.2 ms |         3.3 KiB |             53.0 KiB |
+| WebSocket + SQLite (loopback) | 200 + 200 keystrokes  |   4.4 ms |  15.0 ms |        13.2 KiB |            185.9 KiB |
+| in-memory link, 20 ms one way | 20 + 20 keystrokes    | 120.4 ms | 145.1 ms |         3.3 KiB |             51.1 KiB |
+| in-memory link, 20 ms one way | 200 + 200 keystrokes  | 122.2 ms | 124.6 ms |        13.2 KiB |            186.3 KiB |
+
+Over loopback the reconnect is a few milliseconds of CPU: token check, Diff encoding, one SQLite
+append and the broadcast. With a 40 ms round trip it settles at three round trips (connect,
+Hello to Diff, catch-up Update to Ack), about 120 ms, independent of how much was edited offline.
+
+### Convergence fuzzing
+
+`packages/sync/src/convergence.fuzz.test.ts` runs 2 to 4 replicas (each a `SyncProvider` on its
+own `SimulatedLink` to one `RoomHost` over a `MemoryUpdateLog`) through seeded random scenarios:
+inserts and deletes in a `Y.Text` and in a rich-text `Y.XmlFragment` (paragraphs, formatting,
+emoji), single-replica cuts and heals, latency and jitter changes, 2 to 10 % packet loss on half
+the seeds, everyone dropping off so the room is evicted and compacted, and relay restarts on the
+same storage. After healing, every replica must reach the same content and state vector, a late
+joiner served from the relay must match, and the stored snapshot plus log must replay with
+nothing pending.
+
+| Run                         | Seeds |    Ops | Partitions | Evictions | Relay restarts | Frames dropped | Converge after heal p50 / p95 / max | Wall time |
+| --------------------------- | ----: | -----: | ---------: | --------: | -------------: | -------------: | ----------------------------------- | --------: |
+| Pull requests (`pnpm test`) |    24 |  1,524 |        109 |        34 |             10 |             41 | 188 / 549 / 645 ms                  |    17.7 s |
+| Sweep (seeds 1000-1399)     |   400 | 25,155 |      1,814 |       549 |            294 |            595 | 156 / 504 / 656 ms                  |     289 s |
+
+Convergence time is dominated by the reconnect backoff (5 to 60 ms in the test) and the periodic
+resync (300 ms) that repairs a final update lost on the link. The nightly workflow
+(`.github/workflows/fuzz.yml`) runs 1,000 new seeds per night.
+
+The fuzzer found one real defect on its first sweep: when the room document held updates whose
+dependencies were missing, the relay rebuilt its staging copy by decoding Yjs's pending buffers
+as V1 updates, while Yjs keeps them in the V2 encoding. Depending on the shape this dropped the
+pending data or threw, and a throw while loading a room made the document unloadable until the
+relay was restarted. The staging copy now decodes them as V2, with a regression test in
+`packages/sync/src/server.test.ts`.
+
+```sh
+pnpm --filter @mergeline/sync test:fuzz                        # 24 seeds
+FUZZ_SEEDS=1000 FUZZ_SEED_START=5000 pnpm --filter @mergeline/sync test:fuzz
+FUZZ_SEEDS=1 FUZZ_SEED_START=1234 pnpm --filter @mergeline/sync test:fuzz   # replay one seed
+```
