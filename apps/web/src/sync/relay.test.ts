@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createIdentity, roomUrl } from './relay';
+import { roomUrl } from './relay';
 
 describe('relay helpers', () => {
   it('builds same-origin room URLs', () => {
@@ -9,9 +9,5 @@ describe('relay helpers', () => {
     expect(roomUrl('a b', { protocol: 'https:', host: 'example.test' })).toBe(
       'wss://example.test/rooms/a%20b',
     );
-  });
-
-  it('creates a guest identity', () => {
-    expect(createIdentity(() => 0)).toEqual({ name: 'Guest 1000', color: '#7cc4ff' });
   });
 });

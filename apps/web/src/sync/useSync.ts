@@ -1,4 +1,5 @@
 import {
+  type Awareness,
   type CollaborativeDocument,
   type DocumentStore,
   UNTITLED,
@@ -8,50 +9,47 @@ import { SyncProvider, webSocketTransport } from '@mergeline/sync';
 import { IndexedDbQueueStore } from '@mergeline/sync/idb';
 import { useEffect, useState } from 'react';
 import type { SyncState } from '../components/SyncStatus';
-import { createIdentity, fetchRoomToken, roomUrl } from './relay';
+import { fetchRoomToken, roomUrl } from './relay';
 
 export interface SyncSnapshot {
   readonly state: SyncState;
   /** Local updates not yet acknowledged by the relay. */
   readonly queued: number;
-  /** Other people (tabs) currently connected to the same document. */
-  readonly peers: number;
 }
 
-const INITIAL: SyncSnapshot = { state: 'local', queued: 0, peers: 0 };
+const INITIAL: SyncSnapshot = { state: 'local', queued: 0 };
 
 /** Shared map in the document that carries its title to collaborators. */
 export const META_MAP = 'meta';
 
 /**
  * Connects an open document to the relay once its local state has loaded, keeps its title in
- * sync through the document itself, and reports the sync state, the queue length and how many
- * collaborators are online. Local edits never wait for this: they are stored on the device first
- * and delivered whenever the relay is reachable.
+ * sync through the document itself, and reports the sync state and the queue length. Presence
+ * travels through the given awareness (see `usePresence`). Local edits never wait for this: they
+ * are stored on the device first and delivered whenever the relay is reachable.
  */
 export function useSync(
   doc: CollaborativeDocument | undefined,
   store: DocumentStore,
+  awareness: Awareness | undefined,
 ): SyncSnapshot {
   const [snapshot, setSnapshot] = useState<SyncSnapshot>(INITIAL);
 
   useEffect(() => {
-    if (!(doc instanceof YjsDocument)) return;
+    if (!(doc instanceof YjsDocument) || !awareness) return;
     let provider: SyncProvider | undefined;
     let stopTitleSync: (() => void) | undefined;
     let cancelled = false;
 
     const update = () => {
       if (!provider) return;
-      const own = provider.awareness.clientID;
-      const peers = [...provider.awareness.getStates().keys()].filter((id) => id !== own).length;
       const state: SyncState =
         provider.status === 'offline'
           ? 'offline'
           : provider.status === 'connecting' || provider.status === 'online'
             ? 'connecting'
             : provider.status;
-      setSnapshot({ state, queued: provider.pendingUpdates, peers });
+      setSnapshot({ state, queued: provider.pendingUpdates });
     };
 
     doc.whenLoaded.then(
@@ -61,11 +59,10 @@ export function useSync(
         provider = new SyncProvider(doc.ydoc, doc.id, webSocketTransport(roomUrl(doc.id)), {
           token: () => fetchRoomToken(doc.id),
           queue: new IndexedDbQueueStore(doc.id),
+          awareness,
         });
-        provider.awareness.setLocalStateField('user', createIdentity());
         provider.on('status', update);
         provider.on('pending', update);
-        provider.awareness.on('change', update);
         // The browser knows about lost connectivity before a half-open socket would time out.
         if (!navigator.onLine) provider.disconnect();
         update();
@@ -85,7 +82,7 @@ export function useSync(
       setSnapshot(INITIAL);
       void provider?.destroyAsync();
     };
-  }, [doc, store]);
+  }, [doc, store, awareness]);
 
   return snapshot;
 }
