@@ -75,6 +75,18 @@ test('replays a lab run from the start to the end', async ({ page }) => {
   // Deleted text can be hidden.
   await page.getByRole('checkbox', { name: 'Show deleted text' }).uncheck();
   await expect(replayed(page).locator('del')).toHaveCount(0);
+
+  // The state at the playhead can be kept as a document of this browser.
+  await slider(page).focus();
+  await page.keyboard.press('Home');
+  await page.keyboard.press('ArrowRight');
+  await expect(slider(page)).toHaveAttribute('aria-valuenow', '1');
+  const kept = await visibleText(page);
+  await page.getByRole('button', { name: 'Save as document' }).click();
+  await expect(page).toHaveURL(/\/d\/[A-Za-z0-9-]+$/);
+  const editor = page.getByRole('textbox', { name: 'Document content' });
+  await expect(editor).toContainText(kept.includes('signed') ? 'signed release' : 'tested release');
+  await expect(editor).not.toContainText('by Friday');
 });
 
 test('scrubs with the pointer, plays and pauses, and steps by sync', async ({ page }) => {
