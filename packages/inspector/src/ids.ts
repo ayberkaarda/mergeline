@@ -35,7 +35,20 @@ export function printable(text: string): string {
   return out;
 }
 
-/** Shortens long content for a table cell or chip, keeping the start. */
+/** Whether the UTF-16 unit at `index` opens a surrogate pair (the first half of an emoji, …). */
+const opensPair = (text: string, index: number) => {
+  const code = text.charCodeAt(index);
+  return code >= 0xd800 && code <= 0xdbff;
+};
+
+/** The first `max` UTF-16 units of `text`, or one fewer if `max` would split a code point. */
+export function head(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const end = max > 0 && opensPair(text, max - 1) ? max - 1 : max;
+  return text.slice(0, Math.max(0, end));
+}
+
+/** Shortens long content for a table cell or chip, keeping the start and whole code points. */
 export function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  return text.length > max ? `${head(text, max - 1)}…` : text;
 }
