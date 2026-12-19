@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 // Captures README screenshots of the web app (documents list and editor, desktop and phone, dark
 // and light; the lab with two clients diverged and converged and with four clients, and the
-// inspector dock; the timeline replaying a lab run, desktop and phone) into docs/images/app. Runs
+// inspector dock; the timeline replaying a lab run, desktop and phone; the OT vs CRDT comparison
+// stepped into a server outage, desktop and phone) into docs/images/app. Runs
 // headless Chromium against a production build and an in-memory relay, so the editor shots show
 // two collaborators' carets and faces.
 //
 //   node scripts/screenshots.mjs              build, serve on a free port, capture
 //   node scripts/screenshots.mjs --url URL    capture from a server that is already running
 //                                             (and proxies to a relay that accepts its origin)
-//   node scripts/screenshots.mjs --only NAME  capture one group: documents, lab or timeline
+//   node scripts/screenshots.mjs --only NAME  capture one group: documents, lab, timeline or
+//                                             compare
 import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -29,7 +31,7 @@ if (urlFlag > -1 && !/^https?:\/\//.test(externalUrl ?? '')) {
   process.exit(2);
 }
 const baseURL = externalUrl ?? `http://127.0.0.1:${PORT}`;
-const GROUPS = ['documents', 'lab', 'timeline'];
+const GROUPS = ['documents', 'lab', 'timeline', 'compare'];
 const onlyFlag = process.argv.indexOf('--only');
 const only = onlyFlag > -1 ? process.argv[onlyFlag + 1] : undefined;
 if (onlyFlag > -1 && !GROUPS.includes(only)) {
@@ -363,6 +365,48 @@ async function captureTimeline(browser) {
   return files;
 }
 
+/**
+ * The OT vs CRDT page on the server-outage scenario, stepped to the checkpoint taken while the
+ * server is down: the OT clients still differ, the CRDT peers with a direct link already agree.
+ * The desktop shot is taller than the others so both result boxes fit.
+ */
+async function captureCompare(browser) {
+  const files = [];
+  for (const device of DEVICES) {
+    for (const theme of THEMES) {
+      const viewport = device.isMobile ? device.viewport : { width: 1440, height: 1240 };
+      const context = await browser.newContext({
+        baseURL,
+        viewport,
+        deviceScaleFactor: device.deviceScaleFactor,
+        isMobile: device.isMobile ?? false,
+        hasTouch: device.isMobile ?? false,
+        reducedMotion: 'reduce',
+        serviceWorkers: 'block',
+      });
+      const page = await context.newPage();
+      await page.goto('/');
+      await page.evaluate((value) => localStorage.setItem('mergeline:theme', value), theme);
+      await page.goto('/compare?scenario=server-outage');
+      const slider = page.getByRole('slider', { name: 'Virtual time' });
+      await slider.waitFor();
+      await slider.focus();
+      await page.keyboard.press('End');
+      for (let step = 0; step < 200; step++) {
+        if ((await slider.getAttribute('aria-valuetext'))?.startsWith('2,500 ms')) break;
+        await page.keyboard.press('ArrowLeft');
+      }
+      await slider.blur();
+      await settle(page);
+      const file = join(outDir, `compare${device.name}-${theme}.png`);
+      await page.screenshot({ path: file, fullPage: device.isMobile ?? false });
+      files.push(file);
+      await context.close();
+    }
+  }
+  return files;
+}
+
 /** Starts an in-memory relay that accepts the preview origin. */
 async function startRelay() {
   const relay = run('pnpm', ['--filter', '@mergeline/relay', 'exec', 'tsx', 'src/index.ts'], {
@@ -407,6 +451,7 @@ async function main() {
     }
     if (wanted('lab')) for (const file of await captureLab(browser)) console.log(file);
     if (wanted('timeline')) for (const file of await captureTimeline(browser)) console.log(file);
+    if (wanted('compare')) for (const file of await captureCompare(browser)) console.log(file);
   } finally {
     await browser.close();
     stop(server);
