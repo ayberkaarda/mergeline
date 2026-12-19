@@ -1,10 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { deficits, deleteRanges, gapSize, unionVector, vectorDelta } from './clocks';
+import {
+  deficits,
+  deleteDelta,
+  deleteRanges,
+  gapSize,
+  rangesCover,
+  unionVector,
+  vectorDelta,
+} from './clocks';
 import { decisiveTie, findTies } from './decisive';
-import { idText, printable, rangeText } from './ids';
-import { walkItems } from './items';
-import { decodeOps, extendRun, OpLog, type OpRecord, storedText } from './oplog';
+import { clip, head, idText, printable, rangeText } from './ids';
+import { countTextItems, indexItems, itemAt, walkItems } from './items';
+import {
+  type DecodedOp,
+  decodeOps,
+  extendRun,
+  OP_PREVIEW_CHARS,
+  OpLog,
+  type OpRecord,
+  storedText,
+  transactionOps,
+} from './oplog';
 import { RingBuffer } from './ring';
 
 /** The editor's content: an XML fragment of blocks, each holding one text node. */
@@ -102,6 +119,9 @@ function sameSentence() {
 
 const paragraph = (doc: Y.Doc) => plain(textNodes(doc)[0] as Y.XmlText);
 
+/** The text items the Items tab shows, in document order. */
+const shown = (doc: Y.Doc) => walkItems(root(doc)).blocks.flatMap((each) => each.items);
+
 describe('item walker', () => {
   it('lists the items of each text node in document order, tombstones included', () => {
     const { a, b } = sameSentence();
@@ -163,6 +183,21 @@ describe('item walker', () => {
       ['bulletList>listItem>paragraph', true],
     ]);
     expect(walk.blocks[1]?.items[0]?.content).toBe('second');
+  });
+
+  it('counts the text items without building the list', () => {
+    const { a } = sameSentence();
+    writeBlocks(a, [{ kind: 'bullets', items: ['one', 'two'] }]);
+    expect(countTextItems(root(a))).toBe(shown(a).length);
+  });
+
+  it('finds the item that holds a unit through the index', () => {
+    const { a } = sameSentence();
+    const items = walkItems(root(a)).items;
+    const index = indexItems(items);
+    expect(itemAt(index, { client: B, clock: 3 })?.content).toBe('tested ');
+    expect(itemAt(index, { client: B, clock: 7 })).toBeUndefined();
+    expect(itemAt(index, { client: 999, clock: 0 })).toBeUndefined();
   });
 });
 
@@ -249,6 +284,32 @@ describe('decisive item', () => {
     expect(findTies(walkItems(root(a)).items)).toEqual([]);
   });
 
+  it('names only the first units as competing when a run grew after the other side arrived', () => {
+    const { a, b } = sameSentence();
+    // B has seen "signed " now and types on right after its own run, in front of "release".
+    const spot = locate(b, 'release', 'start');
+    for (const [offset, char] of [...'now '].entries()) spot.text.insert(spot.index + offset, char);
+    sync(a, b);
+    expect(paragraph(a)).toBe('Ship the signed tested now release Friday.');
+    const tie = decisiveTie(findTies(shown(a)));
+    // Yjs merged the new units into B's run: only its first unit has the competing origins.
+    expect(tie?.right).toMatchObject({ client: B, clock: 0, length: 11, content: 'tested now ' });
+    expect(tie?.left).toMatchObject({ client: A, content: 'signed ' });
+  });
+
+  it('looks for ties only among the items it is given', () => {
+    const a = replica(A);
+    const b = replica(B);
+    writeBlocks(a, [{ kind: 'paragraph', text: 'first' }]);
+    sync(a, b);
+    // Both add a paragraph at the end without seeing each other: the elements compete.
+    root(a).insert(1, [block('paragraph', 'from a')]);
+    root(b).insert(1, [block('paragraph', 'from b')]);
+    sync(a, b);
+    expect(findTies(walkItems(root(a)).items)).toHaveLength(1);
+    expect(findTies(shown(a))).toEqual([]);
+  });
+
   it('prefers a visible tie over one between tombstones', () => {
     const { a } = sameSentence();
     const ties = findTies(walkItems(root(a)).items);
@@ -301,6 +362,62 @@ describe('op log', () => {
     expect(storedText(a, 999, 0, 1)).toBeNull();
   });
 
+  it('slices stored text by clock before escaping it', () => {
+    const doc = replica(A);
+    const text = doc.getText('t');
+    text.insert(0, 'a\tb\nc');
+    expect(storedText(doc, A, 0, 3)).toBe('a\\tb');
+    expect(storedText(doc, A, 1, 3)).toBe('\\tb\\n');
+    expect(storedText(doc, A, 4, 1)).toBe('c');
+  });
+
+  it('lists only what a transaction changed, not a replayed delete set', () => {
+    const relay = new Y.Doc();
+    const a = replica(A);
+    const b = replica(B);
+    a.getText('t').insert(0, 'abcdef');
+    sync(a, b);
+    Y.applyUpdate(relay, Y.encodeStateAsUpdate(a));
+    // B deletes "b" and the relay gets it; A receives it, then deletes "e" while offline.
+    const before = Y.encodeStateVector(relay);
+    b.getText('t').delete(1, 1);
+    Y.applyUpdate(relay, Y.encodeStateAsUpdate(b, before));
+    sync(a, b);
+    a.getText('t').delete(3, 1);
+    // A reconnects and sends everything the relay might lack: its whole delete set.
+    const replay = Y.encodeStateAsUpdate(a, Y.encodeStateVector(relay));
+    expect(decodeOps(replay).filter((op) => op.kind === 'del')).toHaveLength(2);
+    const ops: DecodedOp[] = [];
+    const collect = (transaction: Y.Transaction) => ops.push(...transactionOps(transaction));
+    relay.on('afterTransaction', collect);
+    Y.applyUpdate(relay, replay);
+    relay.off('afterTransaction', collect);
+    // Only "e" is new to the relay, and its text is read before the relay collects it.
+    expect(ops).toEqual([
+      expect.objectContaining({ kind: 'del', clock: 4, length: 1, content: 'e' }),
+    ]);
+  });
+
+  it('lists the structs a transaction added with their origins', () => {
+    const doc = replica(A);
+    doc.getText('t').insert(0, 'xy');
+    const ops: DecodedOp[] = [];
+    const collect = (transaction: Y.Transaction) => ops.push(...transactionOps(transaction));
+    doc.on('afterTransaction', collect);
+    doc.getText('t').insert(1, 'ab');
+    doc.off('afterTransaction', collect);
+    expect(ops).toEqual([
+      expect.objectContaining({
+        kind: 'ins',
+        clock: 2,
+        length: 2,
+        content: 'ab',
+        origin: { client: A, clock: 0 },
+        rightOrigin: { client: A, clock: 1 },
+      }),
+    ]);
+  });
+
   it('folds a run of typing into one row and keeps the numbering', () => {
     const doc = replica(A);
     writeBlocks(doc, [{ kind: 'paragraph', text: 'xy' }]);
@@ -338,6 +455,30 @@ describe('op log', () => {
     expect(extendRun(first, { ...next, client: B })).toBeUndefined();
     expect(extendRun(first, { ...next, at: first.at + 5000 })).toBeUndefined();
     expect(extendRun(first, { ...next, origin: { client: A, clock: 3 } })).toBeUndefined();
+  });
+
+  it('keeps the full clock range of a long run but only the start of its text', () => {
+    const doc = replica(A);
+    const text = doc.getText('t');
+    const log = new OpLog(500);
+    doc.on('update', (update: Uint8Array) => {
+      for (const op of decodeOps(update, doc)) log.add({ ...base, ...op });
+    });
+    const typed = 'x'.repeat(OP_PREVIEW_CHARS - 1) + '😀' + 'tail';
+    let at = 0;
+    for (const char of typed) {
+      text.insert(at, char);
+      at += char.length;
+    }
+    const [row] = log.rows();
+    expect(log.rows()).toHaveLength(1);
+    expect(row?.length).toBe(typed.length);
+    // The emoji would end past the cap: the preview stops before it rather than split it.
+    expect(row?.content).toBe('x'.repeat(OP_PREVIEW_CHARS - 1));
+    expect(row?.clipped).toBe(true);
+    text.insert(typed.length, 'z');
+    expect(log.rows()[0]?.content).toBe('x'.repeat(OP_PREVIEW_CHARS - 1));
+    expect(log.rows()[0]?.length).toBe(typed.length + 1);
   });
 
   it('stays bounded on a long run', () => {
@@ -385,6 +526,45 @@ describe('clocks', () => {
     expect([...deficits(vectors[1]!, union)]).toEqual([[A, 7]]);
   });
 
+  it('tells delete sets apart when the state vectors are equal', () => {
+    const a = replica(A);
+    const b = replica(B);
+    a.getText('t').insert(0, 'abcdef');
+    sync(a, b);
+    // An offline deletion moves no clock.
+    a.getText('t').delete(1, 2);
+    b.getText('t').delete(2, 2);
+    expect(
+      vectorDelta(
+        new Map(Y.decodeStateVector(Y.encodeStateVector(a))),
+        new Map(Y.decodeStateVector(Y.encodeStateVector(b))),
+      ),
+    ).toEqual({ lacks: [], extra: [] });
+    const delta = deleteDelta(deleteRanges(a), deleteRanges(b));
+    expect(delta.lacks).toEqual([{ client: A, from: 1, to: 2 }]);
+    expect(delta.extra).toEqual([{ client: A, from: 3, to: 4 }]);
+    sync(a, b);
+    expect(deleteDelta(deleteRanges(a), deleteRanges(b))).toEqual({ lacks: [], extra: [] });
+  });
+
+  it('checks whether merged delete ranges cover a run', () => {
+    const ranges = new Map([
+      [
+        A,
+        [
+          { clock: 2, len: 3 },
+          { clock: 9, len: 1 },
+        ],
+      ],
+    ]);
+    expect(rangesCover(ranges, A, 2, 3)).toBe(true);
+    expect(rangesCover(ranges, A, 3, 1)).toBe(true);
+    expect(rangesCover(ranges, A, 4, 2)).toBe(false);
+    expect(rangesCover(ranges, A, 9, 1)).toBe(true);
+    expect(rangesCover(ranges, A, 0, 1)).toBe(false);
+    expect(rangesCover(ranges, B, 2, 1)).toBe(false);
+  });
+
   it('lists merged delete ranges per client', () => {
     const { a } = sameSentence();
     const ranges = deleteRanges(a);
@@ -400,5 +580,14 @@ describe('ids', () => {
     expect(rangeText(A, 27, 7, label)).toBe('A:27–33');
     expect(rangeText(B, 4, 1, label)).toBe('B:4');
     expect(printable('a\nb\u0001')).toBe('a\\nb\\u0001');
+  });
+
+  it('clips at code point boundaries', () => {
+    expect(clip('ab😀cd', 4)).toBe('ab…');
+    expect(clip('abc😀', 5)).toBe('abc😀');
+    expect(clip('abc😀', 4)).toBe('abc…');
+    expect(clip('abcdef', 4)).toBe('abc…');
+    expect(head('a😀', 2)).toBe('a');
+    expect(head('a😀', 3)).toBe('a😀');
   });
 });
