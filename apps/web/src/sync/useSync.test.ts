@@ -9,21 +9,23 @@ import {
   SimulatedLink,
   webSocketTransport,
 } from '@mergeline/sync';
+import type * as SyncModule from '@mergeline/sync';
 import { MemoryUpdateLog, RoomHost } from '@mergeline/sync/server';
 import { renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { beginRotation, createKey, getKey, MAX_PENDING_KEYS } from '../e2e/keyStore';
 import { capturedKeyStored, watchLocationForKeys } from '../e2e/link';
+import type * as RelayModule from './relay';
 import { useSync } from './useSync';
 
 vi.mock('@mergeline/sync', async (original) => ({
-  ...(await original<typeof import('@mergeline/sync')>()),
+  ...(await original<typeof SyncModule>()),
   webSocketTransport: vi.fn(),
 }));
 
 vi.mock('./relay', async (original) => ({
-  ...(await original<typeof import('./relay')>()),
+  ...(await original<typeof RelayModule>()),
   fetchRoomToken: () => Promise.resolve(''),
 }));
 
