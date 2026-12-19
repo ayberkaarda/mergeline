@@ -5,11 +5,21 @@ import { StatusPill } from './StatusPill';
 
 export type OpKind = 'ins' | 'del' | 'net';
 /**
- * `queued`: made here, not yet on the relay · `acked`: made here and stored by the relay ·
- * `applied`: received and integrated · `stored`: committed by the relay · `local`: an event on
- * this client (cable) · `done`: finished.
+ * `queued`: made here, not yet in the relay's state · `onRelay`: made here and present in the
+ * relay's state (not necessarily acknowledged to this client yet) · `applied`: received and
+ * integrated · `stored`: committed by the relay · `local`: an event on this client (cable) ·
+ * `done`: finished.
  */
-export type OpState = 'acked' | 'applied' | 'done' | 'local' | 'queued' | 'stored';
+export type OpState = 'applied' | 'done' | 'local' | 'onRelay' | 'queued' | 'stored';
+
+const STATE_TEXT: Record<OpState, string> = {
+  applied: 'applied',
+  done: 'done',
+  local: 'local',
+  onRelay: 'on relay',
+  queued: 'queued',
+  stored: 'stored',
+};
 
 export interface OpLogEntry {
   /** Sequence number in the log. */
@@ -149,7 +159,7 @@ export const OpLogRow = memo(function OpLogRow({
             {entry.stateText ?? 'queued'}
           </StatusPill>
         ) : (
-          <span className="ml-quiet">{entry.stateText ?? entry.state}</span>
+          <span className="ml-quiet">{entry.stateText ?? STATE_TEXT[entry.state]}</span>
         )}
       </td>
     </tr>
