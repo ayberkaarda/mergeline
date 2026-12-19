@@ -134,30 +134,44 @@ The lab's Inspector shows one party's state at a time: a client or the relay.
 The timeline replays one recorded lab run (`apps/web/src/timeline`).
 
 - **Source.** `HistoryRecorder` sits next to the inspector's recorder in the lab session. It
-  keeps every local update of every client whole, as Yjs emitted it, with its time and author;
-  cable cuts and plugs; and when the relay mirror first held all of an update (its state vector
-  covers the insertions, its delete set the deletions). The starting content is kept once as the
+  keeps every local update of every client whole, as Yjs emitted it, in the order they were made,
+  with its time (never going back) and author; cable cuts and plugs per client id, each with its
+  place among the updates; and when a client leaves. The starting content is kept once as the
   base. This is the only history that has times and authors: the editor's IndexedDB store merges
-  updates and the relay's log has no client times, so neither can be replayed this way. "Open in
-  timeline" hands a copy to the page (in memory, and in session storage so a reload keeps it).
-- **Operations.** Updates of one client join into one operation while they carry on the same run
-  (typing on, erasing on) within 800 ms and without a cable change, and only while everything
-  they build on (origins, parents, deleted units) is the run's own or older than the run.
-  Operations are ordered by start, so each comes after every operation it depends on and any
-  prefix of them is a state Yjs can show without pending structs.
-- **Replay.** Position `p` is the base plus the first `p` operations, applied to a fresh document
-  with garbage collection off. A snapshot is kept every 64 operations; reaching a position
-  applies one snapshot and at most 63 operations, and moving forward from the shown position
-  applies only the operations in between. The view walks the replayed items: each unit carries
-  its author, whether it is part of the base, whether it was deleted by then and by which
-  operation (from the recorded delete sets), and whether the operation at the playhead made it.
-- **Derived marks.** Offline spans pair each cut with the next plug. A sync line is where
-  operations made offline reached the relay, grouped within 400 ms. The run ends at its last
-  event, not when it was handed over.
+  updates and the relay's log has no client times, so neither can be replayed this way.
+- **Delivery.** An update has reached the relay once its insertions are in the relay's state
+  (only their author can produce them) and its deletions were carried by a message from that
+  client's connection, or the relay acknowledged everything the client sent. The relay's state
+  alone is not enough for deletions: another client may have deleted the same unit already, and
+  a resend of it is acknowledged but never committed again.
+- **Handover.** "Open in timeline" hands a copy to the page, in memory and in session storage as
+  a versioned format (`mergeline-timeline`, version 1). Reading it back checks every field, base64
+  and update decoding, client ownership, time order and size limits; anything else is dropped. A
+  recording that does not fit removes the stored one and is marked as kept in memory only.
+- **Replay.** Position `p` is the base plus the first `p` recorded updates, applied in recording
+  order to a document with garbage collection off. Every update was made on a client that had
+  everything it builds on, so every prefix integrates without pending structs; the replayer
+  checks this once and refuses a recording that does not. A time maps to the updates made by
+  then. Checkpoints every 64 updates are kept least recently used first within 24 MiB; a dropped
+  one is rebuilt from an earlier one when needed. Moving forward from the shown position applies
+  only the updates in between.
+- **Operations.** For navigation and the side card, updates of one client join into one
+  operation while they carry on the same run (typing on, erasing on) within 800 ms and without a
+  cable change, and only while what they build on is the run's own or older than the run
+  (checked per range of units). Operations are ordered by their first update; stepping by
+  operation stops where one is complete.
+- **Attribution.** While applying, the replayer reads each transaction's effective delete set:
+  units the update named are deleted by its author; the rest went with a deleted block (inside a
+  block it deleted without having seen them, or inserted into a block deleted before) and are
+  credited to the nearest deleted block's deleter. Formatting runs for bold and italic are read
+  from the text's format items; other marks are left out.
+- **Derived marks.** Offline spans pair each cut with the next plug of the same client and end
+  when the client leaves. A sync line is where operations made offline reached the relay,
+  grouped within 400 ms. The run ends at its last event, not when it was handed over.
 - **Cost.** On a 5,000-update history (three clients typing, erasing and syncing), building the
-  operations and snapshots takes about 0.2 s and a random scrub step, replay plus view tree, has
-  a median of about 1 ms. The lanes draw their ticks twice, faint and full, and clip the full
-  layer at the playhead, so moving the playhead restyles one element per lane.
+  operations, checkpoints and summaries takes about 0.1 s and a random scrub step, replay plus
+  view tree, has a median of about 1 ms. The lanes draw their ticks twice, faint and full, and
+  clip the full layer at the playhead, so moving the playhead restyles one element per lane.
 
 ## Client documents and persistence
 
