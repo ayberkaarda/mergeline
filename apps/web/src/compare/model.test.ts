@@ -86,7 +86,9 @@ describe('steps', () => {
       code: 'ins(10,"very ")',
       flag: { tone: 'wait', word: 'kept locally' },
     });
-    expect(crdtSteps.find((s) => s.lead === "Relay stores B's update")?.code).toBe('store 28 B');
+    expect(crdtSteps.find((s) => s.lead === "Relay stores B's update")?.code).toBe(
+      'store Yjs update, 28 B',
+    );
     expect(crdtSteps.some((s) => s.lead === 'A connects' && s.text === 'to the relay.')).toBe(true);
   });
 

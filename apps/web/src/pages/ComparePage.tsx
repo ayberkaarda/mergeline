@@ -342,6 +342,8 @@ function StepItem({ step }: { readonly step: Step }) {
         )}
         {step.messages.length > 0 && (
           <span className="cmp-step__msgs">
+            {/* Frame sizes on the wire, headers included; not the size of the change inside. */}
+            <span className="cmp-step__msgs-lead">Frames: </span>
             {step.messages.map((m, i) => (
               <span key={i} className={cx(m.lost && 'cmp-step__lost')}>
                 {i > 0 && ' · '}

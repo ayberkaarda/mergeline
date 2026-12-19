@@ -234,11 +234,12 @@ function describe(
     case 'receive': {
       if (engine === 'crdt') {
         const relay = event.actor === SERVER;
+        // The size of the Yjs update itself; the frame that carried it is larger (see `messages`).
         return {
           ...base,
           lead: relay ? `${name} stores ${peer}'s update` : `${name} merges an update`,
           text: relay ? '' : `from ${peer}.`,
-          code: `${relay ? 'store' : 'merge'} ${event.bytes ?? 0} B`,
+          code: `${relay ? 'store' : 'merge'} Yjs update, ${event.bytes ?? 0} B`,
         };
       }
       if (!event.op) {
@@ -475,7 +476,7 @@ export function compareRows(comparison: Comparison): Row[] {
     {
       key: 'messages',
       label: 'Messages',
-      hint: 'Frames put on the wire',
+      hint: 'Frames transmitted; lost and unsent ones are not counted',
       ...both((run) => {
         const missed = run.messages.attempted - run.messages.count;
         return count(
@@ -486,8 +487,8 @@ export function compareRows(comparison: Comparison): Row[] {
     },
     {
       key: 'bytes',
-      label: 'Bytes',
-      hint: 'Encoded size of those frames',
+      label: 'Wire bytes',
+      hint: 'Encoded size of those frames, headers included',
       ...both((run) => count(run.messages.bytes)),
     },
     {

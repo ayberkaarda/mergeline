@@ -172,6 +172,11 @@
   overflow-wrap: anywhere;
 }
 
+.cmp-step__msgs-lead {
+  font-family: var(--font-sans);
+  color: var(--ink-3);
+}
+
 .cmp-step__lost {
   color: var(--fail);
 }
