@@ -352,8 +352,8 @@ can restart it.
   document also deletes its key from this browser.
 - **Sync is automatic**: every document opened in the editor connects to the relay when the
   browser is online. Room tokens come from the demo issuer, so anyone who can reach a demo relay
-  and knows a document id can open a plain document, and can fetch the ciphertext of an encrypted
-  one (but not read it, nor write to it without the key).
+  and knows a document id can open a plain document. An encrypted one is served, even as ciphertext,
+  only to clients that prove they hold its key.
 - **Deletion is local**: deleting a document removes its content, its list entry and its unsent
   sync queue from this device. The relay keeps its copy; opening the same link again downloads
   the document. Deleting on the relay is not part of the protocol yet.
