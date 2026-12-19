@@ -20,10 +20,11 @@
 
 ## Modules
 
-| Module | Scope                                                | State |
-| ------ | ---------------------------------------------------- | ----- |
-| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done  |
-| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done  |
+| Module | Scope                                                | State     |
+| ------ | ---------------------------------------------------- | --------- |
+| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done      |
+| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done      |
+| M2     | Timeline scrubber                                    | In review |
 
 ## P1 — Local-only editor
 
@@ -156,3 +157,33 @@
   [observability.md](observability.md).
 - Published numbers in [benchmarks.md](benchmarks.md#sync-protocol): sync payload versus full
   state, time to converge after reconnect, fuzz statistics.
+
+## M2 — Timeline scrubber
+
+- The lab records every client's own updates whole, in the order they were made, with time and
+  author, cable cuts per client id, clients leaving, and when each update reached the relay from
+  that client; "Open in timeline" hands the recording to `/timeline`. The handed-over copy is a
+  versioned, validated format in session storage; a recording too large for it is kept in memory
+  only (the page says so) and the stale stored one is removed.
+- The replay applies the recorded updates one by one at their own times, so no position has
+  pending structs; runs of typing or erasing are grouped into operations only for stepping and
+  the side card. Checkpoints every 64 updates sit in a byte budget and are rebuilt when dropped.
+  Text is underlined in its author's colour with bold and italic kept, deleted text is struck
+  through with its deleter (units that went with a deleted block are credited to whoever deleted
+  the block), and the operation at the playhead is flagged and named in a side card with its id
+  range, content, origins, how much of it is replayed and when it reached the relay.
+- Scrubber: one lane per client with a tick per operation, hatched offline spans, dashed sync
+  lines, lime playhead, later ticks at 35 % opacity; play and pause at 1×, 4× or 16×, step by
+  operation or by sync; the lanes are a `slider` over the recording's time (arrow keys, Page
+  Up/Down, Home, End, Space) and take pointer scrubbing. Playback is disabled for an empty
+  recording. A point can be saved as a new document; a failed save leaves no document behind.
+- Tests: every position of four lab scenarios and a fuzzed lossy run equal to the states a union
+  of the clients' documents went through live (witnessed apart from the recorder), with recorded
+  times matching and no pending structs, under a small checkpoint budget; same for a 400-update
+  random history; keystroke-by-keystroke replay of a typing run; updates of one millisecond in
+  recording order; delivery of an offline deletion someone else already made; offline spans per
+  client closed when the client leaves; grouping; cascaded deletions both ways; bold and italic;
+  stored-format validation and quota handling; a 200,000-update history and a 200,000-unit
+  deletion; a 5,000-update performance check. Playwright: keyboard and pointer scrubbing, hiding
+  deleted text, saving a point, play and pause, stepping to one sync and through two syncs at
+  their times, the empty state.

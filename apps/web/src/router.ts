@@ -4,6 +4,7 @@ export type Route =
   | { readonly name: 'documents' }
   | { readonly name: 'editor'; readonly id: string }
   | { readonly name: 'lab' }
+  | { readonly name: 'timeline' }
   | { readonly name: 'not-found'; readonly path: string };
 
 const NAVIGATE_EVENT = 'mergeline:navigate';
@@ -13,6 +14,7 @@ const DOCUMENT_PATH = /^\/d\/([A-Za-z0-9-]{1,64})\/?$/;
 export function parseRoute(pathname: string): Route {
   if (pathname === '/' || pathname === '') return { name: 'documents' };
   if (pathname === '/lab' || pathname === '/lab/') return { name: 'lab' };
+  if (pathname === '/timeline' || pathname === '/timeline/') return { name: 'timeline' };
   const match = DOCUMENT_PATH.exec(pathname);
   if (match?.[1]) return { name: 'editor', id: match[1] };
   return { name: 'not-found', path: pathname };
@@ -27,6 +29,8 @@ export function routePath(route: Route): string {
       return `/d/${encodeURIComponent(route.id)}`;
     case 'lab':
       return '/lab';
+    case 'timeline':
+      return '/timeline';
     case 'not-found':
       return route.path;
   }

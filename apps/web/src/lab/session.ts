@@ -21,6 +21,7 @@ import {
 } from './content';
 import { canonicalState, stateHash, verdict, type Verdict } from './convergence';
 import { InspectorRecorder } from './inspector/recorder';
+import { HistoryRecorder } from '../timeline/history';
 import { prng } from './random';
 import {
   DEFAULT_NETWORK,
@@ -196,6 +197,8 @@ export interface LabSessionOptions {
 export class LabSession {
   /** What the inspector reads: per-party operation logs and the relay's committed state. */
   readonly inspector = new InspectorRecorder();
+  /** What the timeline replays: every client's own updates, with time, cable cuts and delivery. */
+  readonly history = new HistoryRecorder();
   readonly #random: () => number;
   readonly #notifyDelayMs: number;
   readonly #listeners = new Set<() => void>();
@@ -307,6 +310,19 @@ export class LabSession {
       void this.#log.appendUpdate(this.room, seed);
       this.#baseline = Y.decodeStateVector(Y.encodeStateVector(author.doc));
     }
+    this.history.reset({
+      title: scenario.label,
+      room: scenario.room,
+      base: seed,
+      relay: {
+        doc: this.inspector.relayDoc,
+        // The inspector names relay connections after the client's letter.
+        subscribe: (listener) =>
+          this.inspector.onRelayCommit((update, peerId) =>
+            listener(update, this.#clientOfPeer(peerId)),
+          ),
+      },
+    });
     for (const { slot, doc } of docs) {
       this.#replicas.push(
         this.#createReplica(
@@ -439,6 +455,7 @@ export class LabSession {
     if (this.#destroyed) return;
     this.stop();
     this.#destroyed = true;
+    this.history.dispose();
     clearTimeout(this.#notifyTimer);
     this.#listeners.clear();
   }
@@ -461,10 +478,19 @@ export class LabSession {
     const changed = replica.link.conditions.online !== online;
     replica.link.setOnline(online);
     if (!changed) return;
+    this.history.cable(replica.slot, online);
     this.inspector.network(
       replica.slot,
       online ? `cable plugged on ${replica.letter}` : `cable cut on ${replica.letter}`,
     );
+  }
+
+  /** Client id behind a relay connection (`client-A`, …), while that client is in the lab. */
+  #clientOfPeer(peerId: string | undefined): number | undefined {
+    const letter = peerId ? /^client-(\w+)$/.exec(peerId)?.[1] : undefined;
+    return letter
+      ? this.#replicas.find((replica) => replica.letter === letter)?.clientId
+      : undefined;
   }
 
   #find(slot: Slot): ReplicaEntry | undefined {
@@ -502,6 +528,17 @@ export class LabSession {
       slot,
     });
     this.inspector.attach(slot, letter, doc, provider, seed);
+    this.history.attach({ slot, letter, name: `Client ${letter}` }, doc, provider, {
+      settled: () => provider.synced && provider.pendingUpdates === 0,
+      watch: (listener) => {
+        provider.on('pending', listener);
+        provider.on('status', listener);
+        return () => {
+          provider.off('pending', listener);
+          provider.off('status', listener);
+        };
+      },
+    });
     const onChange = () => this.#changed();
     provider.on('status', onChange);
     provider.on('pending', onChange);
@@ -526,6 +563,7 @@ export class LabSession {
   #dispose(replica: ReplicaEntry): void {
     replica.stopListening();
     this.inspector.detach(replica.slot);
+    this.history.detach(replica.slot);
     this.#opened.delete(`${replica.slot}:Hello`);
     this.#opened.delete(`${replica.slot}:Diff`);
     this.#packets = this.#packets.filter((packet) => packet.slot !== replica.slot);
