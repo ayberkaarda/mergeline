@@ -1,7 +1,11 @@
-/** Minimal binary helpers: unsigned LEB128 varints and length-prefixed UTF-8 strings. */
-
-const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
+/**
+ * Minimal binary helpers: unsigned LEB128 varints, length-prefixed bytes and strings.
+ *
+ * Strings are written as their UTF-16 code units, each as a varint (one byte for ASCII). Unlike
+ * UTF-8 this is lossless for every JavaScript string: a byte-order mark survives, and so does a
+ * lone surrogate left by an edit that split a character pair. OT positions count code units, so
+ * the wire format must never change how many there are.
+ */
 
 export class CodecError extends Error {
   override readonly name = 'CodecError';
@@ -21,7 +25,9 @@ export class Writer {
   }
 
   string(s: string): this {
-    return this.bytes(encoder.encode(s));
+    this.uint(s.length);
+    for (let i = 0; i < s.length; i++) this.uint(s.charCodeAt(i));
+    return this;
   }
 
   /** Length-prefixed raw bytes. */
@@ -67,7 +73,20 @@ export class Reader {
   }
 
   string(): string {
-    return decoder.decode(this.bytes());
+    const length = this.uint();
+    if (this.#pos + length > this.data.length) throw new CodecError('truncated string');
+    const units = new Uint16Array(length);
+    for (let i = 0; i < length; i++) {
+      const unit = this.uint();
+      if (unit > 0xffff) throw new CodecError('invalid UTF-16 code unit');
+      units[i] = unit;
+    }
+    // Chunked to stay below argument-count limits for long strings.
+    let out = '';
+    for (let i = 0; i < length; i += 4096) {
+      out += String.fromCharCode(...units.subarray(i, i + 4096));
+    }
+    return out;
   }
 
   end(): void {
