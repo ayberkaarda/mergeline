@@ -1,0 +1,263 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  encodeMessage,
+  MessageType,
+  SimulatedLink,
+  SyncProvider,
+  webSocketTransport,
+  type TransportFactory,
+} from '@mergeline/sync';
+import { MemoryUpdateLog, RoomHost } from '@mergeline/sync/server';
+import * as Y from 'yjs';
+import { issueRoomToken } from '../src/auth.js';
+import { createRelayServer } from '../src/server.js';
+import { SqliteStorage } from '../src/storage/index.js';
+
+/**
+ * Sync benchmarks for docs/benchmarks.md:
+ *
+ * 1. Payload: bytes on the wire for typical edits (as the Update frame the provider sends) versus
+ *    sending the whole document state, on documents of three sizes built by simulated typing.
+ * 2. Reconnect: a client edits offline while another keeps editing; it reconnects and the time
+ *    until both hold the same document is measured, plus the bytes the handshake moved. Over a
+ *    real WebSocket to the relay with SQLite on disk, and over the in-memory link with a 20 ms
+ *    one-way delay.
+ *
+ * Usage: pnpm --filter @mergeline/relay bench [iterations]
+ */
+
+const ITERATIONS = Number(process.argv[2] ?? 200);
+const SECRET = 'benchmark-secret-'.padEnd(48, 'x');
+const FIELD = 'content';
+const SENTENCE = 'Local-first software keeps your data on your own device and syncs it later. ';
+
+function prng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+/** Last text node of the editor fragment, creating a paragraph when needed. */
+function lastText(doc: Y.Doc): Y.XmlText {
+  const fragment = doc.getXmlFragment(FIELD);
+  let paragraph = fragment.get(fragment.length - 1);
+  if (!(paragraph instanceof Y.XmlElement)) {
+    paragraph = new Y.XmlElement('paragraph');
+    (paragraph as Y.XmlElement).insert(0, [new Y.XmlText()]);
+    fragment.insert(fragment.length, [paragraph as Y.XmlElement]);
+  }
+  return (paragraph as Y.XmlElement).get(0) as Y.XmlText;
+}
+
+/** Types `chars` characters one keystroke per transaction, with typos and new paragraphs. */
+function type(doc: Y.Doc, chars: number, random: () => number): void {
+  let typed = 0;
+  while (typed < chars) {
+    const text = lastText(doc);
+    if (random() < 0.04 && text.length > 0) {
+      text.delete(text.length - 1, 1);
+      continue;
+    }
+    if (text.length > 400 && random() < 0.01) {
+      const paragraph = new Y.XmlElement('paragraph');
+      paragraph.insert(0, [new Y.XmlText()]);
+      const fragment = doc.getXmlFragment(FIELD);
+      fragment.insert(fragment.length, [paragraph]);
+      continue;
+    }
+    text.insert(text.length, SENTENCE[typed % SENTENCE.length]!);
+    typed++;
+  }
+}
+
+const frame = (update: Uint8Array) => encodeMessage({ type: MessageType.Update, ref: 1, update });
+
+function payloadBench(): string[] {
+  const rows: string[] = [];
+  for (const size of [1_000, 10_000, 100_000]) {
+    const doc = new Y.Doc();
+    type(doc, size, prng(size));
+    const full = frame(Y.encodeStateAsUpdate(doc)).length;
+    const edits: Array<[string, () => void]> = [
+      ['one keystroke', () => lastText(doc).insert(lastText(doc).length, 'x')],
+      ['a word, 6 keystrokes', () => type(doc, 6, prng(1))],
+      ['paste 1 KiB', () => lastText(doc).insert(0, 'pasted text '.repeat(86).slice(0, 1024))],
+      [
+        'delete 200 chars',
+        () => {
+          const text = lastText(doc);
+          text.delete(0, Math.min(200, text.length));
+        },
+      ],
+      ['bold a word', () => lastText(doc).format(0, 5, { bold: true })],
+    ];
+    for (const [name, edit] of edits) {
+      let bytes = 0;
+      const onUpdate = (update: Uint8Array) => (bytes += frame(update).length);
+      doc.on('update', onUpdate);
+      edit();
+      doc.off('update', onUpdate);
+      rows.push(
+        `| ${size.toLocaleString('en')} chars | ${name} | ${bytes} B | ${kib(full)} | ` +
+          `${(full / bytes).toFixed(0)}x |`,
+      );
+    }
+    doc.destroy();
+  }
+  return rows;
+}
+
+const kib = (bytes: number) => `${(bytes / 1024).toFixed(1)} KiB`;
+
+/** Wraps a transport factory to count frame bytes in both directions. */
+function counting(factory: TransportFactory, counter: { up: number; down: number }) {
+  const wrapped: TransportFactory = (handlers) => {
+    const transport = factory({
+      ...handlers,
+      onMessage: (data) => {
+        counter.down += data.length;
+        handlers.onMessage(data);
+      },
+    });
+    return {
+      send: (data) => {
+        counter.up += data.length;
+        transport.send(data);
+      },
+      close: (code, reason) => transport.close(code, reason),
+    };
+  };
+  return wrapped;
+}
+
+const fingerprint = (doc: Y.Doc) => doc.getXmlFragment(FIELD).toString();
+
+async function until(condition: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error('timed out');
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+interface ReconnectResult {
+  times: number[];
+  handshakeBytes: number[];
+  fullStateBytes: number[];
+}
+
+/**
+ * A and B share a document of about 10k characters. A goes offline, both type `offlineChars`
+ * keystrokes, A reconnects; measured from `connect()` until both documents match and A is
+ * synced.
+ */
+async function reconnectBench(
+  makeTransport: (counter: { up: number; down: number }, docId: string) => TransportFactory,
+  docId: string,
+  offlineChars: number,
+  token: string,
+): Promise<ReconnectResult> {
+  const result: ReconnectResult = { times: [], handshakeBytes: [], fullStateBytes: [] };
+  const counter = { up: 0, down: 0 };
+  const a = new Y.Doc();
+  const b = new Y.Doc();
+  const pa = new SyncProvider(a, docId, makeTransport(counter, docId), { connect: false, token });
+  const pb = new SyncProvider(b, docId, makeTransport({ up: 0, down: 0 }, docId), { token });
+  await pb.whenSynced();
+  type(b, 10_000, prng(7));
+  await until(() => pb.synced && pb.pendingUpdates === 0);
+  pa.connect();
+  await until(() => pa.synced && fingerprint(a) === fingerprint(b));
+  const random = prng(11);
+  for (let i = 0; i < ITERATIONS; i++) {
+    pa.disconnect();
+    type(a, offlineChars, random);
+    type(b, offlineChars, random);
+    await until(() => pb.synced && pb.pendingUpdates === 0);
+    counter.up = counter.down = 0;
+    const started = performance.now();
+    pa.connect();
+    await until(
+      () =>
+        pa.synced &&
+        pa.pendingUpdates === 0 &&
+        pb.pendingUpdates === 0 &&
+        fingerprint(a) === fingerprint(b),
+    );
+    result.times.push(performance.now() - started);
+    result.handshakeBytes.push(counter.up + counter.down);
+    result.fullStateBytes.push(2 * frame(Y.encodeStateAsUpdate(a)).length);
+  }
+  await pa.destroyAsync();
+  await pb.destroyAsync();
+  return result;
+}
+
+function quantile(values: number[], q: number): number {
+  const sorted = [...values].sort((x, y) => x - y);
+  return sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)]!;
+}
+
+const median = (values: number[]) => quantile(values, 0.5);
+
+async function main(): Promise<void> {
+  console.log(`Node ${process.version}, ${ITERATIONS} reconnects per row\n`);
+  console.log('| Document | Edit | Sync payload | Full state | Ratio |');
+  console.log('| --- | --- | ---: | ---: | ---: |');
+  for (const row of payloadBench()) console.log(row);
+
+  // Real WebSocket relay with SQLite on disk.
+  const dir = mkdtempSync(join(tmpdir(), 'mergeline-bench-'));
+  const storage = new SqliteStorage(join(dir, 'bench.db'));
+  await storage.migrate();
+  const server = createRelayServer({ storage, tokenSecret: SECRET });
+  const port = await server.listen(0, '127.0.0.1');
+  const ws = (counter: { up: number; down: number }, docId: string) =>
+    counting(webSocketTransport(`ws://127.0.0.1:${port}/rooms/${docId}`), counter);
+
+  // In-memory relay over a link with 20 ms one-way delay (40 ms round trip).
+  const host = new RoomHost({ log: new MemoryUpdateLog() });
+  const delayed = (counter: { up: number; down: number }, docId: string) =>
+    counting(
+      new SimulatedLink({
+        accept: (socket) => host.accept(docId, socket, `p-${Math.random()}`),
+        latencyMs: 20,
+      }).transport,
+      counter,
+    );
+
+  const rows: string[] = [];
+  for (const [name, factory, docId] of [
+    ['WebSocket + SQLite (loopback)', ws, 'ws'],
+    ['in-memory link, 20 ms one way', delayed, 'mem'],
+  ] as const) {
+    for (const chars of [20, 200]) {
+      const id = `${docId}-${chars}`;
+      const run = await reconnectBench(factory, id, chars, issueRoomToken(SECRET, id, 3600).token);
+      rows.push(
+        `| ${name} | ${chars} + ${chars} keystrokes | ${median(run.times).toFixed(1)} ms | ` +
+          `${quantile(run.times, 0.95).toFixed(1)} ms | ${kib(median(run.handshakeBytes))} | ` +
+          `${kib(median(run.fullStateBytes))} |`,
+      );
+    }
+  }
+  console.log(
+    '\n| Transport | Offline edits (A + B) | p50 | p95 | Handshake bytes | Full state both ways |',
+  );
+  console.log('| --- | --- | ---: | ---: | ---: | ---: |');
+  for (const row of rows) console.log(row);
+
+  await server.close();
+  await host.close();
+  await storage.close();
+  rmSync(dir, { recursive: true, force: true });
+}
+
+await main();

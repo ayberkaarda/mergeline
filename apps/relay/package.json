@@ -10,7 +10,8 @@
     "start": "node --conditions=mergeline-dist dist/index.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "loadgen": "tsx src/loadgen.ts"
+    "loadgen": "tsx src/loadgen.ts",
+    "bench": "tsx bench/sync-bench.ts"
   },
   "dependencies": {
     "@mergeline/sync": "workspace:*",

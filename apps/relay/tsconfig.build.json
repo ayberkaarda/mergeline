@@ -2,7 +2,9 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": false,
-    "sourceMap": true
+    "sourceMap": true,
+    "rootDir": "src"
   },
+  "include": ["src"],
   "exclude": ["src/**/*.test.ts"]
 }
