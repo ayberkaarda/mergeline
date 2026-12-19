@@ -125,6 +125,7 @@ const PATHS = {
       <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1 1M11.4 11.4l1 1M3.6 12.4l1-1M11.4 4.6l1-1" />
     </>
   ),
+  play: <path d="M5 3.5v9l7.5-4.5z" />,
   moon: <path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z" />,
 } satisfies Record<string, ReactNode>;
 

@@ -8,6 +8,8 @@ export interface NetworkConditions {
   readonly latencyMs: number;
   /** Simulated packet drop in percent, 0–50. */
   readonly dropPercent: number;
+  /** Extra random delay in milliseconds, 0–500; shown when set. */
+  readonly jitterMs?: number | undefined;
 }
 
 export interface ClientPaneHeaderProps {
@@ -23,6 +25,10 @@ export interface ClientPaneHeaderProps {
   readonly onNetworkChange?: ((network: NetworkConditions) => void) | undefined;
   /** Compact panes (four clients) hide the ranges; pass a control to reveal them instead. */
   readonly compact?: boolean | undefined;
+  /** In a compact pane, shows the ranges after all (the reveal control was used). */
+  readonly networkOpen?: boolean | undefined;
+  /** Id for the ranges row, so a reveal control can point at it with `aria-controls`. */
+  readonly networkId?: string | undefined;
   readonly extra?: ReactNode | undefined;
 }
 
@@ -37,6 +43,8 @@ export function ClientPaneHeader({
   network,
   onNetworkChange,
   compact,
+  networkOpen,
+  networkId,
   extra,
 }: ClientPaneHeaderProps) {
   return (
@@ -51,8 +59,15 @@ export function ClientPaneHeader({
         {extra}
         <CableToggle state={cable} meta={cableMeta} owner={name} onChange={onCableChange} />
       </div>
-      {!compact && network && (
-        <div className="ml-pane__controls">
+      {network && (!compact || networkOpen) && (
+        <div
+          className={
+            network.jitterMs === undefined
+              ? 'ml-pane__controls'
+              : 'ml-pane__controls ml-pane__controls--3'
+          }
+          id={networkId}
+        >
           <Range
             label="Latency"
             value={network.latencyMs}
@@ -63,6 +78,18 @@ export function ClientPaneHeader({
             onChange={(latencyMs) => onNetworkChange?.({ ...network, latencyMs })}
             disabled={!onNetworkChange}
           />
+          {network.jitterMs !== undefined && (
+            <Range
+              label="Jitter"
+              value={network.jitterMs}
+              min={0}
+              max={500}
+              step={10}
+              format={(v) => `${v} ms`}
+              onChange={(jitterMs) => onNetworkChange?.({ ...network, jitterMs })}
+              disabled={!onNetworkChange}
+            />
+          )}
           <Range
             label="Drop"
             value={network.dropPercent}
