@@ -8,9 +8,11 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { Link } from '../components/Link';
 import { SaveIndicator } from '../components/SaveIndicator';
+import { SyncIndicator } from '../components/SyncIndicator';
 import { useDocumentMeta, useOpenDocument, useSaveState } from '../hooks';
 import { registerPendingWork } from '../pendingWork';
 import { describeError, useStore } from '../storeContext';
+import { useSync } from '../sync/useSync';
 
 /** Delay before content edits bump the document's "updated" time in the list. */
 const TOUCH_DELAY_MS = 1000;
@@ -109,6 +111,7 @@ function OpenDocument({
   const opened = useOpenDocument(store, meta.id);
   const doc = opened.status === 'ready' ? opened.value : undefined;
   const contentState = useSaveState(doc);
+  const sync = useSync(doc);
   const [titleDirty, setTitleDirty] = useState(false);
 
   useTouchOnSave(doc, meta.id);
@@ -128,7 +131,10 @@ function OpenDocument({
           ← Documents
         </Link>
         <TitleField meta={meta} onDirtyChange={setTitleDirty} />
-        <SaveIndicator state={saveState} onRetry={doc ? () => doc.retrySave() : undefined} />
+        <div className="editor-page__status">
+          <SaveIndicator state={saveState} onRetry={doc ? () => doc.retrySave() : undefined} />
+          <SyncIndicator status={sync.status} peers={sync.peers} />
+        </div>
       </header>
       {opened.status === 'loading' && <p className="app-status">Opening document…</p>}
       {opened.status === 'error' && (

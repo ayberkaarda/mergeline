@@ -126,3 +126,46 @@
   align-items: center;
   gap: var(--space-3);
 }
+
+.sync-indicator-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+.sync-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--color-text-muted);
+}
+
+.sync-indicator__dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.sync-indicator--synced {
+  color: var(--color-success);
+}
+
+.sync-indicator--syncing,
+.sync-indicator--online,
+.sync-indicator--connecting {
+  color: var(--color-warning);
+}
+
+.presence-count {
+  color: var(--color-text-muted);
+}
+
+.editor-page__status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
