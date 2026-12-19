@@ -1,0 +1,14 @@
+# Allowlist: only the files the images need are sent to the build context.
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!.npmrc
+!tsconfig.base.json
+!apps/
+!packages/
+!deploy/nginx.conf
+**/node_modules
+**/dist
+**/*.test.ts
+**/*.tsbuildinfo
