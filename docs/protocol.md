@@ -92,14 +92,26 @@ sequenceDiagram
 4. Afterwards each local Yjs update is written to the outbound queue first, then sent as an Update.
    It leaves the queue when the relay acknowledges that very update (or the handshake update that
    covered it).
-5. The relay validates each Update by integrating it into an empty document, then, one update per
-   room at a time: if the committed room state already contains it (a resend after a lost Ack),
-   it acknowledges without growing the log; otherwise it appends it to the log, and only after
-   the append succeeded applies it to the room document, broadcasts it and acknowledges it.
+5. The relay handles one update per room at a time. It first integrates the update into a
+   staging copy of the committed room state: if that fails the update is refused and never
+   reaches the log; if it changes nothing (a resend after a lost Ack, or a duplicate of an update
+   still waiting for missing dependencies) it is acknowledged without growing the log. Otherwise
+   the relay appends it to the log, and only after the append succeeded applies it to the room
+   document, broadcasts it and acknowledges it. Updates whose dependencies are missing may hold
+   at most 4 MiB per room; beyond that they are refused with `TooLarge`.
+
+Clients send only Hello, Update and Awareness; a Diff, Ack or Error from a client closes the
+connection before the message is queued. Queued messages count against the per-peer byte limit
+with their real size.
 
 The outbound queue is shared by every tab of a browser profile, so entries are keyed by writer
 (one random id per provider) and id. A provider adopts entries left by other writers when it
 starts, covers them with its handshake update and removes them by key once that is acknowledged.
+When the queue grows past 100 entries it is merged into one row that remembers which updates it
+contains; the row leaves the queue only when the row itself, or every one of those updates, has
+been acknowledged. A failed queue write keeps the edit in memory (it is still sent), sets
+`queueFailed` and is retried; a failed removal is retried with the next one. Version 1 of the
+IndexedDB queue (rows keyed without a writer) is migrated on open, inside the upgrade transaction.
 
 The client reports its state through `status` events: `connecting` → `online` (Hello sent) →
 `syncing` (Diff pending or updates unacknowledged) ⇄ `synced`, and `offline` between attempts.
@@ -135,7 +147,7 @@ decodes the result as a regular frame. Rules enforced on receipt:
 - the reassembled size, and the bytes held by all unfinished transfers of a connection together,
   stay under the limit (32 MiB at the relay, 64 MiB at the client);
 - at most 4 transfers are in progress per connection, and one that sees no slice for 60 s is
-  dropped;
+  dropped by a timer;
 - a reassembled frame is never itself a Chunk.
 
 The relay sends large Diffs frame by frame, waiting while more than 1 MiB is buffered on the
@@ -184,7 +196,21 @@ resident rooms, 10 s Hello deadline, 30 s idle time before an empty room is evic
 only joiner left while it was loading is evicted like any other empty room.
 
 One relay owns a database: on Postgres the relay takes a session advisory lock at startup and a
-second instance refuses to start ([ADR 0003](adr/0003-single-relay-instance.md)).
+second instance refuses to start ([ADR 0003](adr/0003-single-relay-instance.md)). If the
+connection holding the lock fails, the relay refuses further writes and exits so its supervisor
+can restart it.
+
+## Documents in the web app
+
+- **Title**: the title lives in the document's shared `meta` map as well as in the local document
+  list, so a rename syncs like any other edit. A fresh local copy that still says "Untitled"
+  adopts the shared title and never overwrites it.
+- **Sync is automatic**: every document opened in the editor connects to the relay when the
+  browser is online. Room tokens come from the demo issuer, so anyone who can reach a demo relay
+  and knows a document id can open that document. Do not use the demo stack for private data.
+- **Deletion is local**: deleting a document removes its content, its list entry and its unsent
+  sync queue from this device. The relay keeps its copy; opening the same link again downloads
+  the document. Deleting on the relay is not part of the protocol yet.
 
 ## Compaction
 
