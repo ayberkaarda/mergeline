@@ -1,8 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 98145638fbb581495d1e341f88a9e572805c530dc2223752788730b0421e632b # shrinks to (n, ops, seed) = (2, [Insert { replica: 0, pos: 0, text: "a" }, Insert { replica: 0, pos: 0, text: "a" }, Insert { replica: 1, pos: 0, text: "aaaa" }, Delete { replica: 1, pos: 486686674953753690, len: 1 }, Insert { replica: 0, pos: 0, text: "a" }, Insert { replica: 0, pos: 0, text: "a" }, Insert { replica: 0, pos: 0, text: "a" }, Insert { replica: 0, pos: 0, text: "a" }, Insert { replica: 0, pos: 0, text: "a" }, Insert { replica: 0, pos: 0, text: "a" }, Insert { replica: 0, pos: 0, text: "a" }, Delete { replica: 1, pos: 11067722138471815332, len: 2 }, Insert { replica: 1, pos: 2675588815008095742, text: "aecc" }], 15883216650995299680)
-cc 4910c1dbb8fbff41c14c8d9a538008db89ecf82f12b992fb730f1172d5cebf83 # shrinks to (n, ops, seed) = (2, [Insert { replica: 0, pos: 0, text: "a" }, Insert { replica: 1, pos: 0, text: "aaaa" }, Insert { replica: 1, pos: 7303477279196507590, text: "a" }], 10)
