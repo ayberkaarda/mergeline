@@ -1,25 +1,39 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { ClientChip, type ClientSlot } from './ClientChip';
 import { cx } from './cx';
 import { StatusPill } from './StatusPill';
 
 export type OpKind = 'ins' | 'del' | 'net';
-export type OpState = 'acked' | 'done' | 'local' | 'queued';
+/**
+ * `queued`: made here, not yet on the relay · `acked`: made here and stored by the relay ·
+ * `applied`: received and integrated · `stored`: committed by the relay · `local`: an event on
+ * this client (cable) · `done`: finished.
+ */
+export type OpState = 'acked' | 'applied' | 'done' | 'local' | 'queued' | 'stored';
 
 export interface OpLogEntry {
   /** Sequence number in the log. */
   readonly seq: number;
   /** Time relative to the scenario start, already formatted (`+0`, `+4.2s`). */
   readonly time: string;
-  readonly slot: ClientSlot;
+  /** Who performed it; left out when that is not known (shown as a dash). */
+  readonly slot?: ClientSlot | undefined;
+  /** Chip letter when it is not the slot's, e.g. for a client that has left. */
+  readonly letter?: string | undefined;
+  /** Spoken name of the author; defaults to `Client <slot>`. */
+  readonly author?: string | undefined;
   readonly kind: OpKind;
   /** Item id range, e.g. `A:27–33`; for `net` rows the message summary. */
   readonly id: string;
   /** Inserted or deleted text. Spaces render as visible middle dots. */
   readonly content?: string | undefined;
+  /** The content names a node of the document tree (`<paragraph>`), not text. */
+  readonly node?: boolean | undefined;
   /** Left and right origins, e.g. `A:8` and `A:9`. */
   readonly origin?: { readonly left?: string; readonly right?: string } | undefined;
   readonly state: OpState;
+  /** Wording of the state cell when it says more than the state, e.g. `from A`. */
+  readonly stateText?: string | undefined;
 }
 
 /** Shows spaces as `·` so inserted whitespace is visible. */
@@ -57,7 +71,13 @@ export interface OpLogRowProps {
   readonly onSelect?: ((seq: number) => void) | undefined;
 }
 
-export function OpLogRow({ entry, selected, decisive, fresh, onSelect }: OpLogRowProps) {
+export const OpLogRow = memo(function OpLogRow({
+  entry,
+  selected,
+  decisive,
+  fresh,
+  onSelect,
+}: OpLogRowProps) {
   const isNet = entry.kind === 'net';
   return (
     <tr
@@ -80,7 +100,18 @@ export function OpLogRow({ entry, selected, decisive, fresh, onSelect }: OpLogRo
       <td className="ml-num">{entry.seq}</td>
       <td className="ml-faint">{entry.time}</td>
       <td>
-        <ClientChip slot={entry.slot} size="sm" name={`Client ${entry.slot.toUpperCase()}`} />
+        {entry.slot ? (
+          <ClientChip
+            slot={entry.slot}
+            letter={entry.letter}
+            size="sm"
+            name={entry.author ?? `Client ${entry.slot.toUpperCase()}`}
+          />
+        ) : (
+          <span className="ml-faint" title="Not recorded in the update">
+            –
+          </span>
+        )}
       </td>
       <td>
         <OpKindTag kind={entry.kind} />
@@ -93,7 +124,13 @@ export function OpLogRow({ entry, selected, decisive, fresh, onSelect }: OpLogRo
         <>
           <td>{entry.id}</td>
           <td className="ml-content">
-            {entry.content !== undefined ? <>"{visibleSpaces(entry.content)}"</> : '–'}
+            {entry.content === undefined ? (
+              '–'
+            ) : entry.node ? (
+              <span className="ml-muted">{entry.content}</span>
+            ) : (
+              <>"{visibleSpaces(entry.content)}"</>
+            )}
           </td>
           <td className="ml-origin">
             {entry.origin ? (
@@ -109,21 +146,23 @@ export function OpLogRow({ entry, selected, decisive, fresh, onSelect }: OpLogRo
       <td>
         {entry.state === 'queued' ? (
           <StatusPill tone="wait" plain>
-            queued
+            {entry.stateText ?? 'queued'}
           </StatusPill>
         ) : (
-          <span className="ml-quiet">{entry.state}</span>
+          <span className="ml-quiet">{entry.stateText ?? entry.state}</span>
         )}
       </td>
     </tr>
   );
-}
+});
 
 export interface OpLogTableProps {
   readonly entries: readonly OpLogEntry[];
   readonly selected?: number | undefined;
   readonly decisive?: number | undefined;
   readonly fresh?: ReadonlySet<number> | undefined;
+  /** Rows numbered above this arrived while the table was open; their tint fades once. */
+  readonly freshAfter?: number | undefined;
   readonly onSelect?: ((seq: number) => void) | undefined;
   readonly caption?: string | undefined;
 }
@@ -134,6 +173,7 @@ export function OpLogTable({
   selected,
   decisive,
   fresh,
+  freshAfter,
   onSelect,
   caption = 'Operation log',
 }: OpLogTableProps) {
@@ -160,7 +200,7 @@ export function OpLogTable({
             entry={entry}
             selected={entry.seq === selected}
             decisive={entry.seq === decisive}
-            fresh={fresh?.has(entry.seq)}
+            fresh={fresh?.has(entry.seq) || (freshAfter !== undefined && entry.seq > freshAfter)}
             onSelect={onSelect}
           />
         ))}
