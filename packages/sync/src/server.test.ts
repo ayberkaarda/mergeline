@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { decodeMessage, encodeMessage, ErrorCode, MessageType, type Message } from './protocol.js';
 import { MemoryUpdateLog, RoomHost, type RoomHostOptions, type UpdateLog } from './server.js';
-import { waitFor } from './test-utils.js';
+import { prng, waitFor } from './test-utils.js';
 
 const DOC = 'doc';
 
@@ -342,6 +342,56 @@ describe('RoomHost', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(b.of(MessageType.Awareness)).toEqual([]);
     states.destroy();
+  });
+
+  it('loads rooms whose log holds updates with missing dependencies', async () => {
+    // The log lacks a writer's first update, so later ones stay pending in the room. Yjs keeps
+    // pending structs and deletions in its V2 encoding; the staging copy must decode them so.
+    for (let seed = 1; seed <= 20; seed++) {
+      const random = prng(seed);
+      const int = (n: number) => Math.floor(random() * n);
+      const writer = new Y.Doc();
+      const updates: Uint8Array[] = [];
+      writer.on('update', (update: Uint8Array) => updates.push(update));
+      const text = writer.getText('t');
+      const fragment = writer.getXmlFragment('x');
+      for (let i = 0; i < 6; i++) {
+        const roll = random();
+        if (roll < 0.3 || text.length === 0) text.insert(int(text.length + 1), 'xy');
+        else if (roll < 0.45) text.delete(int(text.length), 1);
+        else if (roll < 0.7 || fragment.length === 0) {
+          const paragraph = new Y.XmlElement('paragraph');
+          paragraph.insert(0, [new Y.XmlText('ab')]);
+          fragment.insert(fragment.length, [paragraph]);
+        } else if (roll < 0.9) {
+          const inner = (fragment.get(int(fragment.length)) as Y.XmlElement).get(0) as Y.XmlText;
+          inner.insert(int(inner.length + 1), 'q', random() < 0.5 ? { bold: true } : {});
+        } else fragment.delete(int(fragment.length), 1);
+      }
+      const [first, ...rest] = updates;
+      const docId = `pending-${seed}`;
+      const log = new MemoryUpdateLog();
+      for (const update of rest) await log.appendUpdate(docId, update, 'w');
+      const host = makeHost({ log });
+
+      const a = peer(host, docId);
+      a.hello();
+      await waitFor(() => a.of(MessageType.Diff).length === 1 || a.closeCode !== undefined);
+      expect(a.closeCode, `seed ${seed}`).toBeUndefined();
+      // Resending the pending updates changes nothing: they are already part of the room.
+      rest.forEach((update, i) => a.send({ type: MessageType.Update, ref: 1 + i, update }));
+      a.send({ type: MessageType.Update, ref: 99, update: first! });
+      await waitFor(() => a.of(MessageType.Ack).length === 1 + rest.length);
+      expect(log.size(docId), `seed ${seed}`).toBe(1 + rest.length);
+
+      const late = peer(host, docId);
+      late.hello();
+      await waitFor(() => late.of(MessageType.Diff).length === 1);
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, (late.of(MessageType.Diff)[0] as { update: Uint8Array }).update);
+      expect(doc.getText('t').toString(), `seed ${seed}`).toBe(text.toString());
+      expect(doc.getXmlFragment('x').toString(), `seed ${seed}`).toBe(fragment.toString());
+    }
   });
 
   it('reports handshakes, commits, duplicates, compaction and rejections to the observer', async () => {

@@ -915,9 +915,10 @@ function restage(room: Room): void {
   room.staging.destroy();
   const staging = new Y.Doc({ gc: true });
   Y.applyUpdate(staging, Y.encodeStateAsUpdate(room.doc));
+  // Yjs keeps updates with missing dependencies in its V2 encoding, whatever format they came in.
   const { pendingStructs, pendingDs } = room.doc.store;
-  if (pendingStructs) Y.applyUpdate(staging, pendingStructs.update);
-  if (pendingDs) Y.applyUpdate(staging, pendingDs);
+  if (pendingStructs) Y.applyUpdateV2(staging, pendingStructs.update);
+  if (pendingDs) Y.applyUpdateV2(staging, pendingDs);
   room.staging = staging;
 }
 
