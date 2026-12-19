@@ -2,7 +2,7 @@ import { DocumentEditor, MemoryDocument, type PresenceUser } from '@mergeline/ed
 import { useId, useMemo, useState } from 'react';
 import { ClientPaneHeader, cx, createCaretElement, Icon, type NetworkConditions } from '../ui';
 import { useNow } from './hooks';
-import type { Slot } from './scenarios';
+import type { NetworkSettings, Slot } from './scenarios';
 import type { LabSession, ReplicaSnapshot } from './session';
 
 export interface ClientPaneProps {
@@ -10,6 +10,15 @@ export interface ClientPaneProps {
   readonly snapshot: ReplicaSnapshot;
   /** Three or four clients: the ranges hide behind a "Network" control. */
   readonly compact: boolean;
+}
+
+/** Only the fields that were given: one slider moved, the others keep their current value. */
+function definedFields(change: Partial<NetworkConditions>): Partial<NetworkSettings> {
+  const fields: { -readonly [K in keyof NetworkSettings]?: number } = {};
+  if (change.latencyMs !== undefined) fields.latencyMs = change.latencyMs;
+  if (change.jitterMs !== undefined) fields.jitterMs = change.jitterMs;
+  if (change.dropPercent !== undefined) fields.dropPercent = change.dropPercent;
+  return fields;
 }
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
@@ -88,16 +97,10 @@ export function ClientPane({ session, snapshot, compact }: ClientPaneProps) {
         clientId={replica.clientId}
         cable={cable}
         cableMeta={cableMeta}
-        // The switch follows the cable: a plugged cable that is still reconnecting gets cut.
-        onCableChange={() => session.setConnected(replica.slot, cable === 'offline')}
+        plugged={cable !== 'offline'}
+        onCableChange={(connected) => session.setConnected(replica.slot, connected)}
         network={conditions}
-        onNetworkChange={(next) =>
-          session.setNetwork(replica.slot, {
-            latencyMs: next.latencyMs,
-            jitterMs: next.jitterMs ?? 0,
-            dropPercent: next.dropPercent,
-          })
-        }
+        onNetworkChange={(change) => session.setNetwork(replica.slot, definedFields(change))}
         compact={compact}
         networkOpen={networkOpen}
         networkId={networkId}
