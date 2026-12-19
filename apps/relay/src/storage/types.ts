@@ -1,7 +1,7 @@
 /** One CRDT update as appended to a document's log. */
 export interface UpdateRecord {
   docId: string;
-  /** Per-document sequence number, starting at 1 and increasing without gaps. */
+  /** Per-document sequence number, starting at 1. Never reused, even after pruning. */
   seq: number;
   bytes: Uint8Array;
   clientId: string;
@@ -16,6 +16,37 @@ export interface SnapshotRecord {
   bytes: Uint8Array;
 }
 
+export interface ReadUpdatesOptions {
+  /** Most updates to return in one page. */
+  limit?: number;
+  /**
+   * Byte budget for the page. The first update is always returned, even when it alone exceeds
+   * the budget, so a reader can always make progress.
+   */
+  maxBytes?: number;
+}
+
+/** One page of a document's update log. */
+export interface UpdatePage {
+  updates: UpdateRecord[];
+  /** True when updates after the last returned one exist; read again from its `seq`. */
+  hasMore: boolean;
+}
+
+export const DEFAULT_PAGE_LIMIT = 500;
+export const DEFAULT_PAGE_BYTES = 4 * 1024 * 1024;
+
+export function resolvePageOptions(options: ReadUpdatesOptions): Required<ReadUpdatesOptions> {
+  const { limit = DEFAULT_PAGE_LIMIT, maxBytes = DEFAULT_PAGE_BYTES } = options;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new RangeError(`limit must be a positive integer, got ${limit}`);
+  }
+  if (!Number.isInteger(maxBytes) || maxBytes < 1) {
+    throw new RangeError(`maxBytes must be a positive integer, got ${maxBytes}`);
+  }
+  return { limit, maxBytes };
+}
+
 export type StorageKind = 'sqlite' | 'postgres';
 
 /** Persistence for the relay's per-document update log and snapshots. */
@@ -25,10 +56,17 @@ export interface Storage {
   migrate(): Promise<void>;
   /** Cheap liveness check used by the health endpoint. */
   ping(): Promise<void>;
-  /** Appends an update and returns the sequence number it was assigned. */
+  /**
+   * Appends an update and returns the sequence number it was assigned. Numbers come from a
+   * per-document counter, so they keep increasing after covered updates are pruned.
+   */
   appendUpdate(docId: string, bytes: Uint8Array, clientId: string): Promise<number>;
-  /** Returns updates with `seq > afterSeq`, in sequence order. */
-  updatesSince(docId: string, afterSeq: number): Promise<UpdateRecord[]>;
+  /** Returns the highest sequence number ever assigned for the document, or 0. */
+  lastSeq(docId: string): Promise<number>;
+  /** Reads one page of updates with `seq > afterSeq`, in sequence order. */
+  readUpdates(docId: string, afterSeq: number, options?: ReadUpdatesOptions): Promise<UpdatePage>;
+  /** Deletes updates with `seq <= uptoSeq` (after a snapshot covers them); returns the count. */
+  pruneUpdates(docId: string, uptoSeq: number): Promise<number>;
   /** Stores a snapshot; a later snapshot for the same `uptoSeq` replaces the earlier one. */
   putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void>;
   /** Returns the snapshot with the highest `uptoSeq`, if any. */

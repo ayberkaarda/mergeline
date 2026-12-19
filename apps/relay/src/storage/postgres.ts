@@ -1,17 +1,38 @@
 import pg from 'pg';
-import { MIGRATIONS_TABLE_SQL, postgresMigrations } from './migrations.js';
-import type { SnapshotRecord, Storage, UpdateRecord } from './types.js';
+import {
+  MIGRATIONS_TABLE_SQL,
+  NEXT_SEQ_SQL,
+  READ_PAGE_SQL,
+  postgresMigrations,
+} from './migrations.js';
+import {
+  resolvePageOptions,
+  type ReadUpdatesOptions,
+  type SnapshotRecord,
+  type Storage,
+  type UpdatePage,
+} from './types.js';
 
 // BIGINT columns hold sequence numbers and millisecond timestamps, both safe as JS numbers.
 const toNumber = (value: string | number): number => Number(value);
+
+const READ_PAGE = READ_PAGE_SQL({ doc: '$1', after: '$2', limit: '$3', bytes: '$4' });
+
+export interface PostgresStorageOptions {
+  /** Called when an idle pooled connection fails (e.g. the server restarted). */
+  onIdleError?: (error: Error) => void;
+}
 
 /** Postgres-backed storage, used when `DATABASE_URL` is set (e.g. in Docker Compose). */
 export class PostgresStorage implements Storage {
   readonly kind = 'postgres';
   readonly #pool: pg.Pool;
 
-  constructor(connectionString: string) {
+  constructor(connectionString: string, options: PostgresStorageOptions = {}) {
     this.#pool = new pg.Pool({ connectionString, max: 10 });
+    // Without a listener an idle client error (database restart, network blip) is thrown as an
+    // uncaught exception. The pool discards the broken client and opens a new one on demand.
+    this.#pool.on('error', (error) => options.onIdleError?.(error));
   }
 
   async migrate(): Promise<void> {
@@ -40,35 +61,54 @@ export class PostgresStorage implements Storage {
 
   appendUpdate(docId: string, bytes: Uint8Array, clientId: string): Promise<number> {
     return this.#withTransaction(async (client) => {
-      // Per-document lock so concurrent appends get distinct, gap-free sequence numbers.
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [docId]);
-      const { rows } = await client.query<{ seq: string }>(
-        `INSERT INTO "update" (doc_id, seq, bytes, client_id, created_at)
-         SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, $4 FROM "update" WHERE doc_id = $1
-         RETURNING seq`,
-        [docId, Buffer.from(bytes), clientId, Date.now()],
+      // The counter row stays locked until commit, serializing appends to the same document.
+      const { rows } = await client.query<{ last_seq: string }>(NEXT_SEQ_SQL('$1'), [docId]);
+      const seq = toNumber(rows[0]!.last_seq);
+      await client.query(
+        'INSERT INTO "update" (doc_id, seq, bytes, client_id, created_at) VALUES ($1, $2, $3, $4, $5)',
+        [docId, seq, Buffer.from(bytes), clientId, Date.now()],
       );
-      return toNumber(rows[0]!.seq);
+      return seq;
     });
   }
 
-  async updatesSince(docId: string, afterSeq: number): Promise<UpdateRecord[]> {
+  async lastSeq(docId: string): Promise<number> {
+    const { rows } = await this.#pool.query<{ last_seq: string }>(
+      'SELECT last_seq FROM doc WHERE doc_id = $1',
+      [docId],
+    );
+    return rows[0] ? toNumber(rows[0].last_seq) : 0;
+  }
+
+  async readUpdates(
+    docId: string,
+    afterSeq: number,
+    options: ReadUpdatesOptions = {},
+  ): Promise<UpdatePage> {
+    const { limit, maxBytes } = resolvePageOptions(options);
     const { rows } = await this.#pool.query<{
       seq: string;
       bytes: Buffer;
       client_id: string;
       created_at: string;
-    }>(
-      'SELECT seq, bytes, client_id, created_at FROM "update" WHERE doc_id = $1 AND seq > $2 ORDER BY seq',
-      [docId, afterSeq],
-    );
-    return rows.map((row) => ({
+    }>(READ_PAGE, [docId, afterSeq, limit, maxBytes]);
+    const updates = rows.map((row) => ({
       docId,
       seq: toNumber(row.seq),
       bytes: new Uint8Array(row.bytes),
       clientId: row.client_id,
       createdAt: toNumber(row.created_at),
     }));
+    const last = updates.at(-1)?.seq;
+    return { updates, hasMore: last !== undefined && last < (await this.lastSeq(docId)) };
+  }
+
+  async pruneUpdates(docId: string, uptoSeq: number): Promise<number> {
+    const result = await this.#pool.query('DELETE FROM "update" WHERE doc_id = $1 AND seq <= $2', [
+      docId,
+      uptoSeq,
+    ]);
+    return result.rowCount ?? 0;
   }
 
   async putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void> {

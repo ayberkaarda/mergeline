@@ -1,4 +1,9 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { MIGRATIONS_TABLE_SQL, sqliteMigrations } from './migrations.js';
 import { PostgresStorage } from './postgres.js';
 import { SqliteStorage } from './sqlite.js';
 import type { Storage } from './types.js';
@@ -14,6 +19,11 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
   let storage: Storage;
   // Unique per run so repeated runs against a shared Postgres do not collide.
   const doc = (suffix: string) => `test-${process.pid}-${Date.now()}-${suffix}`;
+  const append = async (docId: string, count: number, size = 1) => {
+    for (let i = 0; i < count; i++) {
+      await storage.appendUpdate(docId, new Uint8Array(size).fill(i % 256), `client-${i}`);
+    }
+  };
 
   beforeEach(async (ctx) => {
     if (!enabled) ctx.skip();
@@ -30,25 +40,70 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
     await expect(storage.ping()).resolves.toBeUndefined();
   });
 
-  it('assigns gap-free sequence numbers per document', async () => {
+  it('assigns sequence numbers per document', async () => {
     const a = doc('a');
     const b = doc('b');
+    expect(await storage.lastSeq(a)).toBe(0);
     expect(await storage.appendUpdate(a, Uint8Array.of(1), 'c1')).toBe(1);
     expect(await storage.appendUpdate(a, Uint8Array.of(2), 'c2')).toBe(2);
     expect(await storage.appendUpdate(b, Uint8Array.of(3), 'c1')).toBe(1);
+    expect(await storage.lastSeq(a)).toBe(2);
   });
 
-  it('returns updates after a given sequence, in order', async () => {
+  it('reads updates after a given sequence, in order', async () => {
     const id = doc('since');
     const before = Date.now();
     for (const byte of [10, 20, 30]) {
       await storage.appendUpdate(id, Uint8Array.of(byte, byte + 1), `client-${byte}`);
     }
-    const updates = await storage.updatesSince(id, 1);
+    const { updates, hasMore } = await storage.readUpdates(id, 1);
+    expect(hasMore).toBe(false);
     expect(updates.map((u) => u.seq)).toEqual([2, 3]);
     expect(updates[0]).toMatchObject({ docId: id, clientId: 'client-20' });
     expect(Array.from(updates[1]!.bytes)).toEqual([30, 31]);
     expect(updates[0]!.createdAt).toBeGreaterThanOrEqual(before);
+    expect(await storage.readUpdates(id, 3)).toEqual({ updates: [], hasMore: false });
+  });
+
+  it('pages by row limit', async () => {
+    const id = doc('limit');
+    await append(id, 5);
+    const pages: number[][] = [];
+    let after = 0;
+    for (;;) {
+      const page = await storage.readUpdates(id, after, { limit: 2 });
+      pages.push(page.updates.map((u) => u.seq));
+      if (!page.hasMore) break;
+      after = page.updates.at(-1)!.seq;
+    }
+    expect(pages).toEqual([[1, 2], [3, 4], [5]]);
+  });
+
+  it('pages by byte budget and always makes progress', async () => {
+    const id = doc('bytes');
+    await append(id, 4, 100);
+    const first = await storage.readUpdates(id, 0, { maxBytes: 250 });
+    expect(first.updates.map((u) => u.seq)).toEqual([1, 2]);
+    expect(first.hasMore).toBe(true);
+    const oversized = await storage.readUpdates(id, 2, { maxBytes: 10 });
+    expect(oversized.updates.map((u) => u.seq)).toEqual([3]);
+    expect(oversized.hasMore).toBe(true);
+  });
+
+  it('rejects invalid page options', async () => {
+    await expect(storage.readUpdates(doc('x'), 0, { limit: 0 })).rejects.toThrow(RangeError);
+    await expect(storage.readUpdates(doc('x'), 0, { maxBytes: -1 })).rejects.toThrow(RangeError);
+  });
+
+  it('never reuses sequence numbers after covered updates are pruned', async () => {
+    const id = doc('prune');
+    await append(id, 3);
+    await storage.putSnapshot(id, 3, Uint8Array.of(9));
+    expect(await storage.pruneUpdates(id, 3)).toBe(3);
+    expect((await storage.readUpdates(id, 0)).updates).toEqual([]);
+    expect(await storage.appendUpdate(id, Uint8Array.of(4), 'c')).toBe(4);
+    const { updates } = await storage.readUpdates(id, 3);
+    expect(updates.map((u) => u.seq)).toEqual([4]);
   });
 
   it('keeps the latest snapshot', async () => {
@@ -68,5 +123,30 @@ describe.each(factories)('%s storage', (_name, create, enabled) => {
       Array.from({ length: 10 }, (_, i) => storage.appendUpdate(id, Uint8Array.of(i), 'c')),
     );
     expect([...seqs].sort((x, y) => x - y)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  });
+});
+
+describe('sqlite migration from v1', () => {
+  it('seeds the sequence counter from existing updates', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mergeline-'));
+    const path = join(dir, 'v1.db');
+    try {
+      const v1 = new DatabaseSync(path);
+      v1.exec(MIGRATIONS_TABLE_SQL);
+      v1.exec(sqliteMigrations[0]!.sql);
+      v1.prepare('INSERT INTO schema_migrations VALUES (1, ?, 0)').run('init');
+      const insert = v1.prepare('INSERT INTO "update" VALUES (?, ?, ?, ?, 0)');
+      insert.run('legacy', 1, Uint8Array.of(1), 'c');
+      insert.run('legacy', 2, Uint8Array.of(2), 'c');
+      v1.close();
+
+      const storage = new SqliteStorage(path);
+      await storage.migrate();
+      expect(await storage.lastSeq('legacy')).toBe(2);
+      expect(await storage.appendUpdate('legacy', Uint8Array.of(3), 'c')).toBe(3);
+      await storage.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

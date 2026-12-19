@@ -1,16 +1,23 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { MIGRATIONS_TABLE_SQL, sqliteMigrations } from './migrations.js';
-import type { SnapshotRecord, Storage, UpdateRecord } from './types.js';
+import { MIGRATIONS_TABLE_SQL, NEXT_SEQ_SQL, READ_PAGE_SQL, sqliteMigrations } from './migrations.js';
+import {
+  resolvePageOptions,
+  type ReadUpdatesOptions,
+  type SnapshotRecord,
+  type Storage,
+  type UpdatePage,
+} from './types.js';
 
 interface UpdateRow {
-  doc_id: string;
   seq: number;
   bytes: Uint8Array;
   client_id: string;
   created_at: number;
 }
+
+const READ_PAGE = READ_PAGE_SQL({ doc: '?', after: '?', limit: '?', bytes: '?' });
 
 /** SQLite-backed storage for local development and single-node deployments. */
 export class SqliteStorage implements Storage {
@@ -53,10 +60,8 @@ export class SqliteStorage implements Storage {
 
   appendUpdate(docId: string, bytes: Uint8Array, clientId: string): Promise<number> {
     const seq = this.#transaction(() => {
-      const row = this.#db
-        .prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM "update" WHERE doc_id = ?')
-        .get(docId);
-      const next = Number(row?.next ?? 1);
+      const row = this.#db.prepare(NEXT_SEQ_SQL('?')).get(docId);
+      const next = Number(row?.last_seq);
       this.#db
         .prepare(
           'INSERT INTO "update" (doc_id, seq, bytes, client_id, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -67,21 +72,36 @@ export class SqliteStorage implements Storage {
     return Promise.resolve(seq);
   }
 
-  updatesSince(docId: string, afterSeq: number): Promise<UpdateRecord[]> {
+  lastSeq(docId: string): Promise<number> {
+    const row = this.#db.prepare('SELECT last_seq FROM doc WHERE doc_id = ?').get(docId);
+    return Promise.resolve(Number(row?.last_seq ?? 0));
+  }
+
+  async readUpdates(
+    docId: string,
+    afterSeq: number,
+    options: ReadUpdatesOptions = {},
+  ): Promise<UpdatePage> {
+    const { limit, maxBytes } = resolvePageOptions(options);
     const rows = this.#db
-      .prepare(
-        'SELECT doc_id, seq, bytes, client_id, created_at FROM "update" WHERE doc_id = ? AND seq > ? ORDER BY seq',
-      )
-      .all(docId, afterSeq) as unknown as UpdateRow[];
-    return Promise.resolve(
-      rows.map((row) => ({
-        docId: row.doc_id,
-        seq: Number(row.seq),
-        bytes: new Uint8Array(row.bytes),
-        clientId: row.client_id,
-        createdAt: Number(row.created_at),
-      })),
-    );
+      .prepare(READ_PAGE)
+      .all(docId, afterSeq, limit, maxBytes) as unknown as UpdateRow[];
+    const updates = rows.map((row) => ({
+      docId,
+      seq: Number(row.seq),
+      bytes: new Uint8Array(row.bytes),
+      clientId: row.client_id,
+      createdAt: Number(row.created_at),
+    }));
+    const last = updates.at(-1)?.seq;
+    return { updates, hasMore: last !== undefined && last < (await this.lastSeq(docId)) };
+  }
+
+  pruneUpdates(docId: string, uptoSeq: number): Promise<number> {
+    const result = this.#db
+      .prepare('DELETE FROM "update" WHERE doc_id = ? AND seq <= ?')
+      .run(docId, uptoSeq);
+    return Promise.resolve(Number(result.changes));
   }
 
   putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void> {
