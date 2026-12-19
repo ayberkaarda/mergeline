@@ -1,4 +1,5 @@
 import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
 import { applyAwarenessUpdate, Awareness, encodeAwarenessUpdate } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 import { ChunkAssembler, encodeFrames } from './chunking.js';
@@ -132,8 +133,21 @@ export interface RoomHostOptions {
   maxQueuedBytes?: number;
   /** Above this many waiting bytes the host stops reading from the peer until it catches up. */
   pauseQueuedBytes?: number;
-  /** Awareness client ids one connection may own. */
+  /** Awareness client ids one connection may own (and speak for in one message). */
   maxAwarenessClients?: number;
+  /** Largest awareness state a client may send, in bytes of its JSON. */
+  maxAwarenessStateBytes?: number;
+  /** Awareness messages a connection may send back to back before it is throttled. */
+  awarenessBurst?: number;
+  /**
+   * Awareness messages per second a connection may sustain. Faster ones are held back and
+   * coalesced: the latest state per client id is applied once the budget allows.
+   */
+  awarenessPerSecond?: number;
+  /** How long the clock of a removed awareness client is remembered (to refuse replays). */
+  awarenessRetentionMs?: number;
+  /** Removed awareness clients a room remembers at most; the oldest are forgotten first. */
+  maxRetainedAwareness?: number;
   /**
    * Bytes of updates a room may hold back while their dependencies are missing. An update that
    * would push past it is refused instead of being stored.
@@ -169,6 +183,12 @@ interface Room {
   members: Set<Peer>;
   /** Which connection owns each awareness client id. */
   awarenessOwners: Map<number, Peer>;
+  /**
+   * Announcements for a client id another connection still owns, typically a client that
+   * reconnected while the relay still holds its previous (half-open) connection. Applied when
+   * the id is released: the old connection closes, withdraws the state, or its state times out.
+   */
+  pendingClaims: Map<number, { peer: Peer; entry: AwarenessEntry }>;
   lastSeq: number;
   sinceSnapshot: number;
   /** Bytes of the snapshot plus every update after it: what a compaction replaces. */
@@ -210,6 +230,11 @@ export class RoomHost {
       maxQueuedBytes: 2 * maxMessageBytes,
       pauseQueuedBytes: 8 * 1024 * 1024,
       maxAwarenessClients: 4,
+      maxAwarenessStateBytes: 4 * 1024,
+      awarenessBurst: 30,
+      awarenessPerSecond: 15,
+      awarenessRetentionMs: 60_000,
+      maxRetainedAwareness: 256,
       maxPendingBytes: 4 * 1024 * 1024,
       paceBytes: 1024 * 1024,
       compactAfterUpdates: 200,
@@ -311,6 +336,7 @@ export class RoomHost {
       awareness: new Awareness(doc),
       members: new Set(),
       awarenessOwners: new Map(),
+      pendingClaims: new Map(),
       lastSeq: 0,
       sinceSnapshot: 0,
       storedBytes: 0,
@@ -363,6 +389,7 @@ export class RoomHost {
   }
 
   #onAwareness(room: Room, changes: AwarenessChanges, origin: unknown): void {
+    const released: number[] = [];
     if (origin instanceof Peer) {
       for (const id of [...changes.added, ...changes.updated]) {
         origin.awarenessIds.add(id);
@@ -371,12 +398,14 @@ export class RoomHost {
       for (const id of changes.removed) {
         origin.awarenessIds.delete(id);
         room.awarenessOwners.delete(id);
+        released.push(id);
       }
     } else {
       // Removed by the awareness timeout: the owner went silent.
       for (const id of changes.removed) {
         room.awarenessOwners.get(id)?.awarenessIds.delete(id);
         room.awarenessOwners.delete(id);
+        released.push(id);
       }
     }
     const changed = [...changes.added, ...changes.updated, ...changes.removed];
@@ -384,11 +413,94 @@ export class RoomHost {
     for (const member of room.members) {
       if (member !== origin) member.send({ type: MessageType.Awareness, update });
     }
+    for (const id of released) this.#recoverClaim(room, id);
+  }
+
+  /**
+   * @internal Applies a connection's validated awareness entries. A connection speaks only for
+   * client ids it owns or newly claims (up to `maxAwarenessClients`), so nobody can overwrite or
+   * remove someone else's presence. A claim on an id another connection owns is parked and
+   * applied once that id is released.
+   */
+  applyAwareness(room: Room, peer: Peer, entries: readonly AwarenessEntry[]): void {
+    if (room.failed || !room.members.has(peer)) return;
+    const apply: AwarenessEntry[] = [];
+    const parked: AwarenessEntry[] = [];
+    let claims = 0;
+    for (const entry of entries) {
+      const owner = room.awarenessOwners.get(entry.id);
+      if (owner === peer) {
+        apply.push(entry);
+      } else if (entry.state === null) {
+        // Withdrawing a state this connection does not hold removes nothing (and must not make
+        // the relay remember a clock for it), but it does cancel a claim parked for it.
+        if (room.pendingClaims.get(entry.id)?.peer === peer) this.#dropClaim(room, entry.id);
+      } else {
+        claims++;
+        (owner ? parked : apply).push(entry);
+      }
+    }
+    const parkedIds = new Set(parked.map((entry) => entry.id));
+    let otherClaims = 0;
+    for (const id of peer.pendingIds) if (!parkedIds.has(id)) otherClaims++;
+    if (peer.awarenessIds.size + otherClaims + claims > this.#options.maxAwarenessClients) {
+      this.#observer.rejected?.('awareness_not_owned');
+      return;
+    }
+    for (const entry of parked) {
+      const previous = room.pendingClaims.get(entry.id);
+      if (previous && previous.peer !== peer) previous.peer.pendingIds.delete(entry.id);
+      room.pendingClaims.set(entry.id, { peer, entry });
+      peer.pendingIds.add(entry.id);
+      this.#observer.rejected?.('awareness_not_owned');
+    }
+    if (apply.length === 0) return;
+    this.#pruneAwareness(room);
+    applyAwarenessUpdate(room.awareness, encodeAwarenessEntries(apply), peer);
+  }
+
+  /** Applies a claim that was parked for `id`, now that its previous owner let it go. */
+  #recoverClaim(room: Room, id: number): void {
+    if (!room.pendingClaims.has(id)) return;
+    // After the current change has been announced to everyone.
+    queueMicrotask(() => {
+      const pending = room.pendingClaims.get(id);
+      if (!pending || room.awarenessOwners.has(id)) return;
+      this.#dropClaim(room, id);
+      this.applyAwareness(room, pending.peer, [pending.entry]);
+    });
+  }
+
+  #dropClaim(room: Room, id: number): void {
+    const pending = room.pendingClaims.get(id);
+    if (!pending) return;
+    room.pendingClaims.delete(id);
+    pending.peer.pendingIds.delete(id);
+  }
+
+  /**
+   * Forgets the clocks of removed clients once they are older than `awarenessRetentionMs`, and
+   * the oldest beyond `maxRetainedAwareness`, so client id churn cannot grow a room forever.
+   */
+  #pruneAwareness(room: Room, now = Date.now()): void {
+    const { awareness } = room;
+    const { awarenessRetentionMs, maxRetainedAwareness } = this.#options;
+    const retained: number[] = [];
+    for (const [id, meta] of awareness.meta) {
+      if (id === awareness.clientID || awareness.states.has(id)) continue;
+      if (now - meta.lastUpdated >= awarenessRetentionMs) awareness.meta.delete(id);
+      else retained.push(id);
+    }
+    // Map order is the order clients were first seen: forget the earliest first.
+    for (const id of retained.slice(0, Math.max(0, retained.length - maxRetainedAwareness))) {
+      awareness.meta.delete(id);
+    }
   }
 
   /** @internal Called when a member leaves; schedules eviction of an empty room. */
   left(room: Room, peer: Peer): void {
     room.members.delete(peer);
+    for (const id of [...peer.pendingIds]) this.#dropClaim(room, id);
     if (peer.awarenessIds.size > 0) this.#dropAwareness(room, peer, [...peer.awarenessIds]);
     this.#scheduleEviction(room);
   }
@@ -411,7 +523,10 @@ export class RoomHost {
     for (const id of ids) {
       if (room.awarenessOwners.get(id) === peer) room.awarenessOwners.delete(id);
     }
-    if (present.length === 0) return;
+    if (present.length === 0) {
+      for (const id of ids) this.#recoverClaim(room, id);
+      return;
+    }
     const update = encodeAwarenessUpdate(
       room.awareness,
       present,
@@ -423,6 +538,7 @@ export class RoomHost {
       room.awareness.meta.delete(id);
     }
     for (const member of room.members) member.send({ type: MessageType.Awareness, update });
+    for (const id of present) this.#recoverClaim(room, id);
   }
 
   /** @internal */
@@ -539,6 +655,8 @@ interface AwarenessChanges {
 
 class Peer {
   readonly awarenessIds = new Set<number>();
+  /** Client ids this connection has a parked claim on (see `Room.pendingClaims`). */
+  readonly pendingIds = new Set<number>();
   readonly #assembler: ChunkAssembler;
   #room: Room | undefined;
   #queue: Promise<void> = Promise.resolve();
@@ -549,6 +667,12 @@ class Peer {
   #transferId = 0;
   #helloTimer: ReturnType<typeof setTimeout> | undefined;
   #expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Awareness rate budget: a token bucket refilled at `awarenessPerSecond`. */
+  #awarenessTokens: number;
+  #awarenessRefilledAt = Date.now();
+  /** Awareness held back while over budget, the latest entry per client id. */
+  #heldAwareness: Map<number, AwarenessEntry> | undefined;
+  #heldTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     readonly host: RoomHost,
@@ -557,6 +681,7 @@ class Peer {
     readonly id: string,
   ) {
     this.#assembler = new ChunkAssembler({ maxMessageBytes: host.options.maxMessageBytes });
+    this.#awarenessTokens = host.options.awarenessBurst;
     this.#helloTimer = setTimeout(
       () => this.fail(ErrorCode.HandshakeTimeout, 'no Hello received'),
       host.options.helloTimeoutMs,
@@ -584,6 +709,11 @@ class Peer {
       return;
     }
     const { maxQueuedMessages, maxQueuedBytes, pauseQueuedBytes } = this.host.options;
+    if (message.type === MessageType.Awareness && message.update.length > maxAwarenessBytes(this)) {
+      // Awareness is small by nature: refuse it before it takes queue space.
+      this.fail(ErrorCode.TooLarge, 'awareness update too large');
+      return;
+    }
     const size = messageSize(message);
     if (this.#queued >= maxQueuedMessages || this.#queuedBytes + size > maxQueuedBytes) {
       this.fail(ErrorCode.Overloaded, 'too much data in flight');
@@ -794,30 +924,73 @@ class Peer {
   #awareness(update: Uint8Array): void {
     const room = this.#requireRoom();
     if (!room) return;
-    let ids: number[];
+    const { maxAwarenessClients, maxAwarenessStateBytes } = this.host.options;
+    let entries: AwarenessEntry[];
     try {
-      ids = awarenessClientIds(update);
-    } catch {
-      this.fail(ErrorCode.BadMessage, 'malformed awareness update');
+      // The whole message is read and checked before any of it is applied.
+      entries = readAwarenessEntries(update, maxAwarenessClients, maxAwarenessStateBytes);
+    } catch (error) {
+      if (error instanceof HostError) this.fail(error.code, error.message);
+      else this.fail(ErrorCode.BadMessage, 'malformed awareness update');
       return;
     }
-    // A connection may only speak for client ids it owns (or newly claims, up to a limit), so
-    // nobody can overwrite or remove someone else's presence.
     // One message speaks for each client id at most once; anything else is ambiguous.
-    const refuse = () => this.host.observer.rejected?.('awareness_not_owned');
-    if (new Set(ids).size !== ids.length) return refuse();
-    let claims = 0;
-    for (const id of ids) {
-      const owner = room.awarenessOwners.get(id);
-      if (owner && owner !== this) return refuse();
-      if (!owner) claims++;
+    if (new Set(entries.map((entry) => entry.id)).size !== entries.length) {
+      this.host.observer.rejected?.('awareness_not_owned');
+      return;
     }
-    if (this.awarenessIds.size + claims > this.host.options.maxAwarenessClients) return refuse();
-    try {
-      applyAwarenessUpdate(room.awareness, update, this);
-    } catch {
-      this.fail(ErrorCode.BadMessage, 'malformed awareness update');
+    if (this.#heldAwareness || !this.#takeAwarenessToken()) {
+      this.#holdAwareness(entries);
+      return;
     }
+    this.host.applyAwareness(room, this, entries);
+  }
+
+  #takeAwarenessToken(): boolean {
+    const { awarenessBurst, awarenessPerSecond } = this.host.options;
+    const now = Date.now();
+    const elapsed = Math.max(0, now - this.#awarenessRefilledAt);
+    this.#awarenessRefilledAt = now;
+    this.#awarenessTokens = Math.min(
+      awarenessBurst,
+      this.#awarenessTokens + (elapsed * awarenessPerSecond) / 1000,
+    );
+    if (this.#awarenessTokens < 1) return false;
+    this.#awarenessTokens -= 1;
+    return true;
+  }
+
+  /** Over budget: keep only the latest state per client id until a token is available. */
+  #holdAwareness(entries: readonly AwarenessEntry[]): void {
+    this.host.observer.rejected?.('awareness_throttled');
+    let held = this.#heldAwareness ?? new Map<number, AwarenessEntry>();
+    const fresh = entries.filter((entry) => !held.has(entry.id)).length;
+    // Never hold more ids than one message may carry: a different set replaces what was held.
+    if (held.size + fresh > this.host.options.maxAwarenessClients) held = new Map();
+    for (const entry of entries) held.set(entry.id, entry);
+    this.#heldAwareness = held;
+    this.#scheduleHeld();
+  }
+
+  #scheduleHeld(): void {
+    if (this.#heldTimer !== undefined) return;
+    const { awarenessPerSecond } = this.host.options;
+    const wait = Math.ceil(((1 - this.#awarenessTokens) * 1000) / awarenessPerSecond);
+    this.#heldTimer = setTimeout(
+      () => {
+        this.#heldTimer = undefined;
+        const room = this.#room;
+        const held = this.#heldAwareness;
+        if (this.#closed || !room || !held) return;
+        if (!this.#takeAwarenessToken()) {
+          this.#scheduleHeld();
+          return;
+        }
+        this.#heldAwareness = undefined;
+        this.host.applyAwareness(room, this, [...held.values()]);
+      },
+      Math.max(1, wait),
+    );
   }
 
   #requireRoom(): Room | undefined {
@@ -868,6 +1041,9 @@ class Peer {
     this.#closed = true;
     clearTimeout(this.#helloTimer);
     clearTimeout(this.#expiryTimer);
+    clearTimeout(this.#heldTimer);
+    this.#heldTimer = undefined;
+    this.#heldAwareness = undefined;
     this.#assembler.reset();
     this.host.forget(this);
     const room = this.#room;
@@ -935,17 +1111,81 @@ function restage(room: Room): void {
   room.staging = staging;
 }
 
-/** Reads the client ids an awareness update speaks for (y-protocols awareness encoding). */
-function awarenessClientIds(update: Uint8Array): number[] {
+/** One client's entry of an awareness update, read and checked but not applied. */
+interface AwarenessEntry {
+  readonly id: number;
+  readonly clock: number;
+  /** The state's JSON as it arrived. */
+  readonly json: Uint8Array;
+  /** The parsed state: `null` withdraws it. */
+  readonly state: Record<string, unknown> | null;
+}
+
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
+
+/** Bytes an awareness message may take: its entries at their largest, plus framing. */
+function maxAwarenessBytes(peer: Peer): number {
+  const { maxAwarenessClients, maxAwarenessStateBytes } = peer.host.options;
+  return 8 + maxAwarenessClients * (maxAwarenessStateBytes + 24);
+}
+
+/**
+ * Reads every entry of an awareness update (y-protocols awareness encoding) and checks it: at
+ * most `maxEntries` entries, each state at most `maxStateBytes` of JSON that is an object or
+ * `null`, and no trailing bytes. Throws a {@link HostError} for the first problem, so a message
+ * is either applied whole or not at all.
+ */
+function readAwarenessEntries(
+  update: Uint8Array,
+  maxEntries: number,
+  maxStateBytes: number,
+): AwarenessEntry[] {
+  const malformed = (why: string) =>
+    new HostError(ErrorCode.BadMessage, `malformed awareness update: ${why}`);
   const decoder = decoding.createDecoder(update);
-  const count = decoding.readVarUint(decoder);
-  const ids: number[] = [];
-  for (let i = 0; i < count; i++) {
-    ids.push(decoding.readVarUint(decoder));
-    decoding.readVarUint(decoder); // clock
-    decoding.readVarString(decoder); // state as JSON
+  let count: number;
+  const entries: AwarenessEntry[] = [];
+  try {
+    count = decoding.readVarUint(decoder);
+    if (count > maxEntries) {
+      throw new HostError(ErrorCode.TooLarge, 'awareness update speaks for too many clients');
+    }
+    for (let i = 0; i < count; i++) {
+      const id = decoding.readVarUint(decoder);
+      const clock = decoding.readVarUint(decoder);
+      const json = decoding.readVarUint8Array(decoder);
+      if (json.length > maxStateBytes) {
+        throw new HostError(ErrorCode.TooLarge, 'awareness state too large');
+      }
+      let state: unknown;
+      try {
+        state = JSON.parse(strictUtf8.decode(json));
+      } catch {
+        throw malformed('state is not JSON');
+      }
+      if (state !== null && (typeof state !== 'object' || Array.isArray(state))) {
+        throw malformed('state is not an object');
+      }
+      entries.push({ id, clock, json, state: state as Record<string, unknown> | null });
+    }
+  } catch (error) {
+    if (error instanceof HostError) throw error;
+    throw malformed('truncated');
   }
-  return ids;
+  if (decoding.hasContent(decoder)) throw malformed('trailing bytes');
+  return entries;
+}
+
+/** Encodes checked entries back into an awareness update, each state byte for byte. */
+function encodeAwarenessEntries(entries: readonly AwarenessEntry[]): Uint8Array {
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, entries.length);
+  for (const entry of entries) {
+    encoding.writeVarUint(encoder, entry.id);
+    encoding.writeVarUint(encoder, entry.clock);
+    encoding.writeVarUint8Array(encoder, entry.json);
+  }
+  return encoding.toUint8Array(encoder);
 }
 
 /** An {@link UpdateLog} kept in memory, for the lab page and tests. */
