@@ -39,6 +39,17 @@ bytes are rejected. Text frames are not part of the protocol; the relay closes t
 | 5    | Error     | relay → client | `code: uint`, `message: string`                                  |
 | 6    | Chunk     | both           | `transferId: uint`, `index: uint`, `total: uint`, `bytes: bytes` |
 
+End-to-end encrypted documents use five more types, described in
+[End-to-end encrypted rooms](#end-to-end-encrypted-rooms):
+
+| Type | Name           | Direction      | Fields                                                                                                                                            |
+| ---- | -------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 7    | SealedHello    | client → relay | `docId: string`, `token: string`, `proof: bytes`, `afterSeq: uint`                                                                                |
+| 8    | SealedDiff     | relay → client | `epoch: uint`, `lastSeq: uint`, `sinceSnapshot: uint`, `snapshotSeq: uint`, `snapshot: bytes`, `count: uint`, `count × (seq: uint, bytes: bytes)` |
+| 9    | SealedAck      | relay → client | `ref: uint`, `seq: uint`                                                                                                                          |
+| 10   | SealedSnapshot | client → relay | `ref: uint`, `uptoSeq: uint`, `snapshot: bytes`                                                                                                   |
+| 11   | Rotate         | client → relay | `ref: uint`, `epoch: uint`, `verifier: bytes`, `uptoSeq: uint`, `snapshot: bytes`                                                                 |
+
 - **Hello** opens a session (and may be repeated to resynchronise or to renew the token). `docId`
   must match the URL; `token` is the room token; `stateVector` is `Y.encodeStateVector(doc)`.
 - **Diff** answers every Hello: `update = Y.encodeStateAsUpdate(relayDoc, clientStateVector)`, i.e.
@@ -66,6 +77,8 @@ Example: `Ack { ref: 5 }` is the three bytes `01 03 05`.
 | 5    | Storage            | The relay could not load or persist the document             |
 | 6    | Overloaded         | Too many messages or chunk transfers in flight               |
 | 7    | HandshakeTimeout   | No Hello within the deadline (10 s by default)               |
+| 8    | KeyRequired        | The document is end-to-end encrypted; a plain Hello came     |
+| 9    | KeyRejected        | Wrong or rotated key, or the document is not encrypted       |
 
 ## Session
 
@@ -236,6 +249,63 @@ next renewal, even when that renewal changes nothing but the clock.
 A client withdraws its state (sets it to `null`, sent as a removal) on `pagehide` and when the
 document closes, and announces it again when the page is restored from the back-forward cache.
 
+## End-to-end encrypted rooms
+
+The design and its trade-offs are in [ADR 0005](adr/0005-end-to-end-encryption.md); the code is
+in `packages/sync/src/e2e.ts`. In short: the relay stores and forwards ciphertext only, never
+holds the key, and still orders, stores, fans out and limits everything.
+
+**Keys.** A document secret is 32 random bytes. The share link carries it as 43 base64url
+characters in the fragment, `/d/<docId>#k=<secret>`, which browsers never send to a server. HKDF-
+SHA-256 with the document id as salt derives the AES-GCM-256 content key (non-extractable), a
+32-byte access proof and a 48-bit fingerprint (`3A9F 61C2 0B7E`). The relay stores the key epoch
+and `SHA-256(proof)` in `room_key`.
+
+**Envelopes.** Encrypted payloads are
+`version (1) · kind (1: update, 2: snapshot, 3: presence) · epoch (varuint) · nonce (12) · ciphertext ‖ tag (16)`,
+with a fresh random nonce each. The additional authenticated data is
+`"mergeline-e2e" · envelope version · protocol version · docId · kind · epoch`, plus `uptoSeq` for
+snapshots and `clientId · clock` for presence states. An update's plaintext is
+`sender (bytes, 16 random bytes per session) · counter (uint) · Yjs update (bytes)`; a receiver
+drops a `sender:counter` pair it has already seen.
+
+**Joining.** `SealedHello` replaces Hello. The first one for a document without any stored data
+claims it (epoch 0, the proof's hash as verifier); later ones must carry a matching proof, else
+`KeyRejected`. A plain Hello to a claimed document gets `KeyRequired`, and plain members still
+connected when a document is claimed are closed with it. A client never switches between the two
+kinds of Hello on one connection.
+
+**Handshake.** Instead of a state vector, the client sends `afterSeq`, the highest sequence
+number up to which it has applied every stored update. `SealedDiff` carries the latest snapshot
+(only if the client is behind it, or on a first download) and every stored update after
+`max(afterSeq, snapshotSeq)`, plus the relay's `lastSeq` and the number of updates after the
+snapshot. The client then sends what the relay lacks: after a first download it knows the relay's
+content and sends exactly the difference; otherwise it sends its unacknowledged queue as one
+update. A gap in the sequence numbers it receives (a lost frame) triggers another `SealedHello`.
+
+**Updates.** `Update` frames carry envelopes of kind update in both directions. The relay checks
+the header (version, kind, current epoch, length) and every usual limit, appends, broadcasts with
+`ref = seq` and answers `SealedAck { ref, seq }`. It cannot recognise a resend, so duplicates are
+stored and ignored by clients.
+
+**Compaction.** The relay never compacts an encrypted room. A client that is caught up
+(`afterSeq = lastSeq`) and sees at least 200 updates after the snapshot uploads
+`SealedSnapshot { uptoSeq = lastSeq }`, its document encrypted as a snapshot envelope bound to
+`uptoSeq`. The relay stores it and prunes the covered updates when `uptoSeq` is above the current
+snapshot and not above `lastSeq`, and answers `SealedAck { ref, seq: uptoSeq }`; otherwise
+`seq = 0`.
+
+**Presence.** Awareness messages keep their format; in an encrypted room every state must be
+`null` or `{"e": "<base64url envelope>"}`, else `BadMessage`. Ownership, rate limits, timeouts and
+size limits work as for plain rooms.
+
+**Rotation.** `Rotate` carries epoch + 1, the SHA-256 of the new proof and a snapshot under the
+new key covering exactly `lastSeq`. In one storage transaction the relay replaces the key, stores
+the snapshot and deletes older snapshots and covered updates; then it closes every other
+connection with `KeyRejected` and answers `SealedAck { ref, seq: uptoSeq }` (or `seq = 0` when
+the document moved on, and the client retries). The client switches keys and sends a new
+`SealedHello` with the new proof.
+
 ## Room tokens and origins
 
 Tokens are `base64url(payload) "." base64url(HMAC-SHA256(secret, base64url(payload)))` with payload
@@ -276,9 +346,14 @@ can restart it.
 - **Title**: the title lives in the document's shared `meta` map as well as in the local document
   list, so a rename syncs like any other edit. A fresh local copy that still says "Untitled"
   adopts the shared title and never overwrites it.
+- **Encrypted by default**: a new document gets a key, kept in IndexedDB (`mergeline-keys`), and
+  its Share dialog gives the link with the key. Opening a link stores its key and removes the
+  fragment from the address bar. Documents created before encryption stay plain. Deleting a
+  document also deletes its key from this browser.
 - **Sync is automatic**: every document opened in the editor connects to the relay when the
   browser is online. Room tokens come from the demo issuer, so anyone who can reach a demo relay
-  and knows a document id can open that document. Do not use the demo stack for private data.
+  and knows a document id can open a plain document, and can fetch the ciphertext of an encrypted
+  one (but not read it, nor write to it without the key).
 - **Deletion is local**: deleting a document removes its content, its list entry and its unsent
   sync queue from this device. The relay keeps its copy; opening the same link again downloads
   the document. Deleting on the relay is not part of the protocol yet.
