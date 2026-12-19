@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Uygulamanın kendisi hâlâ Yjs ile çalışıyor; kendi CRDT'miz henüz editöre bağlanmadı. Gezinme çubuğundaki Lab, Timeline, Benchmark ve OT vs CRDT sayfaları şimdilik yer tutucu. Bkz. [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); iki ila dört simüle istemcinin kendi ağ kabloları arkasında düzenleme yaptığı ve bir rozetin yakınsamayı bildirdiği Lab sayfası (P3); CI'da ve her gece çalışan bir yakınsama fuzz testi, OpenTelemetry ile relay telemetrisi ve bir Grafana panosu (P5); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Uygulamanın kendisi hâlâ Yjs ile çalışıyor; kendi CRDT'miz henüz editöre bağlanmadı. Gezinme çubuğundaki Timeline, Benchmark ve OT vs CRDT sayfaları şimdilik yer tutucu. Bkz. [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -172,7 +172,7 @@ cd mergeline
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-Bu komut web uygulamasını http://localhost:8080 adresinde, relay'i http://localhost:8787 adresinde başlatır (`/healthz` depolama altyapısını, oda ve istemci sayısını bildirir). `scripts/smoke.sh` çalışan bir yığını kontrol eder. Kalıcı bir token sırrı için `RELAY_TOKEN_SECRET` (32 veya daha fazla karakter) ayarlayın; ayarlanmazsa relay her başlangıçta rastgele bir sır seçer.
+Bu komut web uygulamasını http://localhost:8080 adresinde, relay'i http://localhost:8787 adresinde başlatır (`/healthz` depolama altyapısını, oda ve istemci sayısını bildirir). İki port da 127.0.0.1'e bağlanır; ağda yayınlamak için `WEB_BIND=0.0.0.0` ve `RELAY_BIND=0.0.0.0` ayarlayın. `scripts/smoke.sh` çalışan bir yığını kontrol eder. Kalıcı bir token sırrı için `RELAY_TOKEN_SECRET` (32 veya daha fazla karakter) ayarlayın; ayarlanmazsa relay her başlangıçta rastgele bir sır seçer.
 
 Relay'in SQLite ile çalıştığı yerel geliştirme:
 
@@ -188,6 +188,20 @@ Senkronizasyonu görmek için aynı belgeyi iki tarayıcı profilinde (ya da bir
 | ------ | -------------------------- |
 | Web    | 8080 (Compose), 5173 (dev) |
 | Relay  | 8787                       |
+
+## Gözlemlenebilirlik
+
+Relay metrikleri ve trace'leri OpenTelemetry ile kaydeder ve yalnızca bir uç nokta yapılandırıldığında OTLP üzerinden gönderir; temel yığın hiçbir şey dışa aktarmaz. Bir override dosyası OpenTelemetry Collector, Prometheus, Tempo ve hazır bir relay panosuyla Grafana ekler:
+
+```sh
+GRAFANA_ADMIN_PASSWORD=<bir şifre seçin> docker compose \
+  -f deploy/docker-compose.yml -f deploy/docker-compose.observability.yml \
+  --profile demo up --build
+```
+
+Grafana http://127.0.0.1:3000, Prometheus http://127.0.0.1:9090 adresindedir. `demo` profili yazı yazan bot istemciler ekler; `LOADGEN_INTRUDER=true` ile (bunu yalnızca demo servisi ayarlar) reddedilmeler görünsün diye sahte token'lı bir istemci de çalışır. Metrikler `mergeline_relay_*` adını taşır (aktif odalar, bağlı istemciler, kaydedilen güncellemeler ve baytları, reddedilmeler, sıkıştırma kazancı ve el sıkışma, depolama, oda yükleme ve sıkıştırma süreleri); belge kimlikleri ve token'lar etiket olarak kullanılmaz. Loglar trace kimliğiyle JSON'dur. Trace örnekleme varsayılan olarak %10'dur. Ayrıntılar: [docs/observability.md](docs/observability.md).
+
+<img src="docs/images/grafana-relay.png" alt="Demo yükü sırasında Mergeline relay'inin Grafana panosu: aktif odalar, bağlı istemciler, saniyedeki güncellemeler, güncelleme baytları, reddedilmeler ve el sıkışma ile depolama gecikmesi" width="900">
 
 ## Benchmark'lar
 
@@ -266,7 +280,7 @@ Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
 | P2  | Senkronizasyon protokolü ve relay: ikili protokol, `SyncProvider`, odalar, SQLite veya Postgres'te güncelleme günlüğü ve snapshot'lar, token'lar | Tamamlandı |
 | P3  | Lab sayfası: simüle bir ağ üzerinde yan yana birkaç istemci                                                                                      | Tamamlandı |
 | P4  | Inspector: op log ve CRDT iç yapısı                                                                                                              | Planlandı  |
-| P5  | Sağlamlaştırma ve gözlemlenebilirlik                                                                                                             | Planlandı  |
+| P5  | Sağlamlaştırma ve gözlemlenebilirlik                                                                                                             | Tamamlandı |
 
 İsteğe bağlı modüller ([Modüller](#modüller)):
 
@@ -312,14 +326,15 @@ mergeline/
 
 ## Dokümantasyon
 
-| Doküman                                      | İçerik                                                                                                                                                                                                                                                                                                                                                                                       |
-| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Bileşenler, çevrimdışı düzenleme ve yeniden bağlanma kritik yolu, relay depolaması ve uç noktaları, istemci belgeleri ve kalıcılık, çevrimdışı kabuk                                                                                                                                                                                                                                         |
-| [docs/protocol.md](docs/protocol.md)         | Kablo formatı, mesajlar ve hata kodları, oturum kuralları, kurtarma, parçalama, awareness, oda token'ları ve origin'ler, relay yapılandırması ve sınırlar, sıkıştırma                                                                                                                                                                                                                        |
-| [docs/benchmarks.md](docs/benchmarks.md)     | Yjs'e karşı kendi CRDT'miz: sonuçlar, neyin ölçüldüğü, izler, sayıların yorumu, yeniden üretme                                                                                                                                                                                                                                                                                               |
-| [docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)     | OT gerçekleştirmesi, simüle ağ, ölçülen senaryo sonuçları, çalıştırıcının kullanımı                                                                                                                                                                                                                                                                                                          |
-| [docs/STATUS.md](docs/STATUS.md)             | Fazlara genel bakış ve biten her fazın içeriği                                                                                                                                                                                                                                                                                                                                               |
-| [docs/adr/](docs/adr/)                       | Mimari karar kayıtları: [0001](docs/adr/0001-crdt-over-ot.md) operational transformation değil CRDT, [0002](docs/adr/0002-custom-sync-provider.md) özel bir senkronizasyon sağlayıcısı ve protokolü, [0003](docs/adr/0003-single-relay-instance.md) veritabanı başına tek relay örneği, [0004](docs/adr/0004-own-crdt-fugue.md) kendi dizi CRDT'miz: Rust'ta Fugue, WebAssembly'ye derlenmiş |
+| Doküman                                        | İçerik                                                                                                                                                                                                                                                                                                                                                                                       |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)   | Bileşenler, çevrimdışı düzenleme ve yeniden bağlanma kritik yolu, relay depolaması ve uç noktaları, istemci belgeleri ve kalıcılık, çevrimdışı kabuk                                                                                                                                                                                                                                         |
+| [docs/protocol.md](docs/protocol.md)           | Kablo formatı, mesajlar ve hata kodları, oturum kuralları, kurtarma, parçalama, awareness, oda token'ları ve origin'ler, relay yapılandırması ve sınırlar, sıkıştırma                                                                                                                                                                                                                        |
+| [docs/benchmarks.md](docs/benchmarks.md)       | Yjs'e karşı kendi CRDT'miz: sonuçlar, neyin ölçüldüğü, izler, sayıların yorumu, yeniden üretme                                                                                                                                                                                                                                                                                               |
+| [docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)       | OT gerçekleştirmesi, simüle ağ, ölçülen senaryo sonuçları, çalıştırıcının kullanımı                                                                                                                                                                                                                                                                                                          |
+| [docs/observability.md](docs/observability.md) | Relay metrikleri ve trace'leri, gözlemlenebilirlik yığını, demo yük profili, yakınsama fuzz testi                                                                                                                                                                                                                                                                                            |
+| [docs/STATUS.md](docs/STATUS.md)               | Fazlara genel bakış ve biten her fazın içeriği                                                                                                                                                                                                                                                                                                                                               |
+| [docs/adr/](docs/adr/)                         | Mimari karar kayıtları: [0001](docs/adr/0001-crdt-over-ot.md) operational transformation değil CRDT, [0002](docs/adr/0002-custom-sync-provider.md) özel bir senkronizasyon sağlayıcısı ve protokolü, [0003](docs/adr/0003-single-relay-instance.md) veritabanı başına tek relay örneği, [0004](docs/adr/0004-own-crdt-fugue.md) kendi dizi CRDT'miz: Rust'ta Fugue, WebAssembly'ye derlenmiş |
 
 ## Katkı
 

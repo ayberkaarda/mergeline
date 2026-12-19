@@ -1,0 +1,11 @@
+# Prometheus of the `observability` profile: scrapes the relay metrics the collector exposes, and
+# the collector's health endpoint is reachable as a target too.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: otel-collector
+    honor_labels: true
+    static_configs:
+      - targets: ['otel-collector:8889']
