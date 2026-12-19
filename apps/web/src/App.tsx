@@ -18,6 +18,9 @@ const LabPage = lazy(() =>
 const TimelinePage = lazy(() =>
   import('./pages/TimelinePage').then((module) => ({ default: module.TimelinePage })),
 );
+const ComparePage = lazy(() =>
+  import('./pages/ComparePage').then((module) => ({ default: module.ComparePage })),
+);
 
 interface NavItem {
   readonly label: string;
@@ -47,7 +50,12 @@ const NAV: readonly NavItem[] = [
     matches: (route) => route.name === 'timeline',
   },
   { label: 'Benchmark', icon: 'benchmark' },
-  { label: 'OT vs CRDT', icon: 'compare' },
+  {
+    label: 'OT vs CRDT',
+    icon: 'compare',
+    path: routePath({ name: 'compare' }),
+    matches: (route) => route.name === 'compare',
+  },
 ];
 
 /** Which pane leads on narrow screens: the list, or the page next to it. */
@@ -106,6 +114,10 @@ export function App() {
         ) : route.name === 'timeline' ? (
           <Suspense fallback={<p className="app-status">Loading the timeline…</p>}>
             <TimelinePage />
+          </Suspense>
+        ) : route.name === 'compare' ? (
+          <Suspense fallback={<p className="app-status">Loading the comparison…</p>}>
+            <ComparePage />
           </Suspense>
         ) : (
           <Workspace route={route} />

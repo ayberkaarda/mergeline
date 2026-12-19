@@ -297,6 +297,9 @@ importers:
       '@mergeline/inspector':
         specifier: workspace:*
         version: link:../../packages/inspector
+      '@mergeline/ot':
+        specifier: workspace:*
+        version: link:../../packages/ot
       '@mergeline/sync':
         specifier: workspace:*
         version: link:../../packages/sync
