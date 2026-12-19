@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
+import type { DocumentEngine } from './document';
 import { DocumentStore, createDocumentId } from './documentStore';
 import { UNTITLED } from './title';
 import { CONTENT_FIELD, YjsDocument, yjsEngine } from './yjsDocument';
@@ -93,6 +94,69 @@ describe('DocumentStore', () => {
     unsubscribe();
     await store.delete(meta.id);
     expect(calls).toBe(2);
+  });
+});
+
+describe('DocumentStore deletion and joining', () => {
+  it('keeps a tombstone when content removal fails and retries on the next open', async () => {
+    const databaseName = `meta-test-${++dbCounter}`;
+    let failures = 1;
+    const removed: string[] = [];
+    const engine: DocumentEngine = {
+      open: yjsEngine.open,
+      remove: async (id) => {
+        if (failures-- > 0) throw new Error('blocked');
+        removed.push(id);
+        await yjsEngine.remove(id);
+      },
+    };
+    let store = await DocumentStore.open({ engine, databaseName });
+    const meta = await store.create('Doomed');
+
+    await store.delete(meta.id);
+    expect(await store.get(meta.id)).toBeUndefined();
+    expect(await store.list()).toEqual([]);
+    await expect(store.ensure(meta.id)).rejects.toThrow('being deleted');
+    await expect(store.rename(meta.id, 'x')).rejects.toThrow('Unknown document');
+    store.close();
+
+    store = await DocumentStore.open({ engine, databaseName });
+    await store.purgeDeleted();
+    expect(removed).toContain(meta.id);
+    const rejoined = await store.ensure(meta.id);
+    expect(rejoined.title).toBe(UNTITLED);
+    store.close();
+  });
+
+  it('creates local metadata when joining an unknown id and reuses known ones', async () => {
+    const store = await DocumentStore.open({
+      engine: yjsEngine,
+      databaseName: `meta-test-${++dbCounter}`,
+    });
+    const joined = await store.ensure('shared-123');
+    expect(joined.id).toBe('shared-123');
+    await store.rename(joined.id, 'Shared');
+    expect((await store.ensure('shared-123')).title).toBe('Shared');
+    expect((await store.list()).map((d) => d.id)).toEqual(['shared-123']);
+    store.close();
+  });
+
+  it('tells other tabs about changes and deletions', async () => {
+    const databaseName = `meta-test-${++dbCounter}`;
+    const tabA = await DocumentStore.open({ engine: yjsEngine, databaseName });
+    const tabB = await DocumentStore.open({ engine: yjsEngine, databaseName });
+    let changes = 0;
+    const deleted: string[] = [];
+    tabB.subscribe(() => changes++);
+    tabB.onDeleted((id) => deleted.push(id));
+
+    const meta = await tabA.create('Shared');
+    await vi.waitFor(() => expect(changes).toBeGreaterThan(0));
+    await tabA.delete(meta.id);
+    await vi.waitFor(() => expect(deleted).toEqual([meta.id]));
+
+    tabA.close();
+    tabB.close();
   });
 });
 
