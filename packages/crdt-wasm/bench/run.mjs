@@ -98,7 +98,8 @@ async function loadOwn() {
         delete: (pos, len) => doc.delete(pos, len),
         text: () => doc.text(),
         encodeState: () => doc.encodeUpdateSince(new Uint8Array()),
-        apply: (update) => doc.applyUpdate(update),
+        // Receivers only integrate; nothing is re-encoded (no listener, as for Yjs).
+        apply: (update) => doc.applyUpdateQuiet(update),
         free: () => doc.free(),
       };
     },
@@ -109,15 +110,19 @@ async function loadYjs() {
   const Y = await import('yjs');
   return {
     memory: () => 0,
-    create: (replica) => {
+    create: (replica, { sender = false } = {}) => {
       const doc = new Y.Doc();
       doc.clientID = replica;
       const text = doc.getText('t');
       let last = null;
-      // A listener makes Yjs encode an update per transaction, as a synced editor does.
-      doc.on('update', (update) => {
-        last = update;
-      });
+      // Only the editing replica listens: the listener makes Yjs encode one update per
+      // transaction, which is what the other implementation returns from every edit.
+      // Receivers have no listener, so they only integrate.
+      if (sender) {
+        doc.on('update', (update) => {
+          last = update;
+        });
+      }
       const take = () => {
         const u = last;
         last = null;
@@ -157,7 +162,7 @@ async function child(implName, traceName) {
   // Memory: one replay in a fresh process, keeping nothing but the document alive.
   const heapBefore = heapUsed();
   const wasmBefore = impl.memory();
-  const probe = impl.create(9);
+  const probe = impl.create(9, { sender: true });
   for (const [pos, del, ins] of trace.patches) {
     if (del > 0) probe.delete(pos, del);
     if (ins !== '') probe.insert(pos, ins);
@@ -169,7 +174,7 @@ async function child(implName, traceName) {
   let result;
   for (let run = 0; run < RUNS[traceName]; run++) {
     const last = run === RUNS[traceName] - 1;
-    const doc = impl.create(1);
+    const doc = impl.create(1, { sender: true });
     const updates = [];
     let t = performance.now();
     for (const [pos, del, ins] of trace.patches) {
