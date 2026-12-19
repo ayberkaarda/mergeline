@@ -27,6 +27,7 @@ interface Session {
   port: Port;
   /** Set by Hello; until then the session receives no broadcasts. */
   site?: string;
+  session?: number;
 }
 
 /**
@@ -40,7 +41,7 @@ interface Session {
 export const otEngine: EngineDefinition = {
   name: 'ot',
   usesPeerLinks: false,
-  create({ scenario, serverLinks, recorder }) {
+  create({ scenario, serverLinks, recorder, random }) {
     const server = new OtServer(scenario.initialText);
     const sessions = new Map<VirtualLink, Session>();
     const clients = new Map<string, OtClient>();
@@ -51,12 +52,14 @@ export const otEngine: EngineDefinition = {
       if (!session) return;
       if (message.type === OtMessageType.Hello) {
         session.site = message.site;
+        session.session = message.session;
         const missing = server.since(message.revision);
         missing.forEach((entry, i) => {
           send(recorder, session.port, SERVER, message.site, {
             type: OtMessageType.Broadcast,
             revision: message.revision + i + 1,
             site: entry.site,
+            session: entry.session,
             seq: entry.seq,
             op: entry.op,
           });
@@ -67,14 +70,26 @@ export const otEngine: EngineDefinition = {
         });
         return;
       }
-      if (message.type !== OtMessageType.Submit || session.site === undefined) return;
+      if (
+        message.type !== OtMessageType.Submit ||
+        session.site === undefined ||
+        session.session === undefined
+      ) {
+        return;
+      }
       const site = session.site;
-      const result = server.receive(site, message.revision, message.seq, message.op);
+      const result = server.receive(
+        site,
+        session.session,
+        message.revision,
+        message.seq,
+        message.op,
+      );
       if (result.kind === 'duplicate') {
         recorder.event({ actor: SERVER, kind: 'receive', peer: site, detail: 'duplicate ignored' });
         return;
       }
-      recorder.changed();
+      recorder.text(SERVER, server.document);
       recorder.event({
         actor: SERVER,
         kind: 'transform',
@@ -97,6 +112,7 @@ export const otEngine: EngineDefinition = {
           type: OtMessageType.Broadcast,
           revision: result.revision,
           site,
+          session: session.session,
           seq: message.seq,
           op: result.op,
         });
@@ -109,6 +125,7 @@ export const otEngine: EngineDefinition = {
       const client = new OtClient({
         site: id,
         document: scenario.initialText,
+        session: Math.floor(random(`session:${id}`)() * 2 ** 32),
         submit: (revision, seq, op) => {
           if (port)
             send(recorder, port, id, SERVER, { type: OtMessageType.Submit, revision, seq, op });
@@ -128,6 +145,7 @@ export const otEngine: EngineDefinition = {
           send(recorder, p, id, SERVER, {
             type: OtMessageType.Hello,
             site: id,
+            session: client.session,
             revision: client.revision,
           });
         },
@@ -147,6 +165,7 @@ export const otEngine: EngineDefinition = {
             const result = client.applyRemote(
               message.revision,
               message.site,
+              message.session,
               message.seq,
               message.op,
             );
@@ -158,7 +177,7 @@ export const otEngine: EngineDefinition = {
                 detail: `own op confirmed in catch-up as revision ${message.revision}`,
               });
             } else {
-              recorder.changed();
+              recorder.text(id, client.document);
               recorder.event({
                 actor: id,
                 kind: 'receive',
@@ -212,6 +231,8 @@ export const otEngine: EngineDefinition = {
       serverText: () => server.document,
       serverWork: () => ({ transforms: server.transforms, operations: server.revision }),
       clientTransforms: () => [...clients.values()].reduce((sum, c) => sum + c.transforms, 0),
+      pending: () =>
+        Object.fromEntries([...clients].map(([id, client]) => [id, client.pendingCount])),
     };
   },
 };

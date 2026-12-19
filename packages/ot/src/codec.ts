@@ -2,9 +2,13 @@ import { CodecError, Reader, Writer } from './bytes.js';
 import { isDelete, isInsert, operation, type Component, type Operation } from './operation.js';
 
 /**
- * Binary wire format of the OT protocol. It uses the same building blocks as Mergeline's sync
- * protocol (unsigned LEB128 varints, length-prefixed UTF-8 strings) so that message sizes of the
- * two approaches can be compared fairly.
+ * Binary wire format of the OT protocol. Integers use unsigned LEB128 varints like Mergeline's
+ * sync protocol, so that message sizes of the two approaches can be compared fairly; strings are
+ * lossless UTF-16 code units (see `bytes.ts`).
+ *
+ * A client is identified by its `site` (which also breaks insert ties) and a `session` number
+ * chosen per client instance. Sequence numbers count per session, so a client recreated from
+ * saved state starts a new session instead of colliding with the sequence numbers of the old one.
  */
 
 export const OtMessageType = {
@@ -20,6 +24,7 @@ export type OtMessageType = (typeof OtMessageType)[keyof typeof OtMessageType];
 export interface HelloMessage {
   type: typeof OtMessageType.Hello;
   site: string;
+  session: number;
   revision: number;
 }
 
@@ -42,6 +47,7 @@ export interface BroadcastMessage {
   type: typeof OtMessageType.Broadcast;
   revision: number;
   site: string;
+  session: number;
   seq: number;
   op: Operation;
 }
@@ -88,6 +94,7 @@ export function encodeMessage(message: OtMessage): Uint8Array {
   switch (message.type) {
     case OtMessageType.Hello:
       w.string(message.site);
+      w.uint(message.session);
       w.uint(message.revision);
       break;
     case OtMessageType.Submit:
@@ -101,6 +108,7 @@ export function encodeMessage(message: OtMessage): Uint8Array {
     case OtMessageType.Broadcast:
       w.uint(message.revision);
       w.string(message.site);
+      w.uint(message.session);
       w.uint(message.seq);
       writeOp(w, message.op);
       break;
@@ -120,7 +128,7 @@ export function decodeMessage(bytes: Uint8Array): OtMessage {
   let message: OtMessage;
   switch (type) {
     case OtMessageType.Hello:
-      message = { type, site: r.string(), revision: r.uint() };
+      message = { type, site: r.string(), session: r.uint(), revision: r.uint() };
       break;
     case OtMessageType.Submit:
       message = { type, revision: r.uint(), seq: r.uint(), op: readOp(r) };
@@ -129,7 +137,14 @@ export function decodeMessage(bytes: Uint8Array): OtMessage {
       message = { type, revision: r.uint() };
       break;
     case OtMessageType.Broadcast:
-      message = { type, revision: r.uint(), site: r.string(), seq: r.uint(), op: readOp(r) };
+      message = {
+        type,
+        revision: r.uint(),
+        site: r.string(),
+        session: r.uint(),
+        seq: r.uint(),
+        op: readOp(r),
+      };
       break;
     case OtMessageType.Ack:
       message = { type, revision: r.uint(), seq: r.uint() };

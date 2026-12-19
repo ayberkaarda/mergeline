@@ -1,4 +1,4 @@
-import { apply, compose, OperationError, transform, type Operation } from './operation.js';
+import { apply, compose, freeze, OperationError, transform, type Operation } from './operation.js';
 import { insertsFirst } from './server.js';
 
 /** A local operation the server has not acknowledged yet. */
@@ -28,6 +28,12 @@ export interface OtClientOptions {
   document?: string;
   /** Server revision `document` corresponds to. */
   revision?: number;
+  /**
+   * Identifies this client instance next to `site`; sequence numbers count per session. Defaults
+   * to a random 32-bit number, so a client recreated from saved `document` and `revision` never
+   * reuses the sequence numbers of an earlier instance.
+   */
+  session?: number;
   /** Sends a local operation to the server. Called only while connected. */
   submit(revision: number, seq: number, op: Operation): void;
 }
@@ -42,6 +48,7 @@ export interface RemoteResult {
 
 export class OtClient {
   readonly site: string;
+  readonly session: number;
   #document: string;
   #revision: number;
   #state: ClientState = { kind: 'synchronized' };
@@ -50,8 +57,18 @@ export class OtClient {
   #transforms = 0;
   readonly #submit: OtClientOptions['submit'];
 
-  constructor({ site, document = '', revision = 0, submit }: OtClientOptions) {
+  constructor({
+    site,
+    document = '',
+    revision = 0,
+    session = Math.floor(Math.random() * 2 ** 32),
+    submit,
+  }: OtClientOptions) {
+    if (!Number.isSafeInteger(session) || session < 0) {
+      throw new OperationError(`invalid session ${session}`);
+    }
     this.site = site;
+    this.session = session;
     this.#document = document;
     this.#revision = revision;
     this.#submit = submit;
@@ -93,6 +110,7 @@ export class OtClient {
    * the buffer. Returns whether it was sent now.
    */
   applyLocal(op: Operation): boolean {
+    op = freeze(op);
     this.#document = apply(this.#document, op);
     const state = this.#state;
     if (state.kind === 'synchronized') {
@@ -112,20 +130,28 @@ export class OtClient {
    * Integrates an operation broadcast by the server for `revision`. The client's own operation
    * coming back (after a reconnect catch-up) counts as its acknowledgement.
    */
-  applyRemote(revision: number, site: string, seq: number, op: Operation): RemoteResult | 'ack' {
+  applyRemote(
+    revision: number,
+    site: string,
+    session: number,
+    seq: number,
+    op: Operation,
+  ): RemoteResult | 'ack' {
     if (revision !== this.#revision + 1) {
       throw new OperationError(`expected revision ${this.#revision + 1}, got ${revision}`);
     }
-    if (site === this.site) {
+    if (site === this.site && session === this.session) {
       if (!this.acknowledge(revision, seq)) {
         throw new OperationError(`own operation ${seq} is not the one in flight`);
       }
       return 'ack';
     }
-    this.#revision = revision;
+    // Compute everything first and commit only if every step succeeded, so a malformed
+    // operation leaves the client unchanged and a corrected one can still be applied.
     const state = this.#state;
     let incoming = op;
     let transforms = 0;
+    let next: ClientState = state;
     if (state.kind !== 'synchronized') {
       const mineFirst = insertsFirst(this.site, site);
       const [outstanding, afterOutstanding] = transform(state.outstanding.op, incoming, mineFirst);
@@ -135,13 +161,16 @@ export class OtClient {
         const [buffer, afterBuffer] = transform(state.buffer, incoming, mineFirst);
         incoming = afterBuffer;
         transforms++;
-        this.#state = { ...state, outstanding: { ...state.outstanding, op: outstanding }, buffer };
+        next = { ...state, outstanding: { ...state.outstanding, op: outstanding }, buffer };
       } else {
-        this.#state = { ...state, outstanding: { ...state.outstanding, op: outstanding } };
+        next = { ...state, outstanding: { ...state.outstanding, op: outstanding } };
       }
     }
+    const document = apply(this.#document, incoming);
+    this.#document = document;
+    this.#state = next;
+    this.#revision = revision;
     this.#transforms += transforms;
-    this.#document = apply(this.#document, incoming);
     return { op: incoming, transforms };
   }
 
