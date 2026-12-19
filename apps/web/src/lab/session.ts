@@ -1,11 +1,8 @@
 import { presenceUser } from '@mergeline/editor';
 import {
-  decodeMessage,
   type FrameOutcome,
-  isEmptyUpdate,
   type LinkFrame,
   type LinkStats,
-  MessageType,
   SimulatedLink,
   SyncProvider,
   type SyncStatus,
@@ -22,6 +19,7 @@ import {
 } from './content';
 import { canonicalState, stateHash, verdict, type Verdict } from './convergence';
 import { InspectorRecorder } from './inspector/recorder';
+import { type Packet, PacketLog } from './packets';
 import { HistoryRecorder } from '../timeline/history';
 import { prng } from './random';
 import {
@@ -35,15 +33,15 @@ import {
 
 export const SLOTS: readonly Slot[] = ['a', 'b', 'c', 'd'];
 
+export type { Packet, PacketKind } from './packets';
+
 /** Small, fixed client ids keep the tie-break rule readable (`1873 < 4120 → A goes left`). */
-const DEFAULT_CLIENT_IDS: Record<Slot, number> = { a: 1873, b: 4120, c: 5096, d: 7731 };
+export const DEFAULT_CLIENT_IDS: Record<Slot, number> = { a: 1873, b: 4120, c: 5096, d: 7731 };
 /** Clients added later get ids counting up from here. */
 const FIRST_JOINER_ID = 8000;
 
 /** Keystroke interval of scripted typing. */
-const TYPE_DELAY_MS = 55;
-/** Packets kept for the relay lane. */
-const PACKET_HISTORY = 40;
+export const TYPE_DELAY_MS = 55;
 
 export type CableState = 'online' | 'offline' | 'reconnecting';
 
@@ -56,31 +54,6 @@ export interface Replica {
   readonly doc: Y.Doc;
   readonly provider: SyncProvider;
   readonly link: SimulatedLink;
-}
-
-export type PacketKind = 'Hello' | 'Diff' | 'Update' | 'Ack' | 'Awareness' | 'Error' | 'Chunk';
-
-/** A frame on one client's link, as shown in the relay lane. */
-export interface Packet {
-  readonly key: string;
-  readonly slot: Slot;
-  readonly direction: LinkFrame['direction'];
-  readonly kind: PacketKind;
-  readonly bytes: number;
-  /** Update ref (client → relay) or acknowledged ref (Ack). */
-  readonly ref: number | undefined;
-  /** Whether it carries document changes (an Update, or a Diff that is not empty). */
-  readonly carriesUpdate: boolean;
-  readonly sentAt: number;
-  readonly arriveAt: number;
-  readonly outcome: FrameOutcome | undefined;
-  /** For client updates: time from sending to the relay's acknowledgement arriving. */
-  readonly ackedAfterMs: number | undefined;
-  /**
-   * Worth listing in the relay lane: document changes, and the handshake that opens a
-   * connection. Periodic re-handshakes, acknowledgements and presence are left out.
-   */
-  readonly notable: boolean;
 }
 
 export interface ReplicaSnapshot {
@@ -117,23 +90,10 @@ interface ReplicaEntry extends Replica {
   stopListening: () => void;
 }
 
-type MutablePacket = { -readonly [K in keyof Packet]: Packet[K] };
+/** Thrown into a scenario script that was cancelled or lost its footing. */
+export class Aborted extends Error {}
 
-class Aborted extends Error {}
-
-const letterOf = (slot: Slot) => slot.toUpperCase();
-
-/** The Yjs update a Diff or Update frame carries. */
-function updateOf(frame: Uint8Array): Uint8Array | undefined {
-  try {
-    const message = decodeMessage(frame);
-    return message.type === MessageType.Diff || message.type === MessageType.Update
-      ? message.update
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
+export const letterOf = (slot: Slot) => slot.toUpperCase();
 
 /** Whether applying `update` would add insertions or deletions that `doc` does not have yet. */
 export function changesDocument(doc: Y.Doc, update: Uint8Array): boolean {
@@ -153,35 +113,6 @@ export function changesDocument(doc: Y.Doc, update: Uint8Array): boolean {
     }
   }
   return false;
-}
-
-function describeFrame(frame: Uint8Array): {
-  kind: PacketKind;
-  ref: number | undefined;
-  carriesUpdate: boolean;
-} {
-  try {
-    const message = decodeMessage(frame);
-    switch (message.type) {
-      case MessageType.Hello:
-        return { kind: 'Hello', ref: undefined, carriesUpdate: false };
-      case MessageType.Diff:
-        return { kind: 'Diff', ref: undefined, carriesUpdate: !isEmptyUpdate(message.update) };
-      case MessageType.Update:
-        return { kind: 'Update', ref: message.ref, carriesUpdate: true };
-      case MessageType.Ack:
-        return { kind: 'Ack', ref: message.ref, carriesUpdate: false };
-      case MessageType.Awareness:
-        return { kind: 'Awareness', ref: undefined, carriesUpdate: false };
-      case MessageType.Error:
-        return { kind: 'Error', ref: undefined, carriesUpdate: false };
-      case MessageType.Chunk:
-        return { kind: 'Chunk', ref: undefined, carriesUpdate: true };
-    }
-  } catch {
-    // Not a frame of this protocol; shown as raw bytes.
-  }
-  return { kind: 'Chunk', ref: undefined, carriesUpdate: false };
 }
 
 export interface LabSessionOptions {
@@ -204,15 +135,16 @@ export class LabSession {
   readonly #notifyDelayMs: number;
   readonly #listeners = new Set<() => void>();
   #replicas: ReplicaEntry[] = [];
-  #packets: MutablePacket[] = [];
+  readonly #packets = new PacketLog((slot, message) => {
+    const doc = this.#find(slot)?.doc;
+    return doc ? changesDocument(doc, message.update) : false;
+  });
   #log: MemoryUpdateLog = this.inspector.createRelayLog();
   #host: RoomHost;
   #scenario: Scenario = DEFAULT_SCENARIO;
   #baseline: ReadonlyMap<number, number> = new Map();
   #usedIds = new Set<number>();
   #nextId = FIRST_JOINER_ID;
-  /** Connection number on which each client's handshake was last listed. */
-  #opened = new Map<string, number>();
   #generation = 0;
   #playing = false;
   #fuzz: { done: number; total: number } | null = null;
@@ -261,7 +193,7 @@ export class LabSession {
     this.#playing = false;
     this.#fuzz = null;
     for (const replica of this.#replicas.splice(0)) this.#dispose(replica);
-    this.#packets = [];
+    this.#packets.clear();
     void this.#host.close();
     this.#changed();
   }
@@ -291,8 +223,7 @@ export class LabSession {
     this.inspector.reset(scenario.room);
     this.#log = this.inspector.createRelayLog();
     this.#host = this.#createHost();
-    this.#packets = [];
-    this.#opened.clear();
+    this.#packets.clear();
     this.#usedIds.clear();
     this.#nextId = FIRST_JOINER_ID;
 
@@ -562,74 +493,18 @@ export class LabSession {
     replica.stopListening();
     this.inspector.detach(replica.slot);
     this.history.detach(replica.slot);
-    this.#opened.delete(`${replica.slot}:Hello`);
-    this.#opened.delete(`${replica.slot}:Diff`);
-    this.#packets = this.#packets.filter((packet) => packet.slot !== replica.slot);
+    this.#packets.forget(replica.slot);
     void replica.provider.destroyAsync().finally(() => replica.doc.destroy());
   }
 
   #onFrame(slot: Slot, frame: LinkFrame): void {
-    const description = describeFrame(frame.frame);
-    if (description.carriesUpdate && frame.direction === 'down') {
-      // Periodic handshakes resend what the client already has (a Diff of deletions it has
-      // applied); only frames that would change its document count as changes on the way.
-      const doc = this.#find(slot)?.doc;
-      const update = updateOf(frame.frame);
-      if (doc && update && !changesDocument(doc, update)) description.carriesUpdate = false;
-    }
     const connection = this.#find(slot)?.link.stats.connections ?? 0;
-    const opensConnection =
-      (description.kind === 'Hello' && frame.direction === 'up') ||
-      (description.kind === 'Diff' && frame.direction === 'down')
-        ? this.#opened.get(`${slot}:${description.kind}`) !== connection
-        : false;
-    if (opensConnection) this.#opened.set(`${slot}:${description.kind}`, connection);
-    const notable = description.carriesUpdate || opensConnection;
-    this.#packets.push({
-      key: `${slot}-${this.#generation}-${frame.id}`,
-      slot,
-      direction: frame.direction,
-      ...description,
-      bytes: frame.frame.length,
-      sentAt: frame.sentAt,
-      arriveAt: frame.arriveAt,
-      outcome: undefined,
-      ackedAfterMs: undefined,
-      notable,
-    });
-    if (this.#packets.length > PACKET_HISTORY) {
-      // Drop the oldest settled packets first; frames still on the wire stay visible.
-      const excess = this.#packets.length - PACKET_HISTORY;
-      let removed = 0;
-      this.#packets = this.#packets.filter(
-        (packet) => packet.outcome === undefined || removed++ >= excess,
-      );
-    }
+    this.#packets.frame(slot, this.#generation, frame, connection);
     this.#changed();
   }
 
   #onFrameSettled(slot: Slot, id: number, outcome: FrameOutcome): void {
-    const key = `${slot}-${this.#generation}-${id}`;
-    const packet = this.#packets.find((candidate) => candidate.key === key);
-    if (!packet) return;
-    packet.outcome = outcome;
-    if (outcome === 'delivered' && packet.kind === 'Ack' && packet.ref !== undefined) {
-      const now = Date.now();
-      for (const update of this.#packets) {
-        if (
-          update.slot === slot &&
-          update.direction === 'up' &&
-          update.kind === 'Update' &&
-          update.outcome === 'delivered' &&
-          update.ackedAfterMs === undefined &&
-          update.ref !== undefined &&
-          update.ref === packet.ref
-        ) {
-          update.ackedAfterMs = now - update.sentAt;
-        }
-      }
-    }
-    this.#changed();
+    if (this.#packets.settled(slot, this.#generation, id, outcome)) this.#changed();
   }
 
   #scriptApi(generation: number): ScriptApi {
@@ -742,14 +617,12 @@ export class LabSession {
         stats: { ...replica.link.stats },
       };
     });
-    const onWire = this.#packets.filter(
-      (packet) => packet.outcome === undefined && packet.carriesUpdate,
-    ).length;
+    const onWire = this.#packets.onWire();
     return {
       scenario: this.#scenario,
       room: this.room,
       replicas,
-      packets: this.#packets.map((packet) => ({ ...packet })),
+      packets: this.#packets.list(),
       verdict: verdict(
         replicas.map((replica) => ({
           letter: replica.replica.letter,
@@ -775,7 +648,7 @@ export class LabSession {
  */
 const labDoc = () => new Y.Doc({ gc: false });
 
-function linkConditions(network: NetworkSettings) {
+export function linkConditions(network: NetworkSettings) {
   return {
     latencyMs: network.latencyMs,
     jitterMs: network.jitterMs,
@@ -787,10 +660,10 @@ function linkConditions(network: NetworkSettings) {
 export const ackTimeoutFor = (network: NetworkSettings): number =>
   2 * 2 * (network.latencyMs + network.jitterMs) + 1000;
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Words the fuzzer types. */
-const WORDS = [
+export const WORDS = [
   'merge',
   'offline',
   'relay',
