@@ -10,7 +10,7 @@ import {
   type Transport,
   type TransportFactory,
 } from '@mergeline/sync';
-import { decodeVector, hasMoreThan } from './vector';
+import { decodeVector, hasMoreThan } from './wire';
 
 export interface CrdtClientOptions {
   readonly room: string;

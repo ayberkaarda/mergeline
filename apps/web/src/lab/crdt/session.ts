@@ -33,7 +33,7 @@ import {
 import { CrdtSyncClient } from './client';
 import { CrdtRelay } from './relay';
 import { blocksToText, BULLET, lineOf, offsetAfter, sameId, visibleAt } from './text';
-import { type CrdtVector, decodeVector, hasMoreThan } from './vector';
+import { type CrdtVector, decodeVector, hasMoreThan } from './wire';
 
 /** Clients added later get ids counting up from here, as in the Yjs lab. */
 const FIRST_JOINER_ID = 8000;
