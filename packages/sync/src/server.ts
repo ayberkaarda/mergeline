@@ -3,8 +3,17 @@ import * as encoding from 'lib0/encoding';
 import { applyAwarenessUpdate, Awareness, encodeAwarenessUpdate } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 import { ChunkAssembler, encodeFrames } from './chunking.js';
+import {
+  constantTimeEqual,
+  PROOF_BYTES,
+  proofVerifier,
+  readEnvelope,
+  SealedKind,
+  sealedAwarenessEnvelope,
+  type EnvelopeHeader,
+} from './e2e.js';
 import { decodeMessage, ErrorCode, isEmptyUpdate, MessageType, ProtocolError } from './protocol.js';
-import type { Message } from './protocol.js';
+import type { Message, SealedDiffMessage, SealedEntry } from './protocol.js';
 
 /**
  * Room host: the relay side of the sync protocol, independent of any network or database. The
@@ -34,6 +43,38 @@ export interface UpdateLog {
   /** Stores a snapshot and drops older ones. */
   putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void>;
   pruneUpdates(docId: string, uptoSeq: number): Promise<number>;
+  /**
+   * Key record of an end-to-end encrypted document, `undefined` for a plain one. Without the
+   * three key methods the host refuses encrypted documents.
+   */
+  roomKey?(docId: string): Promise<RoomKey | undefined>;
+  /**
+   * Records `verifier` as the key of `docId` at epoch 0, but only while the document has no key
+   * and no stored data. Returns whether it did.
+   */
+  claimRoomKey?(docId: string, verifier: Uint8Array): Promise<boolean>;
+  /**
+   * In one transaction: replaces the key (only if it is still at `fromEpoch`), stores the
+   * snapshot, deletes older snapshots and the updates it covers. Returns whether it did.
+   */
+  rotateRoomKey?(docId: string, rotation: KeyRotation): Promise<boolean>;
+}
+
+/** What the relay knows about an encrypted document's key: never the key itself. */
+export interface RoomKey {
+  /** Bumped by every rotation. */
+  epoch: number;
+  /** SHA-256 of the access proof derived from the document secret. */
+  verifier: Uint8Array;
+}
+
+export interface KeyRotation {
+  fromEpoch: number;
+  epoch: number;
+  verifier: Uint8Array;
+  /** The snapshot (encrypted under the new key) covers every update up to this one. */
+  uptoSeq: number;
+  snapshot: Uint8Array;
 }
 
 /** The host's view of one connection. */
@@ -176,8 +217,19 @@ class HostError extends Error {
   }
 }
 
+/** The relay's view of an end-to-end encrypted room: ciphertext it stores but cannot read. */
+interface SealedState {
+  epoch: number;
+  verifier: Uint8Array;
+  snapshot: { uptoSeq: number; bytes: Uint8Array } | undefined;
+  /** Every stored update after the snapshot, in sequence order. */
+  entries: SealedEntry[];
+}
+
 interface Room {
   docId: string;
+  /** Set for an end-to-end encrypted room; `doc` then stays empty. */
+  sealed: SealedState | undefined;
   doc: Y.Doc;
   awareness: Awareness;
   members: Set<Peer>;
@@ -332,6 +384,7 @@ export class RoomHost {
     const doc = new Y.Doc({ gc: true });
     const room: Room = {
       docId,
+      sealed: undefined,
       doc,
       awareness: new Awareness(doc),
       members: new Set(),
@@ -350,6 +403,17 @@ export class RoomHost {
       this.#onAwareness(room, changes, origin),
     );
     try {
+      const key = await log.roomKey?.(docId);
+      if (key) {
+        await this.#hydrateSealed(room, key);
+        this.#observer.roomLoaded?.({
+          docId,
+          ms: performance.now() - started,
+          bytes: room.storedBytes,
+          updates: room.sinceSnapshot,
+        });
+        return room;
+      }
       const snapshot = await log.latestSnapshot(docId);
       if (snapshot) {
         Y.applyUpdate(doc, snapshot.bytes);
@@ -386,6 +450,59 @@ export class RoomHost {
       updates: room.sinceSnapshot,
     });
     return room;
+  }
+
+  /** Loads an encrypted room: the ciphertext snapshot and log, as stored. */
+  async #hydrateSealed(room: Room, key: RoomKey): Promise<void> {
+    const { log } = this.#options;
+    const snapshot = await log.latestSnapshot(room.docId);
+    const sealed: SealedState = {
+      epoch: key.epoch,
+      verifier: key.verifier,
+      snapshot: snapshot && { uptoSeq: snapshot.uptoSeq, bytes: snapshot.bytes },
+      entries: [],
+    };
+    room.lastSeq = snapshot?.uptoSeq ?? 0;
+    room.storedBytes = snapshot?.bytes.length ?? 0;
+    for (;;) {
+      const page = await log.readUpdates(room.docId, room.lastSeq);
+      for (const { seq, bytes } of page.updates) {
+        sealed.entries.push({ seq, bytes });
+        room.lastSeq = seq;
+        room.storedBytes += bytes.length;
+      }
+      if (!page.hasMore || page.updates.length === 0) break;
+    }
+    room.sinceSnapshot = sealed.entries.length;
+    room.sealed = sealed;
+  }
+
+  /**
+   * @internal Makes an empty plain room end-to-end encrypted with `verifier` as its key. Runs
+   * under the room lock. Plain members still connected are closed: they cannot read it.
+   */
+  async claim(room: Room, verifier: Uint8Array): Promise<'claimed' | 'refused' | 'failed'> {
+    if (room.failed) return 'failed';
+    if (room.sealed) return 'claimed';
+    const { log } = this.#options;
+    if (room.lastSeq > 0 || !log.claimRoomKey) return 'refused';
+    let claimed: boolean;
+    try {
+      claimed = await log.claimRoomKey(room.docId, verifier);
+    } catch (error) {
+      this.fail(room, error);
+      return 'failed';
+    }
+    if (room.failed) return 'failed';
+    if (!claimed) return 'refused';
+    room.sealed = { epoch: 0, verifier, snapshot: undefined, entries: [] };
+    for (const member of [...room.members]) {
+      if (member.mode !== 'sealed') {
+        member.fail(ErrorCode.KeyRequired, 'document is now end-to-end encrypted');
+      }
+    }
+    this.#logger('info', 'document is end-to-end encrypted', { docId: room.docId });
+    return 'claimed';
   }
 
   #onAwareness(room: Room, changes: AwarenessChanges, origin: unknown): void {
@@ -602,8 +719,11 @@ export class RoomHost {
 
   async #compact(room: Room): Promise<void> {
     await room.lock;
-    // Only eligible rooms get a span: a skipped compaction did no work worth tracing.
-    if (room.failed || room.sinceSnapshot < this.#options.compactAfterUpdates) return;
+    // Only eligible rooms get a span: a skipped compaction did no work worth tracing. Encrypted
+    // rooms are compacted by their clients (SealedSnapshot): the relay cannot read them.
+    if (room.failed || room.sealed || room.sinceSnapshot < this.#options.compactAfterUpdates) {
+      return;
+    }
     const { log } = this.#options;
     const started = performance.now();
     const bytesBefore = room.storedBytes;
@@ -655,6 +775,8 @@ interface AwarenessChanges {
 
 class Peer {
   readonly awarenessIds = new Set<number>();
+  /** Fixed by the first Hello: a connection never switches between plain and encrypted. */
+  mode: 'plain' | 'sealed' | undefined;
   /** Client ids this connection has a parked claim on (see `Room.pendingClaims`). */
   readonly pendingIds = new Set<number>();
   readonly #assembler: ChunkAssembler;
@@ -699,12 +821,8 @@ class Peer {
       return;
     }
     if (!message) return;
-    if (
-      message.type !== MessageType.Hello &&
-      message.type !== MessageType.Update &&
-      message.type !== MessageType.Awareness
-    ) {
-      // Diff, Ack and Error only travel from the relay to clients.
+    if (!CLIENT_MESSAGES.has(message.type)) {
+      // Diff, Ack, Error and their sealed variants only travel from the relay to clients.
       this.fail(ErrorCode.BadMessage, `unexpected message type ${message.type} from a client`);
       return;
     }
@@ -760,9 +878,311 @@ class Peer {
         );
       case MessageType.Awareness:
         return this.#awareness(message.update);
+      case MessageType.SealedHello:
+        return this.host.span('sync.handshake', { 'mergeline.doc_id': this.docId }, () =>
+          this.#sealedHello(
+            message.docId,
+            message.token,
+            message.proof,
+            message.afterSeq,
+            receivedAt,
+          ),
+        );
+      case MessageType.SealedSnapshot:
+        return this.#sealedSnapshot(message.ref, message.uptoSeq, message.snapshot);
+      case MessageType.Rotate:
+        return this.#rotate(message);
       default:
         this.fail(ErrorCode.BadMessage, `unexpected message type ${message.type}`);
     }
+  }
+
+  /** Checks a token, joins the room and returns it; fails the connection and returns undefined. */
+  async #enter(docId: string, token: string): Promise<Room | undefined> {
+    if (docId !== this.docId) {
+      this.fail(ErrorCode.BadMessage, 'Hello is for a different document than the URL');
+      return undefined;
+    }
+    // Every Hello is authorized, so a repeated Hello with a fresh token renews the session and
+    // one with an expired token ends it.
+    const { authorize } = this.host.options;
+    const authorization = authorize ? await authorize(docId, token) : true;
+    if (this.#closed) return undefined;
+    if (authorization === false) {
+      this.fail(ErrorCode.Unauthorized, 'invalid room token');
+      return undefined;
+    }
+    this.#setExpiry(authorization === true ? undefined : authorization.expiresAt);
+    if (this.#room) return this.#room;
+    let room: Room;
+    try {
+      room = await this.host.room(docId);
+    } catch (error) {
+      if (error instanceof HostError) {
+        this.fail(error.code, error.message);
+        return undefined;
+      }
+      this.host.logger('warn', 'could not load document', { docId, error: String(error) });
+      this.fail(ErrorCode.Storage, 'could not load document');
+      return undefined;
+    }
+    if (this.#closed) return undefined;
+    if (room.failed) {
+      this.fail(ErrorCode.Storage, 'storage failure');
+      return undefined;
+    }
+    return room;
+  }
+
+  #join(room: Room): void {
+    if (this.#room) return;
+    clearTimeout(this.#helloTimer);
+    this.#room = room;
+    room.members.add(this);
+    this.host.joined(room);
+  }
+
+  async #sealedHello(
+    docId: string,
+    token: string,
+    proof: Uint8Array,
+    afterSeq: number,
+    receivedAt: number,
+  ): Promise<void> {
+    if (this.mode === 'plain') {
+      this.fail(ErrorCode.BadMessage, 'this session is not end-to-end encrypted');
+      return;
+    }
+    if (proof.length !== PROOF_BYTES) {
+      this.fail(ErrorCode.BadMessage, 'malformed access proof');
+      return;
+    }
+    const verifier = await proofVerifier(proof);
+    const rejoin = this.#room !== undefined;
+    const room = await this.#enter(docId, token);
+    if (!room) return;
+    if (!room.sealed) {
+      const outcome = await this.host.withLock(room, () => this.host.claim(room, verifier));
+      if (this.#closed) return;
+      if (outcome === 'failed') {
+        this.fail(ErrorCode.Storage, 'storage failure');
+        return;
+      }
+      if (outcome === 'refused') {
+        this.fail(ErrorCode.KeyRejected, 'document is not end-to-end encrypted');
+        return;
+      }
+    }
+    const sealed = room.sealed!;
+    if (!constantTimeEqual(verifier, sealed.verifier)) {
+      this.fail(ErrorCode.KeyRejected, 'key does not open this document');
+      return;
+    }
+    if (room.failed) {
+      this.fail(ErrorCode.Storage, 'storage failure');
+      return;
+    }
+    this.mode = 'sealed';
+    this.#join(room);
+    // Computed in the same turn as joining: every later commit is broadcast to this member.
+    const diff = sealedDiff(room, sealed, afterSeq);
+    const sent = await this.#sendPaced(diff);
+    if (sent) {
+      this.host.observer.handshake?.({
+        docId,
+        ms: performance.now() - receivedAt,
+        diffBytes: diff.snapshot.length + diff.entries.reduce((sum, e) => sum + e.bytes.length, 0),
+        rejoin,
+      });
+    }
+    this.#sendRoomAwareness(room);
+  }
+
+  #sendRoomAwareness(room: Room): void {
+    if (room.awareness.getStates().size > 0) {
+      const ids = [...room.awareness.getStates().keys()];
+      this.send({
+        type: MessageType.Awareness,
+        update: encodeAwarenessUpdate(room.awareness, ids),
+      });
+    }
+  }
+
+  /** Reads an envelope header of the given kind; fails the connection if it is not one. */
+  #envelope(bytes: Uint8Array, kind: SealedKind): EnvelopeHeader | undefined {
+    try {
+      const header = readEnvelope(bytes);
+      if (header.kind === kind) return header;
+    } catch {
+      // Reported below.
+    }
+    this.fail(ErrorCode.BadMessage, 'not a sealed envelope of the expected kind');
+    return undefined;
+  }
+
+  #requireSealedRoom(): Room | undefined {
+    const room = this.#requireRoom();
+    if (!room) return undefined;
+    if (this.mode !== 'sealed' || !room.sealed) {
+      this.fail(ErrorCode.BadMessage, 'not an end-to-end encrypted session');
+      return undefined;
+    }
+    return room;
+  }
+
+  async #sealedUpdate(room: Room, ref: number, update: Uint8Array): Promise<void> {
+    const header = this.#envelope(update, SealedKind.Update);
+    if (!header) return;
+    await this.host.withLock(room, async () => {
+      if (room.failed || this.#closed) return;
+      const sealed = room.sealed!;
+      if (header.epoch !== sealed.epoch) {
+        this.fail(ErrorCode.KeyRejected, 'update sealed under another key');
+        return;
+      }
+      // The relay cannot read the update, so it cannot tell a duplicate: a resend after a lost
+      // Ack is stored again, and clients ignore it when they apply it.
+      const seq = await this.#append(room, update);
+      if (seq === undefined) return;
+      sealed.entries.push({ seq, bytes: update });
+      room.lastSeq = Math.max(room.lastSeq, seq);
+      room.sinceSnapshot++;
+      room.storedBytes += update.length;
+      let recipients = 0;
+      for (const member of room.members) {
+        if (member === this) continue;
+        if (member.send({ type: MessageType.Update, ref: seq, update })) recipients++;
+      }
+      this.host.observer.updateCommitted?.({ docId: room.docId, bytes: update.length, recipients });
+      this.send({ type: MessageType.SealedAck, ref, seq });
+    });
+  }
+
+  /** Appends to the log; on failure fails the room and returns undefined. */
+  async #append(room: Room, update: Uint8Array): Promise<number | undefined> {
+    const appendStarted = performance.now();
+    let seq: number;
+    try {
+      seq = await this.host.span('storage.append', { 'mergeline.doc_id': room.docId }, () =>
+        this.host.options.log.appendUpdate(room.docId, update, this.id),
+      );
+    } catch (error) {
+      this.host.observer.append?.({
+        docId: room.docId,
+        ms: performance.now() - appendStarted,
+        ok: false,
+      });
+      this.host.fail(room, error);
+      return undefined;
+    }
+    this.host.observer.append?.({
+      docId: room.docId,
+      ms: performance.now() - appendStarted,
+      ok: true,
+    });
+    return room.failed ? undefined : seq;
+  }
+
+  /** A client's encrypted snapshot: stored if it covers more than the current one. */
+  async #sealedSnapshot(ref: number, uptoSeq: number, snapshot: Uint8Array): Promise<void> {
+    const room = this.#requireSealedRoom();
+    if (!room) return;
+    const header = this.#envelope(snapshot, SealedKind.Snapshot);
+    if (!header) return;
+    await this.host.withLock(room, async () => {
+      if (room.failed || this.#closed) return;
+      const sealed = room.sealed!;
+      const covered = sealed.snapshot?.uptoSeq ?? 0;
+      if (header.epoch !== sealed.epoch || uptoSeq <= covered || uptoSeq > room.lastSeq) {
+        this.send({ type: MessageType.SealedAck, ref, seq: 0 });
+        return;
+      }
+      const { log } = this.host.options;
+      const started = performance.now();
+      const bytesBefore = room.storedBytes;
+      let pruned: number;
+      try {
+        await log.putSnapshot(room.docId, uptoSeq, snapshot);
+        pruned = await log.pruneUpdates(room.docId, uptoSeq);
+      } catch (error) {
+        this.host.fail(room, error);
+        return;
+      }
+      sealed.snapshot = { uptoSeq, bytes: snapshot };
+      sealed.entries = sealed.entries.filter((entry) => entry.seq > uptoSeq);
+      room.sinceSnapshot = sealed.entries.length;
+      room.storedBytes =
+        snapshot.length + sealed.entries.reduce((sum, entry) => sum + entry.bytes.length, 0);
+      this.host.observer.compaction?.({
+        docId: room.docId,
+        ms: performance.now() - started,
+        ok: true,
+        pruned,
+        bytesBefore,
+        bytesAfter: room.storedBytes,
+      });
+      this.send({ type: MessageType.SealedAck, ref, seq: uptoSeq });
+    });
+  }
+
+  /** Replaces the document key; every other connection is closed, their key no longer works. */
+  async #rotate(message: {
+    ref: number;
+    epoch: number;
+    verifier: Uint8Array;
+    uptoSeq: number;
+    snapshot: Uint8Array;
+  }): Promise<void> {
+    const room = this.#requireSealedRoom();
+    if (!room) return;
+    const { ref, epoch, verifier, uptoSeq, snapshot } = message;
+    if (verifier.length !== PROOF_BYTES) {
+      this.fail(ErrorCode.BadMessage, 'malformed key verifier');
+      return;
+    }
+    const header = this.#envelope(snapshot, SealedKind.Snapshot);
+    if (!header) return;
+    await this.host.withLock(room, async () => {
+      if (room.failed || this.#closed) return;
+      const sealed = room.sealed!;
+      const { log } = this.host.options;
+      // Refused unless the snapshot covers everything stored: the client catches up and retries.
+      if (
+        epoch !== sealed.epoch + 1 ||
+        header.epoch !== epoch ||
+        uptoSeq !== room.lastSeq ||
+        !log.rotateRoomKey
+      ) {
+        this.send({ type: MessageType.SealedAck, ref, seq: 0 });
+        return;
+      }
+      let rotated: boolean;
+      try {
+        rotated = await log.rotateRoomKey(room.docId, {
+          fromEpoch: sealed.epoch,
+          epoch,
+          verifier,
+          uptoSeq,
+          snapshot,
+        });
+      } catch (error) {
+        this.host.fail(room, error);
+        return;
+      }
+      if (room.failed) return;
+      if (!rotated) {
+        this.send({ type: MessageType.SealedAck, ref, seq: 0 });
+        return;
+      }
+      room.sealed = { epoch, verifier, snapshot: { uptoSeq, bytes: snapshot }, entries: [] };
+      room.sinceSnapshot = 0;
+      room.storedBytes = snapshot.length;
+      for (const member of [...room.members]) {
+        if (member !== this) member.fail(ErrorCode.KeyRejected, 'document key was rotated');
+      }
+      this.host.logger('info', 'document key rotated', { docId: room.docId, epoch });
+      this.send({ type: MessageType.SealedAck, ref, seq: uptoSeq });
+    });
   }
 
   async #hello(
@@ -771,8 +1191,8 @@ class Peer {
     stateVector: Uint8Array,
     receivedAt: number,
   ): Promise<void> {
-    if (docId !== this.docId) {
-      this.fail(ErrorCode.BadMessage, 'Hello is for a different document than the URL');
+    if (this.mode === 'sealed') {
+      this.fail(ErrorCode.BadMessage, 'this session is end-to-end encrypted');
       return;
     }
     try {
@@ -781,41 +1201,15 @@ class Peer {
       this.fail(ErrorCode.BadMessage, 'malformed state vector');
       return;
     }
-    // Every Hello is authorized, so a repeated Hello with a fresh token renews the session and
-    // one with an expired token ends it.
-    const { authorize } = this.host.options;
-    const authorization = authorize ? await authorize(docId, token) : true;
-    if (this.#closed) return;
-    if (authorization === false) {
-      this.fail(ErrorCode.Unauthorized, 'invalid room token');
+    const rejoin = this.#room !== undefined;
+    const room = await this.#enter(docId, token);
+    if (!room) return;
+    if (room.sealed) {
+      this.fail(ErrorCode.KeyRequired, 'document is end-to-end encrypted');
       return;
     }
-    this.#setExpiry(authorization === true ? undefined : authorization.expiresAt);
-
-    let room = this.#room;
-    const rejoin = room !== undefined;
-    if (!room) {
-      try {
-        room = await this.host.room(docId);
-      } catch (error) {
-        if (error instanceof HostError) {
-          this.fail(error.code, error.message);
-          return;
-        }
-        this.host.logger('warn', 'could not load document', { docId, error: String(error) });
-        this.fail(ErrorCode.Storage, 'could not load document');
-        return;
-      }
-      if (this.#closed) return;
-      if (room.failed) {
-        this.fail(ErrorCode.Storage, 'storage failure');
-        return;
-      }
-      clearTimeout(this.#helloTimer);
-      this.#room = room;
-      room.members.add(this);
-      this.host.joined(room);
-    }
+    this.mode = 'plain';
+    this.#join(room);
     const diff = Y.encodeStateAsUpdate(room.doc, stateVector);
     const sent = await this.#sendPaced({
       type: MessageType.Diff,
@@ -830,13 +1224,7 @@ class Peer {
         rejoin,
       });
     }
-    if (room.awareness.getStates().size > 0) {
-      const ids = [...room.awareness.getStates().keys()];
-      this.send({
-        type: MessageType.Awareness,
-        update: encodeAwarenessUpdate(room.awareness, ids),
-      });
-    }
+    this.#sendRoomAwareness(room);
   }
 
   #setExpiry(expiresAt: number | undefined): void {
@@ -853,12 +1241,17 @@ class Peer {
   async #update(ref: number, update: Uint8Array): Promise<void> {
     const room = this.#requireRoom();
     if (!room) return;
+    if (this.mode === 'sealed') return this.#sealedUpdate(room, ref, update);
     if (isEmptyUpdate(update)) {
       this.send({ type: MessageType.Ack, ref });
       return;
     }
     await this.host.withLock(room, async () => {
       if (room.failed || this.#closed) return;
+      if (room.sealed) {
+        this.fail(ErrorCode.KeyRequired, 'document is end-to-end encrypted');
+        return;
+      }
       // Integrate into the staging copy of the committed state first, so an update that cannot
       // be integrated never reaches the log and poisons every later load.
       let changed: boolean;
@@ -881,27 +1274,8 @@ class Peer {
         this.fail(ErrorCode.TooLarge, 'too many updates with missing dependencies');
         return;
       }
-      let seq: number;
-      const appendStarted = performance.now();
-      try {
-        seq = await this.host.span('storage.append', { 'mergeline.doc_id': room.docId }, () =>
-          this.host.options.log.appendUpdate(room.docId, update, this.id),
-        );
-      } catch (error) {
-        this.host.observer.append?.({
-          docId: room.docId,
-          ms: performance.now() - appendStarted,
-          ok: false,
-        });
-        this.host.fail(room, error);
-        return;
-      }
-      this.host.observer.append?.({
-        docId: room.docId,
-        ms: performance.now() - appendStarted,
-        ok: true,
-      });
-      if (room.failed) return;
+      const seq = await this.#append(room, update);
+      if (seq === undefined) return;
       // Committed: only now does the update become part of the room's state.
       Y.applyUpdate(room.doc, update);
       room.lastSeq = Math.max(room.lastSeq, seq);
@@ -932,6 +1306,11 @@ class Peer {
     } catch (error) {
       if (error instanceof HostError) this.fail(error.code, error.message);
       else this.fail(ErrorCode.BadMessage, 'malformed awareness update');
+      return;
+    }
+    if (this.mode === 'sealed' && !entries.every(isSealedEntry)) {
+      // A presence state in the clear would leak names the room is meant to hide.
+      this.fail(ErrorCode.BadMessage, 'presence states in an encrypted room must be sealed');
       return;
     }
     // One message speaks for each client id at most once; anything else is ambiguous.
@@ -1052,6 +1431,39 @@ class Peer {
   }
 }
 
+const CLIENT_MESSAGES = new Set<number>([
+  MessageType.Hello,
+  MessageType.Update,
+  MessageType.Awareness,
+  MessageType.SealedHello,
+  MessageType.SealedSnapshot,
+  MessageType.Rotate,
+]);
+
+/** The SealedDiff for a client that has applied everything up to `afterSeq`. */
+function sealedDiff(room: Room, sealed: SealedState, afterSeq: number): SealedDiffMessage {
+  // A client ahead of the relay (its storage was reset) starts over.
+  let from = afterSeq > room.lastSeq ? 0 : afterSeq;
+  const snapshot =
+    sealed.snapshot && (from === 0 || from < sealed.snapshot.uptoSeq) ? sealed.snapshot : undefined;
+  if (snapshot) from = Math.max(from, snapshot.uptoSeq);
+  return {
+    type: MessageType.SealedDiff,
+    epoch: sealed.epoch,
+    lastSeq: room.lastSeq,
+    sinceSnapshot: sealed.entries.length,
+    snapshotSeq: snapshot?.uptoSeq ?? 0,
+    snapshot: snapshot?.bytes ?? new Uint8Array(),
+    entries: sealed.entries.filter((entry) => entry.seq > from),
+  };
+}
+
+function isSealedEntry(entry: AwarenessEntry): boolean {
+  return (
+    entry.state === null || sealedAwarenessEnvelope(strictUtf8.decode(entry.json)) !== undefined
+  );
+}
+
 /** Bytes a queued client message holds in memory (fields plus a fixed overhead). */
 function messageSize(message: Message): number {
   const overhead = 64;
@@ -1061,6 +1473,12 @@ function messageSize(message: Message): number {
       return overhead + message.update.length;
     case MessageType.Hello:
       return overhead + message.stateVector.length + message.token.length + message.docId.length;
+    case MessageType.SealedHello:
+      return overhead + message.proof.length + message.token.length + message.docId.length;
+    case MessageType.SealedSnapshot:
+      return overhead + message.snapshot.length;
+    case MessageType.Rotate:
+      return overhead + message.snapshot.length + message.verifier.length;
     default:
       return overhead;
   }
@@ -1236,6 +1654,35 @@ export class MemoryUpdateLog implements UpdateLog {
     const before = doc.updates.length;
     doc.updates = doc.updates.filter((update) => update.seq > uptoSeq);
     return Promise.resolve(before - doc.updates.length);
+  }
+
+  readonly #keys = new Map<string, RoomKey>();
+
+  roomKey(docId: string): Promise<RoomKey | undefined> {
+    return Promise.resolve(this.#keys.get(docId));
+  }
+
+  claimRoomKey(docId: string, verifier: Uint8Array): Promise<boolean> {
+    const doc = this.#doc(docId);
+    if (this.#keys.has(docId) || doc.lastSeq > 0 || doc.snapshot) return Promise.resolve(false);
+    this.#keys.set(docId, { epoch: 0, verifier: verifier.slice() });
+    return Promise.resolve(true);
+  }
+
+  rotateRoomKey(docId: string, rotation: KeyRotation): Promise<boolean> {
+    const key = this.#keys.get(docId);
+    if (key?.epoch !== rotation.fromEpoch) return Promise.resolve(false);
+    this.#keys.set(docId, { epoch: rotation.epoch, verifier: rotation.verifier.slice() });
+    const doc = this.#doc(docId);
+    doc.snapshot = { uptoSeq: rotation.uptoSeq, bytes: rotation.snapshot.slice() };
+    doc.updates = doc.updates.filter((update) => update.seq > rotation.uptoSeq);
+    return Promise.resolve(true);
+  }
+
+  /** Every stored byte string of a document: its snapshot and its updates. */
+  storedBytes(docId: string): Uint8Array[] {
+    const doc = this.#doc(docId);
+    return [...(doc.snapshot ? [doc.snapshot.bytes] : []), ...doc.updates.map((u) => u.bytes)];
   }
 
   /** Number of stored updates for a document (after pruning). */
