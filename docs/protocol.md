@@ -45,9 +45,9 @@ End-to-end encrypted documents use five more types, described in
 | Type | Name           | Direction      | Fields                                                                                                                                                                                                   |
 | ---- | -------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 7    | SealedHello    | client → relay | `docId: string`, `token: string`, `proof: bytes`, `afterSeq: uint`                                                                                                                                       |
-| 8    | SealedDiff     | relay → client | `epoch: uint`, `lastSeq: uint`, `sinceSnapshot: uint`, `snapshotSeq: uint`, `snapshot: bytes`, `checkSeq: uint`, `check: bytes`, `count: uint`, `count × (seq: uint, bytes: bytes)`, `more: u8` (0 or 1) |
+| 8    | SealedDiff     | relay → client | `epoch: uint`, `lastSeq: uint`, `sinceSnapshot: uint`, `snapshotSeq: uint`, `baseDigest: bytes`, `snapshot: bytes`, `checkSeq: uint`, `check: bytes`, `count: uint`, `count × (seq: uint, bytes: bytes)`, `more: u8` (0 or 1) |
 | 9    | SealedAck      | relay → client | `ref: uint`, `seq: uint`, `status: u8` (0 stored, 1 stale, 2 refused)                                                                                                                                    |
-| 10   | SealedSnapshot | client → relay | `ref: uint`, `uptoSeq: uint`, `baseSeq: uint`, `snapshot: bytes`                                                                                                                                         |
+| 10   | SealedSnapshot | client → relay | `ref: uint`, `uptoSeq: uint`, `baseSeq: uint`, `baseDigest: bytes`, `snapshot: bytes`                                                                                                                                         |
 | 11   | Rotate         | client → relay | `ref: uint`, `epoch: uint`, `verifier: bytes`, `uptoSeq: uint`, `snapshot: bytes`                                                                                                                        |
 
 - **Hello** opens a session (and may be repeated to resynchronise or to renew the token). `docId`
@@ -275,19 +275,22 @@ stay in the browser. A plain Hello to a claimed document gets `KeyRequired`, and
 plain members with that error when a document is claimed. Each connection uses one kind of Hello.
 
 **Stored state.** For an encrypted room the relay keeps a **recovery base** (`baseSeq`: a
-snapshot, or 0 for the start of the log), **every update after the base**, and the **newest
-checkpoint** (a client snapshot newer than the base, if any). The relay cannot read a snapshot,
-so it never lets one replace history it could not rebuild: the base and the log after it always
-reconstruct the document without trusting the newest checkpoint.
+snapshot sequence, or 0 at the start of the log), **every update after the base**, and the
+**newest checkpoint** (a client snapshot newer than the base, if any). During ordinary
+compaction, the relay keeps the current or previously checked base and the log after it.
+A key rotation replaces that history with the rotation snapshot.
 
 **Handshake.** Instead of a state vector, the client sends `afterSeq`, the highest sequence
 number up to which it has applied every stored update. A client that is new (`afterSeq = 0`) or
 behind the base **rebuilds**: `SealedDiff` carries the base (`snapshotSeq`, `snapshot`), every
-update after it, and the newest checkpoint as `check` (`checkSeq`). Any other client gets the
-updates after `afterSeq`; `checkSeq` always names the newest checkpoint. A rebuilding client
-applies the base and the updates, then opens `check` and verifies that it holds the whole history
-up to `checkSeq`; only a checkpoint that passes is applied (it may carry its author's unsent
-edits) and may become the next base. Updates are sent up to a byte budget per message
+update after it, and the newest checkpoint as `check` when one exists. Any other client gets the
+updates after `afterSeq`. Every page reports the recovery base in `snapshotSeq` and the newest
+checkpoint in `checkSeq`. When no newer checkpoint exists, both fields report the recovery base.
+Each `SealedDiff` puts `baseDigest` immediately after `snapshotSeq`. It is a byte string containing
+the SHA-256 digest of the recovery base envelope, or empty when the base is the start of the log.
+A rebuilding client applies the base and the updates, then opens `check` and verifies that it
+holds the whole history up to `checkSeq`. A checkpoint that passes is applied and may become
+the next base. It can also carry its author's unsent edits. Updates are sent up to a byte budget per message
 (`more = 1`: ask again with `afterSeq` = the last entry's `seq`), so a large history never has to
 fit one message. The client then sends what the relay lacks: after a first download it knows the
 relay's content and sends exactly the difference; otherwise it sends its unacknowledged queue as
@@ -304,17 +307,22 @@ compacts, and sends it again once a snapshot freed space.
 
 **Compaction.** The relay never compacts an encrypted room. A client that has applied every
 stored update (no gap, no envelope that failed to open) and sees at least 200 updates after the
-newest checkpoint uploads `SealedSnapshot { uptoSeq = lastSeq, baseSeq }`, its document encrypted
-as a snapshot envelope bound to `uptoSeq`. `baseSeq` names the checkpoint its document was checked
-against: the newest checkpoint, or the base when the newest failed its check (then the upload
-replaces it, without waiting for 200 updates). The relay answers `status: stale` unless the
-envelope is of the current epoch, `baseSeq` is its base or newest checkpoint, and
-`baseSeq < uptoSeq <= lastSeq`; `status: refused` when the snapshot covers fewer than
+newest checkpoint uploads `SealedSnapshot { uptoSeq = lastSeq, baseSeq, baseDigest }` with
+the encrypted document as a snapshot envelope bound to `uptoSeq`. `baseSeq` names the checkpoint
+used to check the client's document. A client can name a checkpoint it verified against the log or stored itself. It uses the
+recovery base if it has neither. If the newest checkpoint fails verification, the client tries
+to replace it without waiting for 200 updates. The relay answers `status: stale` unless the
+envelope is of the current epoch, `baseSeq` is its base or newest checkpoint, `baseDigest`
+matches that exact envelope, and `baseSeq < uptoSeq <= lastSeq`. The request puts the digest byte
+string immediately after `baseSeq`, before the snapshot envelope. An empty digest names the
+start of the log when there is no base envelope. These sealed frame layouts require peers to be
+updated together. The relay answers `status: refused` when the snapshot covers fewer than
 `minSnapshotUpdates` updates past its base, comes within `minSnapshotIntervalMs` of the last one,
 or exceeds the room's snapshot byte budget (`snapshotBytesPerHour`). Otherwise, in one storage
 transaction, it stores the snapshot, makes `baseSeq` the base, and deletes every other snapshot
 and the updates up to the base: one generation of history stays recoverable behind every
-snapshot.
+snapshot. A client backs off after either a stale or refused answer. After a stale answer, it
+also refreshes its view of the relay's checkpoints.
 
 **Presence.** Awareness messages keep their format; in an encrypted room every state must be
 `null` or `{"e": "<base64url envelope>"}`, else `BadMessage`. Ownership, rate limits, timeouts and

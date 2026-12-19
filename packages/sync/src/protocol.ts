@@ -151,18 +151,15 @@ export interface SealedDiffMessage {
   lastSeq: number;
   /** Updates stored after the latest snapshot, so clients know when to compact. */
   sinceSnapshot: number;
-  /**
-   * Sequence number the snapshot covers: the room's recovery base, the oldest checkpoint the
-   * relay keeps. 0 with an empty snapshot when none is sent.
-   */
+  /** Sequence of the room's recovery base, whether or not its snapshot is sent. */
   snapshotSeq: number;
+  /** SHA-256 of the recovery base envelope, empty at the start of the log. */
+  baseDigest: Uint8Array;
   /** An envelope of kind snapshot, or empty when the client is past the recovery base. */
   snapshot: Uint8Array;
-  /**
-   * The newest checkpoint, when it is newer than the base and the base is sent: not applied, but
-   * checked against the history it claims to cover before a client compacts on top of it.
-   */
+  /** Sequence of the newest checkpoint, or the recovery base when there is no newer one. */
   checkSeq: number;
+  /** Newest checkpoint envelope, sent only during a rebuild and verified before use. */
   check: Uint8Array;
   /** Updates after `max(afterSeq, snapshotSeq)`, in sequence order, up to a byte budget. */
   entries: SealedEntry[];
@@ -184,14 +181,16 @@ export interface SealedAckMessage {
 
 /**
  * Client → relay: an encrypted snapshot covering every update up to `uptoSeq`. `baseSeq` names the
- * checkpoint the client's document was built from and checked against (0 = the start of the log):
- * the relay keeps it, and every update after it, as the recovery base.
+ * checkpoint the client names as the recovery base. The relay keeps it and every update after
+ * it. Sequence 0 with an empty digest names the start of the log.
  */
 export interface SealedSnapshotMessage {
   type: typeof MessageType.SealedSnapshot;
   ref: number;
   uptoSeq: number;
   baseSeq: number;
+  /** SHA-256 of the named checkpoint envelope, empty at the start of the log. */
+  baseDigest: Uint8Array;
   snapshot: Uint8Array;
 }
 
@@ -279,6 +278,7 @@ export function encodeMessage(message: Message): Uint8Array {
       writeUint(encoder, message.lastSeq);
       writeUint(encoder, message.sinceSnapshot);
       writeUint(encoder, message.snapshotSeq);
+      encoding.writeVarUint8Array(encoder, message.baseDigest);
       encoding.writeVarUint8Array(encoder, message.snapshot);
       writeUint(encoder, message.checkSeq);
       encoding.writeVarUint8Array(encoder, message.check);
@@ -298,6 +298,7 @@ export function encodeMessage(message: Message): Uint8Array {
       writeUint(encoder, message.ref);
       writeUint(encoder, message.uptoSeq);
       writeUint(encoder, message.baseSeq);
+      encoding.writeVarUint8Array(encoder, message.baseDigest);
       encoding.writeVarUint8Array(encoder, message.snapshot);
       break;
     case MessageType.Rotate:
@@ -375,6 +376,7 @@ function decodeBody(decoder: decoding.Decoder, type: number): Message {
       const lastSeq = readUint(decoder);
       const sinceSnapshot = readUint(decoder);
       const snapshotSeq = readUint(decoder);
+      const baseDigest = readDigest(decoder);
       const snapshot = readBytes(decoder);
       const checkSeq = readUint(decoder);
       const check = readBytes(decoder);
@@ -393,6 +395,7 @@ function decodeBody(decoder: decoding.Decoder, type: number): Message {
         lastSeq,
         sinceSnapshot,
         snapshotSeq,
+        baseDigest,
         snapshot,
         checkSeq,
         check,
@@ -414,6 +417,7 @@ function decodeBody(decoder: decoding.Decoder, type: number): Message {
         ref: readUint(decoder),
         uptoSeq: readUint(decoder),
         baseSeq: readUint(decoder),
+        baseDigest: readDigest(decoder),
         snapshot: readBytes(decoder),
       };
     case MessageType.Rotate:
@@ -435,6 +439,12 @@ function readBytes(decoder: decoding.Decoder): Uint8Array {
   const length = decoding.readVarUint(decoder);
   if (length > decoder.arr.length - decoder.pos) throw new ProtocolError('truncated byte field');
   return decoding.readUint8Array(decoder, length).slice();
+}
+
+function readDigest(decoder: decoding.Decoder): Uint8Array {
+  const digest = readBytes(decoder);
+  if (digest.length !== 0 && digest.length !== 32) throw new ProtocolError('invalid base digest');
+  return digest;
 }
 
 function readUint(decoder: decoding.Decoder): number {

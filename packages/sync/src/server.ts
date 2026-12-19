@@ -10,6 +10,7 @@ import {
   readEnvelope,
   SealedKind,
   sealedAwarenessEnvelope,
+  sha256,
   type EnvelopeHeader,
 } from './e2e.js';
 import {
@@ -72,9 +73,9 @@ export interface UpdateLog {
     uptoSeq: number,
   ): Promise<{ uptoSeq: number; bytes: Uint8Array } | undefined>;
   /**
-   * In one transaction, and only while the key is at `checkpoint.epoch`: stores the snapshot,
-   * makes `baseSeq` the recovery base, deletes every other snapshot and the updates up to the
-   * base. Returns whether it did.
+   * In one transaction, checks the epoch and exact base bytes, stores the snapshot, makes
+   * `baseSeq` the recovery base, and deletes the superseded snapshots and updates up to the base.
+   * Returns whether it did.
    */
   putSealedSnapshot?(docId: string, checkpoint: SealedCheckpoint): Promise<boolean>;
 }
@@ -97,6 +98,8 @@ export interface SealedCheckpoint {
   epoch: number;
   /** The checkpoint kept as the recovery base. */
   baseSeq: number;
+  /** The base snapshot matched by the relay, or undefined at the start of the log. */
+  baseSnapshot: Uint8Array | undefined;
   uptoSeq: number;
   snapshot: Uint8Array;
 }
@@ -269,6 +272,11 @@ class HostError extends Error {
 interface Checkpoint {
   uptoSeq: number;
   bytes: Uint8Array;
+  digest: Uint8Array;
+}
+
+async function makeCheckpoint(uptoSeq: number, bytes: Uint8Array): Promise<Checkpoint> {
+  return { uptoSeq, bytes, digest: await sha256(bytes) };
 }
 
 /**
@@ -525,10 +533,10 @@ export class RoomHost {
     const base =
       latest?.uptoSeq === key.baseSeq ? latest : await log.snapshotAt?.(room.docId, key.baseSeq);
     const sealed = newSealedState(key, this.#options.snapshotBytesPerHour);
-    sealed.base = base && { uptoSeq: base.uptoSeq, bytes: base.bytes };
+    sealed.base = base && (await makeCheckpoint(base.uptoSeq, base.bytes));
     sealed.latest =
       latest && latest.uptoSeq > key.baseSeq
-        ? { uptoSeq: latest.uptoSeq, bytes: latest.bytes }
+        ? await makeCheckpoint(latest.uptoSeq, latest.bytes)
         : undefined;
     room.lastSeq = Math.max(key.baseSeq, latest?.uptoSeq ?? 0);
     for (;;) {
@@ -921,6 +929,7 @@ class Peer {
           message.ref,
           message.uptoSeq,
           message.baseSeq,
+          message.baseDigest,
           message.snapshot,
         );
       case MessageType.Rotate:
@@ -1141,6 +1150,7 @@ class Peer {
     ref: number,
     uptoSeq: number,
     baseSeq: number,
+    baseDigest: Uint8Array,
     snapshot: Uint8Array,
   ): Promise<void> {
     const room = this.#requireSealedRoom();
@@ -1152,7 +1162,10 @@ class Peer {
       const sealed = room.sealed!;
       const ack = (status: AckStatus, seq = 0) =>
         this.send({ type: MessageType.SealedAck, ref, seq, status });
-      const knownBase = baseSeq === sealed.baseSeq || baseSeq === sealed.latest?.uptoSeq;
+      const base = baseSeq === sealed.baseSeq ? sealed.base : sealed.latest;
+      const knownBase = base
+        ? baseSeq === base.uptoSeq && constantTimeEqual(baseDigest, base.digest)
+        : baseSeq === 0 && sealed.baseSeq === 0 && baseDigest.length === 0;
       if (
         header.epoch !== sealed.epoch ||
         !knownBase ||
@@ -1181,10 +1194,13 @@ class Peer {
       }
       const bytesBefore = room.storedBytes;
       let stored: boolean;
+      const latest = await makeCheckpoint(uptoSeq, snapshot);
+      if (this.#closed || room.failed) return;
       try {
         stored = await log.putSealedSnapshot(room.docId, {
           epoch: sealed.epoch,
           baseSeq,
+          baseSnapshot: base?.bytes,
           uptoSeq,
           snapshot,
         });
@@ -1197,11 +1213,10 @@ class Peer {
         ack(AckStatus.Stale);
         return;
       }
-      const base = baseSeq === sealed.baseSeq ? sealed.base : sealed.latest;
       const before = sealed.entries.length;
       sealed.baseSeq = baseSeq;
       sealed.base = base;
-      sealed.latest = { uptoSeq, bytes: snapshot };
+      sealed.latest = latest;
       sealed.entries = sealed.entries.filter((entry) => entry.seq > baseSeq);
       sealed.snapshotAt = now;
       sealed.snapshotBudget -= snapshot.length;
@@ -1250,6 +1265,8 @@ class Peer {
         ack(AckStatus.Stale);
         return;
       }
+      const base = await makeCheckpoint(uptoSeq, snapshot);
+      if (this.#closed || room.failed) return;
       let rotated: boolean;
       try {
         rotated = await log.rotateRoomKey(room.docId, {
@@ -1272,7 +1289,7 @@ class Peer {
         { epoch, verifier, baseSeq: uptoSeq },
         this.host.options.snapshotBytesPerHour,
       );
-      next.base = { uptoSeq, bytes: snapshot };
+      next.base = base;
       room.sealed = next;
       updateSealedSize(room, next);
       for (const member of [...room.members]) {
@@ -1580,9 +1597,10 @@ function sealedDiff(
     epoch: sealed.epoch,
     lastSeq: room.lastSeq,
     sinceSnapshot: sealed.entries.filter((entry) => entry.seq > newest).length,
-    snapshotSeq: base?.uptoSeq ?? 0,
+    snapshotSeq: sealed.baseSeq,
+    baseDigest: sealed.base?.digest ?? new Uint8Array(),
     snapshot: base?.bytes ?? new Uint8Array(),
-    checkSeq: check?.uptoSeq ?? 0,
+    checkSeq: newest,
     check: check?.bytes ?? new Uint8Array(),
     entries,
     more,
@@ -1640,7 +1658,7 @@ function messageSize(message: Message): number {
     case MessageType.SealedHello:
       return overhead + message.proof.length + message.token.length + message.docId.length;
     case MessageType.SealedSnapshot:
-      return overhead + message.snapshot.length;
+      return overhead + message.snapshot.length + message.baseDigest.length;
     case MessageType.Rotate:
       return overhead + message.snapshot.length + message.verifier.length;
     default:
@@ -1857,9 +1875,18 @@ export class MemoryUpdateLog implements UpdateLog {
 
   putSealedSnapshot(docId: string, checkpoint: SealedCheckpoint): Promise<boolean> {
     const key = this.#keys.get(docId);
-    if (key?.epoch !== checkpoint.epoch) return Promise.resolve(false);
-    key.baseSeq = checkpoint.baseSeq;
+    if (key?.epoch !== checkpoint.epoch || checkpoint.uptoSeq <= checkpoint.baseSeq) {
+      return Promise.resolve(false);
+    }
     const doc = this.#doc(docId);
+    const base = doc.snapshots.find(({ uptoSeq }) => uptoSeq === checkpoint.baseSeq)?.bytes;
+    const expected = checkpoint.baseSnapshot;
+    const matches =
+      base && expected
+        ? constantTimeEqual(base, expected)
+        : !base && !expected && checkpoint.baseSeq === 0;
+    if (!matches) return Promise.resolve(false);
+    key.baseSeq = checkpoint.baseSeq;
     doc.snapshots = [
       ...doc.snapshots.filter(
         (s) => s.uptoSeq === checkpoint.baseSeq && s.uptoSeq !== checkpoint.uptoSeq,

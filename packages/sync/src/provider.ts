@@ -123,6 +123,11 @@ export class RotationOutcomeUnknownError extends Error {
   override readonly name = 'RotationOutcomeUnknownError';
 }
 
+interface CheckpointIdentity {
+  seq: number;
+  digest: Uint8Array;
+}
+
 interface Rotation {
   ref: number;
   next: DocumentCipher;
@@ -245,12 +250,15 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   #download: Download | undefined;
   #snapshotRef: number | undefined;
   /** The base the pending snapshot names. */
-  #snapshotBase = 0;
+  #snapshotBase: CheckpointIdentity = { seq: 0, digest: new Uint8Array() };
+  #snapshotDigest = new Uint8Array();
   #compactNotBefore = 0;
   #compactRetry: ReturnType<typeof setTimeout> | undefined;
   /** The relay's recovery base and newest checkpoint, as last learnt. */
-  #relayBase = 0;
+  #relayBase: CheckpointIdentity = { seq: 0, digest: new Uint8Array() };
   #relayLatest = 0;
+  /** Latest checkpoint this provider verified against the log or uploaded itself. */
+  #checkedCheckpoint: CheckpointIdentity | undefined;
   /** The newest checkpoint failed its check: the next snapshot replaces it, keeping the base. */
   #badLatest = false;
   /** The relay refused an update because the room is full: compact, then resend. */
@@ -717,14 +725,15 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     const cipher = this.#cipher!;
     switch (message.type) {
       case MessageType.SealedDiff: {
+        const generation = this.#generation;
         const done = await this.#applySealedDiff(cipher, message);
+        if (generation !== this.#generation) return;
         if (!done) {
           // Paged: ask for the rest, after the last entry received.
           this.#sendHello(message.entries.at(-1)?.seq ?? this.#cursor);
           return;
         }
         this.#diffArrived();
-        const generation = this.#generation;
         const firstSync = !this.#handshaken;
         this.emit('accepted', []);
         this.#enqueueWork(() => this.#flushSealed(generation, firstSync));
@@ -811,6 +820,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       this.#failedBase = 0;
       this.#helloAfterSeq = 0;
       this.#knownSeq = 0;
+      this.#checkedCheckpoint = undefined;
       this.#download = undefined;
     }
     this.#epoch = diff.epoch;
@@ -828,7 +838,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       };
       this.#download = download;
     }
-    const rebuild = diff.snapshot.length > 0 || diff.check.length > 0 || diff.snapshotSeq > 0;
+    const rebuild = diff.snapshot.length > 0 || diff.check.length > 0;
     if (rebuild) {
       // A rebuild from the recovery base (possibly restarted because the relay compacted).
       download.history?.destroy();
@@ -875,7 +885,9 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     }
     this.#knownSeq = Math.max(this.#knownSeq, diff.lastSeq);
     this.#sinceSnapshot = diff.sinceSnapshot;
+    if (this.#relayLatest !== diff.checkSeq) this.#badLatest = false;
     this.#relayLatest = diff.checkSeq;
+    this.#relayBase = { seq: diff.snapshotSeq, digest: diff.baseDigest };
     if (forDoc.length > 0) this.#applyAll(this.doc, forDoc);
     if (download.relayDoc) for (const update of forRelay) Y.applyUpdate(download.relayDoc, update);
     if (download.history) for (const update of forHistory) Y.applyUpdate(download.history, update);
@@ -883,17 +895,21 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
 
     // Complete. Check the newest checkpoint against the history it claims to cover.
     this.#download = undefined;
-    if (download.baseSeq !== undefined) this.#relayBase = download.baseSeq;
     if (download.check) {
       const verdict = await this.#checkCheckpoint(cipher, diff.epoch, download);
       if (verdict.ok) {
+        this.#checkedCheckpoint = {
+          seq: download.check.seq,
+          digest: await sha256(download.check.bytes),
+        };
         this.#badLatest = false;
         // Whatever it holds beyond the log (its author's unsent edits) arrives anyway; applying
         // it now also repairs a recovery base that lost something.
         this.#applyAll(this.doc, [verdict.plain]);
         if (download.relayDoc) Y.applyUpdate(download.relayDoc, verdict.plain);
       } else if (verdict.checked) {
-        this.#badLatest = true;
+        this.#checkedCheckpoint = undefined;
+        this.#badLatest = download.check.seq === this.#relayLatest;
         this.#reportLocal(
           `the snapshot stored for update ${download.check.seq} lacks part of the history it ` +
             'covers; it is not used, and the next snapshot from this browser replaces it',
@@ -1027,8 +1043,8 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     this.#failedSeqs.clear();
     this.#failedBase = 0;
     this.#sinceSnapshot = 0;
-    this.#relayBase = rotation.uptoSeq;
     this.#relayLatest = rotation.uptoSeq;
+    this.#checkedCheckpoint = undefined;
     this.#badLatest = false;
     // The next Diff flushes what was held back and announces our presence under the new key.
     this.#handshaken = false;
@@ -1097,30 +1113,40 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
   /**
    * Client-side compaction: the relay cannot read the document, so a caught-up client uploads
    * an encrypted snapshot covering everything stored. It names the checkpoint its document was
-   * checked against as the base (the newest one, or the base when the newest failed its check);
-   * the relay keeps that base and the log after it, so one bad snapshot never loses history.
+   * checked against as the base, falling back to the recovery base when necessary.
+   * The relay keeps that base and the log after it, so one bad snapshot never loses history.
    * Nothing is uploaded while any stored update failed to open.
    */
   async #compact(): Promise<void> {
     const cipher = this.#cipher;
     if (!cipher || !this.#transport || !this.#handshaken || this.#rotation) return;
-    if (this.#snapshotRef !== undefined || !this.#compactionDue) return;
+    if (this.#awaitingDiff || this.#snapshotRef !== undefined || !this.#compactionDue) return;
     if (Date.now() < this.#compactNotBefore) return;
     if (this.#cursor === 0 || this.#cursor !== this.#knownSeq || this.undecryptable > 0) return;
-    const baseSeq = this.#badLatest ? this.#relayBase : this.#relayLatest;
-    if (this.#cursor <= baseSeq) return;
+    const checked = this.#checkedCheckpoint;
+    const base = checked && checked.seq === this.#relayLatest ? checked : this.#relayBase;
+    if (this.#cursor <= base.seq) return;
     const generation = this.#generation;
     const uptoSeq = this.#cursor;
     const ref = this.#nextRef++;
     this.#snapshotRef = ref;
-    this.#snapshotBase = baseSeq;
+    this.#snapshotBase = base;
     const snapshot = await cipher.sealSnapshot(
       this.#epoch,
       uptoSeq,
       Y.encodeStateAsUpdate(this.doc),
     );
+    const digest = await sha256(snapshot);
     if (generation !== this.#generation || this.#snapshotRef !== ref) return;
-    this.#send({ type: MessageType.SealedSnapshot, ref, uptoSeq, baseSeq, snapshot });
+    this.#snapshotDigest = digest;
+    this.#send({
+      type: MessageType.SealedSnapshot,
+      ref,
+      uptoSeq,
+      baseSeq: base.seq,
+      baseDigest: base.digest,
+      snapshot,
+    });
   }
 
   #snapshotAnswered(status: AckStatus, seq: number): void {
@@ -1128,6 +1154,7 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     if (status === AckStatus.Stored) {
       this.#relayBase = this.#snapshotBase;
       this.#relayLatest = seq;
+      this.#checkedCheckpoint = { seq, digest: this.#snapshotDigest };
       this.#badLatest = false;
       this.#sinceSnapshot = Math.max(0, this.#knownSeq - seq);
       if (this.#quotaBlocked) {
@@ -1137,15 +1164,13 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
       }
       return;
     }
-    if (status === AckStatus.Stale) {
-      // Another client compacted meanwhile: learn the relay's checkpoints again.
-      if (!this.#awaitingDiff) this.#sendHello();
-      return;
-    }
-    // A relay limit (rate, size): try again later.
     this.#compactNotBefore = Date.now() + SNAPSHOT_RETRY_MS;
     clearTimeout(this.#compactRetry);
     this.#compactRetry = setTimeout(() => this.#scheduleCompaction(), SNAPSHOT_RETRY_MS);
+    if (status === AckStatus.Stale) {
+      this.#checkedCheckpoint = undefined;
+      if (!this.#awaitingDiff) this.#sendHello();
+    }
   }
 
   #handle(message: Message): void {
