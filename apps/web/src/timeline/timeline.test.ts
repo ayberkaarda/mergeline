@@ -522,7 +522,9 @@ describe('grouping updates into operations', () => {
     const timeline = buildTimeline(recorder.capture());
     expect(timeline.ops).toHaveLength(200_000);
     expect(timeline.duration).toBeGreaterThan(200_000 * OP_GAP_MS);
-  });
+    // Recording 200,000 edits takes several seconds on a shared runner; this test is about
+    // correctness at that size, not speed.
+  }, 60_000);
 });
 
 const history = (patch: Partial<History>): History => ({
