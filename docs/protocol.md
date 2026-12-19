@@ -42,13 +42,13 @@ bytes are rejected. Text frames are not part of the protocol; the relay closes t
 End-to-end encrypted documents use five more types, described in
 [End-to-end encrypted rooms](#end-to-end-encrypted-rooms):
 
-| Type | Name           | Direction      | Fields                                                                                                                                            |
-| ---- | -------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 7    | SealedHello    | client → relay | `docId: string`, `token: string`, `proof: bytes`, `afterSeq: uint`                                                                                |
-| 8    | SealedDiff     | relay → client | `epoch: uint`, `lastSeq: uint`, `sinceSnapshot: uint`, `snapshotSeq: uint`, `snapshot: bytes`, `count: uint`, `count × (seq: uint, bytes: bytes)` |
-| 9    | SealedAck      | relay → client | `ref: uint`, `seq: uint`                                                                                                                          |
-| 10   | SealedSnapshot | client → relay | `ref: uint`, `uptoSeq: uint`, `snapshot: bytes`                                                                                                   |
-| 11   | Rotate         | client → relay | `ref: uint`, `epoch: uint`, `verifier: bytes`, `uptoSeq: uint`, `snapshot: bytes`                                                                 |
+| Type | Name           | Direction      | Fields                                                                                                                                                                                                   |
+| ---- | -------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 7    | SealedHello    | client → relay | `docId: string`, `token: string`, `proof: bytes`, `afterSeq: uint`                                                                                                                                       |
+| 8    | SealedDiff     | relay → client | `epoch: uint`, `lastSeq: uint`, `sinceSnapshot: uint`, `snapshotSeq: uint`, `snapshot: bytes`, `checkSeq: uint`, `check: bytes`, `count: uint`, `count × (seq: uint, bytes: bytes)`, `more: u8` (0 or 1) |
+| 9    | SealedAck      | relay → client | `ref: uint`, `seq: uint`, `status: u8` (0 stored, 1 stale, 2 refused)                                                                                                                                    |
+| 10   | SealedSnapshot | client → relay | `ref: uint`, `uptoSeq: uint`, `baseSeq: uint`, `snapshot: bytes`                                                                                                                                         |
+| 11   | Rotate         | client → relay | `ref: uint`, `epoch: uint`, `verifier: bytes`, `uptoSeq: uint`, `snapshot: bytes`                                                                                                                        |
 
 - **Hello** opens a session (and may be repeated to resynchronise or to renew the token). `docId`
   must match the URL; `token` is the room token; `stateVector` is `Y.encodeStateVector(doc)`.
@@ -275,25 +275,47 @@ claims it (epoch 0, the proof's hash as verifier); later ones must carry a match
 connected when a document is claimed are closed with it. A client never switches between the two
 kinds of Hello on one connection.
 
+**Stored state.** For an encrypted room the relay keeps a **recovery base** (`baseSeq`: a
+snapshot, or 0 for the start of the log), **every update after the base**, and the **newest
+checkpoint** (a client snapshot newer than the base, if any). The relay cannot read a snapshot,
+so it never lets one replace history it could not rebuild: the base and the log after it always
+reconstruct the document without trusting the newest checkpoint.
+
 **Handshake.** Instead of a state vector, the client sends `afterSeq`, the highest sequence
-number up to which it has applied every stored update. `SealedDiff` carries the latest snapshot
-(only if the client is behind it, or on a first download) and every stored update after
-`max(afterSeq, snapshotSeq)`, plus the relay's `lastSeq` and the number of updates after the
-snapshot. The client then sends what the relay lacks: after a first download it knows the relay's
-content and sends exactly the difference; otherwise it sends its unacknowledged queue as one
-update. A gap in the sequence numbers it receives (a lost frame) triggers another `SealedHello`.
+number up to which it has applied every stored update. A client that is new (`afterSeq = 0`) or
+behind the base **rebuilds**: `SealedDiff` carries the base (`snapshotSeq`, `snapshot`), every
+update after it, and the newest checkpoint as `check` (`checkSeq`). Any other client gets the
+updates after `afterSeq`; `checkSeq` always names the newest checkpoint. A rebuilding client
+applies the base and the updates, then opens `check` and verifies that it holds the whole history
+up to `checkSeq`; only a checkpoint that passes is applied (it may carry its author's unsent
+edits) and may become the next base. Updates are sent up to a byte budget per message
+(`more = 1`: ask again with `afterSeq` = the last entry's `seq`), so a large history never has to
+fit one message. The client then sends what the relay lacks: after a first download it knows the
+relay's content and sends exactly the difference; otherwise it sends its unacknowledged queue as
+one update. A gap in the sequence numbers it receives (a lost frame) triggers another
+`SealedHello`; an envelope that does not open is reported, never counted as applied, and does not
+trigger one.
 
 **Updates.** `Update` frames carry envelopes of kind update in both directions. The relay checks
 the header (version, kind, current epoch, length) and every usual limit, appends, broadcasts with
-`ref = seq` and answers `SealedAck { ref, seq }`. It cannot recognise a resend, so duplicates are
-stored and ignored by clients.
+`ref = seq` and answers `SealedAck { ref, seq, status: stored }`. It cannot recognise a resend,
+so duplicates are stored and ignored by clients. A room holding `maxSealedRoomBytes` of
+ciphertext answers `status: refused` without storing; the client keeps the update queued,
+compacts, and sends it again once a snapshot freed space.
 
-**Compaction.** The relay never compacts an encrypted room. A client that is caught up
-(`afterSeq = lastSeq`) and sees at least 200 updates after the snapshot uploads
-`SealedSnapshot { uptoSeq = lastSeq }`, its document encrypted as a snapshot envelope bound to
-`uptoSeq`. The relay stores it and prunes the covered updates when `uptoSeq` is above the current
-snapshot and not above `lastSeq`, and answers `SealedAck { ref, seq: uptoSeq }`; otherwise
-`seq = 0`.
+**Compaction.** The relay never compacts an encrypted room. A client that has applied every
+stored update (no gap, no envelope that failed to open) and sees at least 200 updates after the
+newest checkpoint uploads `SealedSnapshot { uptoSeq = lastSeq, baseSeq }`, its document encrypted
+as a snapshot envelope bound to `uptoSeq`. `baseSeq` names the checkpoint its document was checked
+against: the newest checkpoint, or the base when the newest failed its check (then the upload
+replaces it, without waiting for 200 updates). The relay answers `status: stale` unless the
+envelope is of the current epoch, `baseSeq` is its base or newest checkpoint, and
+`baseSeq < uptoSeq <= lastSeq`; `status: refused` when the snapshot covers fewer than
+`minSnapshotUpdates` updates past its base, comes within `minSnapshotIntervalMs` of the last one,
+or exceeds the room's snapshot byte budget (`snapshotBytesPerHour`). Otherwise, in one storage
+transaction, it stores the snapshot, makes `baseSeq` the base, and deletes every other snapshot
+and the updates up to the base: one generation of history stays recoverable behind every
+snapshot.
 
 **Presence.** Awareness messages keep their format; in an encrypted room every state must be
 `null` or `{"e": "<base64url envelope>"}`, else `BadMessage`. Ownership, rate limits, timeouts and
@@ -302,9 +324,12 @@ size limits work as for plain rooms.
 **Rotation.** `Rotate` carries epoch + 1, the SHA-256 of the new proof and a snapshot under the
 new key covering exactly `lastSeq`. In one storage transaction the relay replaces the key, stores
 the snapshot and deletes older snapshots and covered updates; then it closes every other
-connection with `KeyRejected` and answers `SealedAck { ref, seq: uptoSeq }` (or `seq = 0` when
-the document moved on, and the client retries). The client switches keys and sends a new
-`SealedHello` with the new proof.
+connection with `KeyRejected` and answers `SealedAck { ref, seq: uptoSeq, status: stored }`; the
+status, not the sequence number, says it happened (an empty room rotates at `uptoSeq = 0`).
+`status: stale` means the document moved on and the client retries; `refused` that this relay
+does not rotate. The snapshot becomes the new base. The client switches keys and sends a new
+`SealedHello` with the new proof. If the connection drops after the Rotate left, the outcome is
+unknown to the client: the web app keeps both keys and uses whichever the relay accepts next.
 
 ## Room tokens and origins
 
@@ -334,7 +359,11 @@ Other limits (constructor options of the relay and room host): 1 MiB WebSocket f
 reassembled messages, 8 MiB outbound buffer per peer before a slow reader is dropped, 64 queued
 inbound messages and 64 MiB of queued inbound bytes per peer (reading pauses above 8 MiB), 1000
 resident rooms, 10 s Hello deadline, 30 s idle time before an empty room is evicted. A room whose
-only joiner left while it was loading is evicted like any other empty room.
+only joiner left while it was loading is evicted like any other empty room. Encrypted rooms: 256
+MiB of stored ciphertext per room (`maxSealedRoomBytes`), 4 MiB of updates per `SealedDiff` page
+(`sealedPageBytes`), and client snapshots at least 50 updates past their base
+(`minSnapshotUpdates`), 10 s apart (`minSnapshotIntervalMs`) and within 512 MiB per hour and room
+(`snapshotBytesPerHour`).
 
 One relay owns a database: on Postgres the relay takes a session advisory lock at startup and a
 second instance refuses to start ([ADR 0003](adr/0003-single-relay-instance.md)). If the
