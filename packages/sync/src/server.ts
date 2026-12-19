@@ -1,3 +1,4 @@
+import * as decoding from 'lib0/decoding';
 import { applyAwarenessUpdate, Awareness, encodeAwarenessUpdate } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 import { ChunkAssembler, encodeFrames } from './chunking.js';
@@ -7,6 +8,16 @@ import type { Message } from './protocol.js';
 /**
  * Room host: the relay side of the sync protocol, independent of any network or database. The
  * relay feeds it WebSocket frames; the lab page can run it in memory.
+ *
+ * Invariants:
+ * - A room's document holds committed state only: an update is applied after the log accepted
+ *   it, so Diffs, state vectors and duplicate checks never reflect anything that could still be
+ *   lost.
+ * - Updates to one room are processed one at a time (`room.lock`), so a duplicate is checked
+ *   against the result of the append before it, not against an append still in flight.
+ * - Eviction and compaction of a room finish before the same document is hydrated again.
+ * - One host owns a document's log: compaction trusts that the room saw every append. Run a
+ *   single relay per database (see docs/adr/0003-single-relay-instance.md).
  */
 
 /** Persistence the room host needs. The relay's SQL storage satisfies it structurally. */
@@ -19,6 +30,7 @@ export interface UpdateLog {
     options?: { limit?: number; maxBytes?: number },
   ): Promise<{ updates: Array<{ seq: number; bytes: Uint8Array }>; hasMore: boolean }>;
   latestSnapshot(docId: string): Promise<{ uptoSeq: number; bytes: Uint8Array } | undefined>;
+  /** Stores a snapshot and drops older ones. */
   putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void>;
   pruneUpdates(docId: string, uptoSeq: number): Promise<number>;
 }
@@ -27,6 +39,11 @@ export interface UpdateLog {
 export interface PeerSocket {
   send(frame: Uint8Array): void;
   close(code: number, reason: string): void;
+  /** Bytes queued for sending, used to pace large Diffs. */
+  bufferedAmount?(): number;
+  /** Stops reading from the connection (backpressure); `resume` starts again. */
+  pause?(): void;
+  resume?(): void;
 }
 
 /** What the host gives back for a connection: feed it frames, tell it when the socket closed. */
@@ -37,10 +54,16 @@ export interface PeerHandle {
 
 export type HostLogger = (level: 'info' | 'warn', msg: string, fields?: object) => void;
 
+/**
+ * Result of checking a room token: `false` to refuse, `true` for a session without expiry, or the
+ * time (ms since the epoch) at which the session must end unless a new Hello renews it.
+ */
+export type Authorization = boolean | { expiresAt: number };
+
 export interface RoomHostOptions {
   log: UpdateLog;
-  /** Checks the room token from Hello. Without it every Hello is accepted. */
-  authorize?: (docId: string, token: string) => boolean | Promise<boolean>;
+  /** Checks the room token of every Hello. Without it every Hello is accepted. */
+  authorize?: (docId: string, token: string) => Authorization | Promise<Authorization>;
   /** Largest frame sent to a peer; larger messages are chunked. */
   maxFrameBytes?: number;
   /** Largest inbound message after reassembling chunks. */
@@ -49,8 +72,18 @@ export interface RoomHostOptions {
   helloTimeoutMs?: number;
   /** An empty room is evicted from memory after this long. */
   idleRoomMs?: number;
+  /** Rooms that may be resident at once; joins beyond it are refused as overloaded. */
+  maxRooms?: number;
   /** Inbound messages a peer may have waiting for processing before it is disconnected. */
   maxQueuedMessages?: number;
+  /** Inbound bytes a peer may have waiting for processing before it is disconnected. */
+  maxQueuedBytes?: number;
+  /** Above this many waiting bytes the host stops reading from the peer until it catches up. */
+  pauseQueuedBytes?: number;
+  /** Awareness client ids one connection may own. */
+  maxAwarenessClients?: number;
+  /** Large Diffs are sent frame by frame while the socket buffers less than this. */
+  paceBytes?: number;
   /** On eviction, compact the log into a snapshot once this many updates follow the last one. */
   compactAfterUpdates?: number;
   logger?: HostLogger;
@@ -59,35 +92,59 @@ export interface RoomHostOptions {
 /** WebSocket close code used for protocol errors: 4000 + {@link ErrorCode}. */
 export const closeCodeFor = (code: ErrorCode): number => 4000 + code;
 
+/** Longest delay `setTimeout` accepts. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+class HostError extends Error {
+  constructor(
+    readonly code: ErrorCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 interface Room {
   docId: string;
   doc: Y.Doc;
   awareness: Awareness;
   members: Set<Peer>;
+  /** Which connection owns each awareness client id. */
+  awarenessOwners: Map<number, Peer>;
   lastSeq: number;
   sinceSnapshot: number;
-  /** Persistence operations in flight; eviction waits for them. */
-  inflight: Set<Promise<unknown>>;
+  /** Tail of the room's serialized mutations. */
+  lock: Promise<void>;
   evictTimer: ReturnType<typeof setTimeout> | undefined;
   failed: boolean;
 }
 
+type ResolvedOptions = Required<Omit<RoomHostOptions, 'authorize' | 'logger'>> &
+  Pick<RoomHostOptions, 'authorize'>;
+
 export class RoomHost {
-  readonly #options: Required<Omit<RoomHostOptions, 'authorize' | 'logger'>> &
-    Pick<RoomHostOptions, 'authorize'>;
+  readonly #options: ResolvedOptions;
   readonly #logger: HostLogger;
   readonly #rooms = new Map<string, Promise<Room>>();
+  /** The loaded room behind each settled entry of `#rooms`. */
+  readonly #loaded = new Map<string, Room>();
   readonly #peers = new Set<Peer>();
-  /** Evictions in progress, so {@link close} can wait for their compaction to finish. */
-  readonly #evictions = new Set<Promise<void>>();
+  /** Evictions (with their compaction) in progress, by document. */
+  readonly #evictions = new Map<string, Promise<void>>();
 
   constructor(options: RoomHostOptions) {
+    const maxMessageBytes = options.maxMessageBytes ?? 32 * 1024 * 1024;
     this.#options = {
       maxFrameBytes: 256 * 1024,
-      maxMessageBytes: 32 * 1024 * 1024,
+      maxMessageBytes,
       helloTimeoutMs: 10_000,
       idleRoomMs: 30_000,
+      maxRooms: 1_000,
       maxQueuedMessages: 64,
+      maxQueuedBytes: 2 * maxMessageBytes,
+      pauseQueuedBytes: 8 * 1024 * 1024,
+      maxAwarenessClients: 4,
+      paceBytes: 1024 * 1024,
       compactAfterUpdates: 200,
       ...options,
     };
@@ -120,11 +177,11 @@ export class RoomHost {
     for (const result of rooms) {
       if (result.status === 'fulfilled') this.#evict(result.value);
     }
-    await Promise.all(this.#evictions);
+    await Promise.all(this.#evictions.values());
   }
 
   /** @internal */
-  get options() {
+  get options(): ResolvedOptions {
     return this.#options;
   }
 
@@ -141,11 +198,26 @@ export class RoomHost {
   /** @internal Returns the room, hydrating it from the log on first use. */
   room(docId: string): Promise<Room> {
     let room = this.#rooms.get(docId);
-    if (!room) {
-      room = this.#hydrate(docId);
-      this.#rooms.set(docId, room);
-      room.catch(() => this.#rooms.delete(docId));
+    if (room) return room;
+    if (this.#rooms.size >= this.#options.maxRooms) {
+      return Promise.reject(new HostError(ErrorCode.Overloaded, 'too many open documents'));
     }
+    // A document that is still being evicted is reopened only after its compaction finished, so
+    // the new room never reads a snapshot and log that are halfway through being rewritten.
+    const eviction = this.#evictions.get(docId) ?? Promise.resolve();
+    room = eviction.then(() => this.#hydrate(docId));
+    this.#rooms.set(docId, room);
+    room.then(
+      // Nobody may be left to join (the peer that asked hung up during hydration): make sure
+      // the room is evicted again instead of staying resident forever. A join cancels this.
+      (loaded) => {
+        this.#loaded.set(docId, loaded);
+        this.#scheduleEviction(loaded);
+      },
+      () => {
+        if (this.#rooms.get(docId) === room) this.#rooms.delete(docId);
+      },
+    );
     return room;
   }
 
@@ -157,9 +229,10 @@ export class RoomHost {
       doc,
       awareness: new Awareness(doc),
       members: new Set(),
+      awarenessOwners: new Map(),
       lastSeq: 0,
       sinceSnapshot: 0,
-      inflight: new Set(),
+      lock: Promise.resolve(),
       evictTimer: undefined,
       failed: false,
     };
@@ -176,14 +249,12 @@ export class RoomHost {
       for (;;) {
         const page = await log.readUpdates(docId, room.lastSeq);
         for (const { seq, bytes } of page.updates) {
+          // An unreadable record fails the load instead of being skipped: skipping it would let
+          // the next compaction delete it for good. The log stays intact for recovery.
           try {
             Y.applyUpdate(doc, bytes);
           } catch (error) {
-            this.#logger('warn', 'skipping unreadable stored update', {
-              docId,
-              seq,
-              error: String(error),
-            });
+            throw new Error(`stored update ${seq} of ${docId} is unreadable: ${String(error)}`);
           }
           room.lastSeq = seq;
           room.sinceSnapshot++;
@@ -200,8 +271,20 @@ export class RoomHost {
 
   #onAwareness(room: Room, changes: AwarenessChanges, origin: unknown): void {
     if (origin instanceof Peer) {
-      for (const id of [...changes.added, ...changes.updated]) origin.awarenessIds.add(id);
-      for (const id of changes.removed) origin.awarenessIds.delete(id);
+      for (const id of [...changes.added, ...changes.updated]) {
+        origin.awarenessIds.add(id);
+        room.awarenessOwners.set(id, origin);
+      }
+      for (const id of changes.removed) {
+        origin.awarenessIds.delete(id);
+        room.awarenessOwners.delete(id);
+      }
+    } else {
+      // Removed by the awareness timeout: the owner went silent.
+      for (const id of changes.removed) {
+        room.awarenessOwners.get(id)?.awarenessIds.delete(id);
+        room.awarenessOwners.delete(id);
+      }
     }
     const changed = [...changes.added, ...changes.updated, ...changes.removed];
     const update = encodeAwarenessUpdate(room.awareness, changed);
@@ -213,11 +296,14 @@ export class RoomHost {
   /** @internal Called when a member leaves; schedules eviction of an empty room. */
   left(room: Room, peer: Peer): void {
     room.members.delete(peer);
-    if (peer.awarenessIds.size > 0) this.#dropAwareness(room, [...peer.awarenessIds]);
-    if (room.members.size === 0 && !room.failed) {
-      clearTimeout(room.evictTimer);
-      room.evictTimer = setTimeout(() => this.#evict(room), this.#options.idleRoomMs);
-    }
+    if (peer.awarenessIds.size > 0) this.#dropAwareness(room, peer, [...peer.awarenessIds]);
+    this.#scheduleEviction(room);
+  }
+
+  #scheduleEviction(room: Room): void {
+    if (room.members.size > 0 || room.failed) return;
+    clearTimeout(room.evictTimer);
+    room.evictTimer = setTimeout(() => this.#evict(room), this.#options.idleRoomMs);
   }
 
   /**
@@ -225,8 +311,13 @@ export class RoomHost {
    * is not bumped, and the relay forgets the client entirely: when the peer reconnects, its next
    * announcement (clock + 1) is accepted again by the relay and by every other member.
    */
-  #dropAwareness(room: Room, ids: number[]): void {
-    const present = ids.filter((id) => room.awareness.meta.has(id));
+  #dropAwareness(room: Room, peer: Peer, ids: number[]): void {
+    const present = ids.filter(
+      (id) => room.awareness.meta.has(id) && room.awarenessOwners.get(id) === peer,
+    );
+    for (const id of ids) {
+      if (room.awarenessOwners.get(id) === peer) room.awarenessOwners.delete(id);
+    }
     if (present.length === 0) return;
     const update = encodeAwarenessUpdate(
       room.awareness,
@@ -247,16 +338,29 @@ export class RoomHost {
     room.evictTimer = undefined;
   }
 
+  /** @internal Runs `work` after every earlier mutation of the room has finished. */
+  withLock<T>(room: Room, work: () => Promise<T>): Promise<T> {
+    const run = room.lock.then(work);
+    room.lock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   /**
-   * @internal Storage failed for this room: its in-memory state may now be ahead of the log, so
-   * drop it and disconnect everyone. Clients reconnect, the room is rebuilt from storage, and
-   * the clients' unacknowledged updates fill in the rest.
+   * @internal Storage failed for this room. Its document still holds only committed state, but
+   * the outcome of the failed append is unknown, so drop the room and disconnect everyone.
+   * Clients reconnect, the room is rebuilt from storage, and the clients' unacknowledged updates
+   * fill in the rest.
    */
   fail(room: Room, error: unknown): void {
     if (room.failed) return;
     room.failed = true;
     this.#logger('warn', 'room storage failure', { docId: room.docId, error: String(error) });
-    this.#detach(room);
+    clearTimeout(room.evictTimer);
+    room.evictTimer = undefined;
+    this.#unregister(room);
     for (const member of [...room.members]) {
       member.fail(ErrorCode.Storage, 'storage failure');
     }
@@ -264,35 +368,35 @@ export class RoomHost {
     room.doc.destroy();
   }
 
-  #detach(room: Room): void {
-    clearTimeout(room.evictTimer);
-    room.evictTimer = undefined;
-    void this.#rooms.get(room.docId)?.then((current) => {
-      if (current === room) this.#rooms.delete(room.docId);
-    });
-  }
-
   #evict(room: Room): void {
     if (room.members.size > 0 || room.failed) return;
-    this.#rooms.delete(room.docId);
     clearTimeout(room.evictTimer);
     room.evictTimer = undefined;
+    if (!this.#unregister(room) || this.#evictions.has(room.docId)) return;
     const eviction = this.#compact(room).finally(() => {
       room.awareness.destroy();
       room.doc.destroy();
-      this.#evictions.delete(eviction);
+      this.#evictions.delete(room.docId);
     });
-    this.#evictions.add(eviction);
+    this.#evictions.set(room.docId, eviction);
+  }
+
+  /** Removes the room from the resident set if it is still the current one for its document. */
+  #unregister(room: Room): boolean {
+    if (this.#loaded.get(room.docId) !== room) return false;
+    this.#loaded.delete(room.docId);
+    this.#rooms.delete(room.docId);
+    return true;
   }
 
   async #compact(room: Room): Promise<void> {
-    await Promise.allSettled(room.inflight);
+    await room.lock;
     if (room.failed || room.sinceSnapshot < this.#options.compactAfterUpdates) return;
     const { log } = this.#options;
     const started = Date.now();
     try {
-      // The room doc holds exactly the updates up to lastSeq: every append was applied to it
-      // and nothing else was, so the snapshot covers lastSeq and the covered log can go.
+      // The room doc holds exactly the committed updates up to lastSeq, so the snapshot covers
+      // lastSeq and the covered log can go.
       await log.putSnapshot(room.docId, room.lastSeq, Y.encodeStateAsUpdate(room.doc));
       const pruned = await log.pruneUpdates(room.docId, room.lastSeq);
       this.#logger('info', 'compacted document', {
@@ -319,9 +423,12 @@ class Peer {
   #room: Room | undefined;
   #queue: Promise<void> = Promise.resolve();
   #queued = 0;
+  #queuedBytes = 0;
+  #paused = false;
   #closed = false;
   #transferId = 0;
   #helloTimer: ReturnType<typeof setTimeout> | undefined;
+  #expiryTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     readonly host: RoomHost,
@@ -347,11 +454,18 @@ class Peer {
       return;
     }
     if (!message) return;
-    if (this.#queued >= this.host.options.maxQueuedMessages) {
-      this.fail(ErrorCode.Overloaded, 'too many messages in flight');
+    const { maxQueuedMessages, maxQueuedBytes, pauseQueuedBytes } = this.host.options;
+    const size = messageSize(message);
+    if (this.#queued >= maxQueuedMessages || this.#queuedBytes + size > maxQueuedBytes) {
+      this.fail(ErrorCode.Overloaded, 'too much data in flight');
       return;
     }
     this.#queued++;
+    this.#queuedBytes += size;
+    if (this.#queuedBytes > pauseQueuedBytes && !this.#paused && this.socket.pause) {
+      this.#paused = true;
+      this.socket.pause();
+    }
     const current = message;
     this.#queue = this.#queue
       .then(() => (this.#closed ? undefined : this.#handle(current)))
@@ -362,7 +476,14 @@ class Peer {
         });
         this.fail(ErrorCode.BadMessage, 'message handling failed');
       })
-      .finally(() => this.#queued--);
+      .finally(() => {
+        this.#queued--;
+        this.#queuedBytes -= size;
+        if (this.#paused && this.#queuedBytes <= pauseQueuedBytes / 2) {
+          this.#paused = false;
+          this.socket.resume?.();
+        }
+      });
   }
 
   async #handle(message: Message): Promise<void> {
@@ -371,16 +492,8 @@ class Peer {
         return this.#hello(message.docId, message.token, message.stateVector);
       case MessageType.Update:
         return this.#update(message.ref, message.update);
-      case MessageType.Awareness: {
-        const room = this.#requireRoom();
-        if (!room) return;
-        try {
-          applyAwarenessUpdate(room.awareness, message.update, this);
-        } catch {
-          this.fail(ErrorCode.BadMessage, 'malformed awareness update');
-        }
-        return;
-      }
+      case MessageType.Awareness:
+        return this.#awareness(message.update);
       default:
         this.fail(ErrorCode.BadMessage, `unexpected message type ${message.type}`);
     }
@@ -391,22 +504,39 @@ class Peer {
       this.fail(ErrorCode.BadMessage, 'Hello is for a different document than the URL');
       return;
     }
+    try {
+      Y.decodeStateVector(stateVector);
+    } catch {
+      this.fail(ErrorCode.BadMessage, 'malformed state vector');
+      return;
+    }
+    // Every Hello is authorized, so a repeated Hello with a fresh token renews the session and
+    // one with an expired token ends it.
+    const { authorize } = this.host.options;
+    const authorization = authorize ? await authorize(docId, token) : true;
+    if (this.#closed) return;
+    if (authorization === false) {
+      this.fail(ErrorCode.Unauthorized, 'invalid room token');
+      return;
+    }
+    this.#setExpiry(authorization === true ? undefined : authorization.expiresAt);
+
     let room = this.#room;
     if (!room) {
-      const { authorize } = this.host.options;
-      if (authorize && !(await authorize(docId, token))) {
-        this.fail(ErrorCode.Unauthorized, 'invalid room token');
-        return;
-      }
       try {
         room = await this.host.room(docId);
       } catch (error) {
+        if (error instanceof HostError) {
+          this.fail(error.code, error.message);
+          return;
+        }
         this.host.logger('warn', 'could not load document', { docId, error: String(error) });
         this.fail(ErrorCode.Storage, 'could not load document');
         return;
       }
-      if (this.#closed || room.failed) {
-        if (room.failed) this.fail(ErrorCode.Storage, 'storage failure');
+      if (this.#closed) return;
+      if (room.failed) {
+        this.fail(ErrorCode.Storage, 'storage failure');
         return;
       }
       clearTimeout(this.#helloTimer);
@@ -414,14 +544,12 @@ class Peer {
       room.members.add(this);
       this.host.joined(room);
     }
-    let diff: Uint8Array;
-    try {
-      diff = Y.encodeStateAsUpdate(room.doc, stateVector);
-    } catch {
-      this.fail(ErrorCode.BadMessage, 'malformed state vector');
-      return;
-    }
-    this.send({ type: MessageType.Diff, update: diff, stateVector: Y.encodeStateVector(room.doc) });
+    const diff = Y.encodeStateAsUpdate(room.doc, stateVector);
+    await this.#sendPaced({
+      type: MessageType.Diff,
+      update: diff,
+      stateVector: Y.encodeStateVector(room.doc),
+    });
     if (room.awareness.getStates().size > 0) {
       const ids = [...room.awareness.getStates().keys()];
       this.send({
@@ -431,6 +559,17 @@ class Peer {
     }
   }
 
+  #setExpiry(expiresAt: number | undefined): void {
+    clearTimeout(this.#expiryTimer);
+    this.#expiryTimer = undefined;
+    if (expiresAt === undefined) return;
+    const delay = Math.min(Math.max(0, expiresAt - Date.now()), MAX_TIMER_MS);
+    this.#expiryTimer = setTimeout(
+      () => this.fail(ErrorCode.Unauthorized, 'room token expired'),
+      delay,
+    );
+  }
+
   async #update(ref: number, update: Uint8Array): Promise<void> {
     const room = this.#requireRoom();
     if (!room) return;
@@ -438,36 +577,66 @@ class Peer {
       this.send({ type: MessageType.Ack, ref });
       return;
     }
-    // Reject malformed updates before they can reach the log and poison every later load.
+    // Reject malformed updates before they can reach the log and poison every later load:
+    // integrating into an empty document parses every struct and its content.
     try {
-      Y.decodeUpdate(update);
+      const probe = new Y.Doc();
+      Y.applyUpdate(probe, update);
+      probe.destroy();
     } catch {
       this.fail(ErrorCode.BadMessage, 'malformed update');
       return;
     }
-    if (!applyAndDetectChange(room.doc, update)) {
-      // Nothing new (e.g. a resend after a lost Ack): acknowledge without growing the log.
+    await this.host.withLock(room, async () => {
+      if (room.failed || this.#closed) return;
+      if (Y.snapshotContainsUpdate(Y.snapshot(room.doc), update)) {
+        // Nothing new (e.g. a resend after a lost Ack): acknowledge without growing the log.
+        this.send({ type: MessageType.Ack, ref });
+        return;
+      }
+      let seq: number;
+      try {
+        seq = await this.host.options.log.appendUpdate(room.docId, update, this.id);
+      } catch (error) {
+        this.host.fail(room, error);
+        return;
+      }
+      if (room.failed) return;
+      // Committed: only now does the update become part of the room's state.
+      Y.applyUpdate(room.doc, update);
+      room.lastSeq = Math.max(room.lastSeq, seq);
+      room.sinceSnapshot++;
+      for (const member of room.members) {
+        if (member !== this) member.send({ type: MessageType.Update, ref: seq, update });
+      }
       this.send({ type: MessageType.Ack, ref });
-      return;
-    }
-    const append = this.host.options.log.appendUpdate(room.docId, update, this.id);
-    room.inflight.add(append);
-    let seq: number;
+    });
+  }
+
+  #awareness(update: Uint8Array): void {
+    const room = this.#requireRoom();
+    if (!room) return;
+    let ids: number[];
     try {
-      seq = await append;
-    } catch (error) {
-      this.host.fail(room, error);
+      ids = awarenessClientIds(update);
+    } catch {
+      this.fail(ErrorCode.BadMessage, 'malformed awareness update');
       return;
-    } finally {
-      room.inflight.delete(append);
     }
-    if (room.failed) return;
-    room.lastSeq = Math.max(room.lastSeq, seq);
-    room.sinceSnapshot++;
-    for (const member of room.members) {
-      if (member !== this) member.send({ type: MessageType.Update, ref: seq, update });
+    // A connection may only speak for client ids it owns (or newly claims, up to a limit), so
+    // nobody can overwrite or remove someone else's presence.
+    let claims = 0;
+    for (const id of ids) {
+      const owner = room.awarenessOwners.get(id);
+      if (owner && owner !== this) return;
+      if (!owner) claims++;
     }
-    this.send({ type: MessageType.Ack, ref });
+    if (this.awarenessIds.size + claims > this.host.options.maxAwarenessClients) return;
+    try {
+      applyAwarenessUpdate(room.awareness, update, this);
+    } catch {
+      this.fail(ErrorCode.BadMessage, 'malformed awareness update');
+    }
   }
 
   #requireRoom(): Room | undefined {
@@ -479,6 +648,20 @@ class Peer {
     if (this.#closed) return;
     const frames = encodeFrames(message, this.host.options.maxFrameBytes, () => ++this.#transferId);
     for (const frame of frames) this.socket.send(frame);
+  }
+
+  /** Sends a possibly large message frame by frame, waiting while the socket buffer is full. */
+  async #sendPaced(message: Message): Promise<void> {
+    const frames = encodeFrames(message, this.host.options.maxFrameBytes, () => ++this.#transferId);
+    const buffered = this.socket.bufferedAmount;
+    for (const frame of frames) {
+      while (buffered && buffered.call(this.socket) > this.host.options.paceBytes) {
+        if (this.#closed) return;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      if (this.#closed) return;
+      this.socket.send(frame);
+    }
   }
 
   /** Sends an Error and closes the connection. */
@@ -493,6 +676,7 @@ class Peer {
     if (this.#closed) return;
     this.#closed = true;
     clearTimeout(this.#helloTimer);
+    clearTimeout(this.#expiryTimer);
     this.#assembler.reset();
     this.host.forget(this);
     const room = this.#room;
@@ -501,20 +685,29 @@ class Peer {
   }
 }
 
-/**
- * Applies an update and reports whether it changed the document: new items, new deletions, or
- * items parked until their dependencies arrive.
- */
-function applyAndDetectChange(doc: Y.Doc, update: Uint8Array): boolean {
-  let changed = false;
-  const listener = () => (changed = true);
-  doc.on('update', listener);
-  try {
-    Y.applyUpdate(doc, update);
-  } finally {
-    doc.off('update', listener);
+function messageSize(message: Message): number {
+  switch (message.type) {
+    case MessageType.Update:
+    case MessageType.Awareness:
+      return message.update.length;
+    case MessageType.Hello:
+      return message.stateVector.length + message.token.length;
+    default:
+      return 16;
   }
-  return changed || doc.store.pendingStructs !== null || doc.store.pendingDs !== null;
+}
+
+/** Reads the client ids an awareness update speaks for (y-protocols awareness encoding). */
+function awarenessClientIds(update: Uint8Array): number[] {
+  const decoder = decoding.createDecoder(update);
+  const count = decoding.readVarUint(decoder);
+  const ids: number[] = [];
+  for (let i = 0; i < count; i++) {
+    ids.push(decoding.readVarUint(decoder));
+    decoding.readVarUint(decoder); // clock
+    decoding.readVarString(decoder); // state as JSON
+  }
+  return ids;
 }
 
 /** An {@link UpdateLog} kept in memory, for the lab page and tests. */
