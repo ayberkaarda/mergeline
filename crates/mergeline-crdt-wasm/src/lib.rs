@@ -4,7 +4,7 @@
 //! use. Updates and state vectors cross the boundary as `Uint8Array`s in the
 //! binary format of the core crate.
 
-use mergeline_crdt::{Doc, StateVector};
+use mergeline_crdt::{Doc, StateVector, Update};
 use wasm_bindgen::prelude::*;
 
 /// Number of `u32` fields per item returned by [`WasmDoc::items`].
@@ -60,14 +60,16 @@ impl WasmDoc {
         self.doc.text()
     }
 
-    /// Inserts `text` at `pos` and returns the encoded update.
+    /// Inserts `text` at `pos` and returns the encoded update, or an empty
+    /// array when nothing changed.
     pub fn insert(&mut self, pos: u32, text: &str) -> Vec<u8> {
-        self.doc.insert(pos as usize, text).encode()
+        encode_change(self.doc.insert(pos as usize, text))
     }
 
-    /// Deletes `len` units at `pos` and returns the encoded update.
+    /// Deletes `len` units at `pos` and returns the encoded update, or an empty
+    /// array when nothing changed.
     pub fn delete(&mut self, pos: u32, len: u32) -> Vec<u8> {
-        self.doc.delete(pos as usize, len as usize).encode()
+        encode_change(self.doc.delete(pos as usize, len as usize))
     }
 
     /// Encodes the state vector.
@@ -123,5 +125,13 @@ impl WasmDoc {
             ]);
         }
         out
+    }
+}
+
+fn encode_change(update: Update) -> Vec<u8> {
+    if update.is_empty() {
+        Vec::new()
+    } else {
+        update.encode()
     }
 }
