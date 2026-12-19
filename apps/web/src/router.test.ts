@@ -23,6 +23,12 @@ describe('parseRoute', () => {
     expect(routePath({ name: 'timeline' })).toBe('/timeline');
   });
 
+  it('maps the OT vs CRDT comparison', () => {
+    expect(parseRoute('/compare')).toEqual({ name: 'compare' });
+    expect(parseRoute('/compare/')).toEqual({ name: 'compare' });
+    expect(routePath({ name: 'compare' })).toBe('/compare');
+  });
+
   it('rejects unexpected paths and ids', () => {
     expect(parseRoute('/d/')).toEqual({ name: 'not-found', path: '/d/' });
     expect(parseRoute('/d/a%2Fb')).toEqual({ name: 'not-found', path: '/d/a%2Fb' });
