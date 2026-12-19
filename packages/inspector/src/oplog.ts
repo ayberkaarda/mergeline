@@ -1,9 +1,15 @@
 import * as Y from 'yjs';
-import { printable, sameId, type StructId } from './ids';
+import { head, printable, sameId, type StructId } from './ids';
 import { RingBuffer } from './ring';
 
 /** Rows kept per party: the newest ones, so a long fuzz run does not grow memory. */
 export const OP_LOG_CAPACITY = 500;
+
+/**
+ * Content kept per row, in UTF-16 units. A folded run (or a pasted block) keeps its full clock
+ * range but only the start of its text, so the log stays bounded in bytes as well as rows.
+ */
+export const OP_PREVIEW_CHARS = 160;
 
 /** Typing within this gap extends the previous row instead of adding one per keystroke. */
 const RUN_GAP_MS = 1500;
@@ -49,6 +55,8 @@ export interface OpRecord extends Omit<DecodedOp, 'kind'> {
   readonly note: string | undefined;
   /** Bumped whenever the row is extended by more typing. */
   readonly rev: number;
+  /** {@link content} holds only the start of the text (see {@link OP_PREVIEW_CHARS}). */
+  readonly clipped?: true | undefined;
 }
 
 const toId = (id: Y.ID | null): StructId | null =>
@@ -105,17 +113,72 @@ export function storedText(doc: Y.Doc, client: number, clock: number, length: nu
     while (at < end) {
       const struct = structs[Y.findIndexSS(structs, at)];
       if (!(struct instanceof Y.Item)) return null;
-      const { content, kind } = describeContent(struct);
-      if (content === null) return null;
       const from = at - struct.id.clock;
       const to = Math.min(end, struct.id.clock + struct.length) - struct.id.clock;
-      text += kind === 'text' ? content.slice(from, to) : content;
+      const content = struct.content;
+      if (content instanceof Y.ContentString) {
+        // Clocks count UTF-16 units of the raw string: slice it before escaping.
+        text += printable(content.str.slice(from, to));
+      } else {
+        const described = describeContent(struct).content;
+        if (described === null) return null;
+        text += described;
+      }
       at = struct.id.clock + to;
     }
   } catch {
     return null;
   }
   return text;
+}
+
+/**
+ * What one transaction integrated into its document: the structs it added and the units it
+ * deleted. Call it from the document's `afterTransaction` event, before Yjs collects deleted
+ * content. Unlike {@link decodeOps} on the applied update, nothing the document already had is
+ * listed again: a replayed delete set only yields the ranges that are new to this document.
+ */
+export function transactionOps(transaction: Y.Transaction): DecodedOp[] {
+  const { doc, beforeState, afterState, deleteSet } = transaction;
+  const ops: DecodedOp[] = [];
+  for (const [client, after] of afterState) {
+    const before = beforeState.get(client) ?? 0;
+    const structs = doc.store.clients.get(client);
+    if (after <= before || !structs) continue;
+    for (let index = Y.findIndexSS(structs, before); index < structs.length; index++) {
+      const struct = structs[index];
+      if (!struct || struct.id.clock >= after) break;
+      const item = struct instanceof Y.Item ? struct : undefined;
+      const described = item
+        ? describeContent(item)
+        : { content: null, kind: 'collected' as const };
+      ops.push({
+        kind: 'ins',
+        client,
+        clock: struct.id.clock,
+        length: struct.length,
+        content: described.content,
+        contentKind: described.kind,
+        origin: toId(item?.origin ?? null),
+        rightOrigin: toId(item?.rightOrigin ?? null),
+      });
+    }
+  }
+  for (const [client, ranges] of deleteSet.clients) {
+    for (const { clock, len } of ranges) {
+      ops.push({
+        kind: 'del',
+        client,
+        clock,
+        length: len,
+        content: storedText(doc, client, clock, len),
+        contentKind: 'text',
+        origin: null,
+        rightOrigin: null,
+      });
+    }
+  }
+  return ops;
 }
 
 /**
@@ -194,7 +257,8 @@ export function extendRun(previous: OpRecord, next: OpRecord): OpRecord | undefi
     return {
       ...previous,
       length: previous.length + next.length,
-      content: previous.content + next.content,
+      // A clipped row already holds as much of the start as it keeps.
+      content: previous.clipped ? previous.content : previous.content + next.content,
       at: next.at,
       rev: previous.rev + 1,
     };
@@ -215,7 +279,7 @@ export function extendRun(previous: OpRecord, next: OpRecord): OpRecord | undefi
       return {
         ...previous,
         length: previous.length + next.length,
-        content: previous.content + next.content,
+        content: previous.clipped ? previous.content : previous.content + next.content,
         at: next.at,
         rev: previous.rev + 1,
       };
@@ -225,6 +289,12 @@ export function extendRun(previous: OpRecord, next: OpRecord): OpRecord | undefi
 }
 
 export type NewOp = Omit<OpRecord, 'seq' | 'rev'>;
+
+/** The row with its content cut to {@link OP_PREVIEW_CHARS}; its clocks and length stay whole. */
+function preview(row: OpRecord): OpRecord {
+  if (row.content === null || row.content.length <= OP_PREVIEW_CHARS) return row;
+  return { ...row, content: head(row.content, OP_PREVIEW_CHARS), clipped: true };
+}
 
 /** One party's operation log: newest rows kept, runs of typing folded into one row. */
 export class OpLog {
@@ -248,11 +318,13 @@ export class OpLog {
     const record: OpRecord = { ...op, seq: this.#rows.total + 1, rev: 0 };
     const extended = last && op.kind !== 'net' ? extendRun(last, record) : undefined;
     if (extended) {
-      this.#rows.replaceLast(extended);
-      return extended;
+      const kept = preview(extended);
+      this.#rows.replaceLast(kept);
+      return kept;
     }
-    this.#rows.push(record);
-    return record;
+    const kept = preview(record);
+    this.#rows.push(kept);
+    return kept;
   }
 
   rows(): OpRecord[] {
