@@ -7,8 +7,10 @@
 //! cursor remembers the last chunk visited, which makes the typical editing
 //! pattern (many edits close to each other) cheap.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::fmt;
 
+use crate::pending::{Buffered, Pending, fingerprint};
 use crate::update::{DeleteRange, InsertRun, StateVector, Update, normalize_deletes};
 use crate::{DecodeError, Id, ReplicaId};
 
@@ -48,6 +50,67 @@ pub struct ItemInfo {
     pub unit: u16,
 }
 
+/// Why an update was refused. A refused update changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyError {
+    /// The bytes are not a valid update.
+    Decode(DecodeError),
+    /// A run references itself, a later item of its own replica, or the same
+    /// item as both origins.
+    InvalidRun(Id),
+    /// A run reuses ids that already hold different content or origins.
+    Conflict(Id),
+}
+
+impl fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Decode(e) => write!(f, "{e}"),
+            Self::InvalidRun(id) => write!(f, "invalid insert run {}:{}", id.replica, id.seq),
+            Self::Conflict(id) => write!(
+                f,
+                "insert run {}:{} conflicts with known items",
+                id.replica, id.seq
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ApplyError {}
+
+impl From<DecodeError> for ApplyError {
+    fn from(e: DecodeError) -> Self {
+        Self::Decode(e)
+    }
+}
+
+/// What one [`Doc::apply_update`] call changed. Turn it into an update for
+/// other replicas with [`Doc::accepted_update`].
+#[derive(Clone, Debug, Default)]
+pub struct Applied {
+    first_item: u32,
+    end_item: u32,
+    deleted: Vec<u32>,
+    buffered_runs: Vec<InsertRun>,
+    buffered_deletes: Vec<DeleteRange>,
+    /// Runs dropped because an overlapping run with different content was
+    /// integrated first.
+    pub conflicts: usize,
+    /// Runs and ranges dropped because the pending buffer is full.
+    pub dropped: usize,
+}
+
+impl Applied {
+    /// True when the update brought nothing new: no item, no deletion and
+    /// nothing newly buffered.
+    pub fn is_empty(&self) -> bool {
+        self.first_item == self.end_item
+            && self.deleted.is_empty()
+            && self.buffered_runs.is_empty()
+            && self.buffered_deletes.is_empty()
+    }
+}
+
 /// A replica of a text document.
 #[derive(Clone, Debug)]
 pub struct Doc {
@@ -60,8 +123,8 @@ pub struct Doc {
     order: Vec<u32>,
     visible_len: u32,
     cursor: Option<(usize, u32)>,
-    pending_inserts: Vec<InsertRun>,
-    pending_deletes: Vec<DeleteRange>,
+    pending: Pending,
+    delete_log: Option<Vec<u32>>,
 }
 
 impl Doc {
@@ -77,8 +140,8 @@ impl Doc {
             order: Vec::new(),
             visible_len: 0,
             cursor: None,
-            pending_inserts: Vec::new(),
-            pending_deletes: Vec::new(),
+            pending: Pending::default(),
+            delete_log: None,
         };
         doc.client_of(replica);
         doc
@@ -106,7 +169,7 @@ impl Doc {
 
     /// Number of insert runs and delete ranges waiting for their dependencies.
     pub fn pending_len(&self) -> usize {
-        self.pending_inserts.len() + self.pending_deletes.len()
+        self.pending.len()
     }
 
     /// The visible text. Unpaired surrogates are replaced by U+FFFD.
@@ -214,19 +277,32 @@ impl Doc {
     }
 
     /// Everything a replica with state vector `sv` is missing: the inserts it has
-    /// not seen, in causal order, and the full set of deletions.
+    /// not seen, in causal order, the full set of deletions, and every update
+    /// part this replica still buffers (so that a saved snapshot loses nothing).
     pub fn encode_update_since(&self, sv: &StateVector) -> Update {
         let known: Vec<u32> = self.clients.iter().map(|&r| sv.get(r)).collect();
+        let indices = (0..self.items.len() as u32)
+            .filter(|&idx| {
+                let item = &self.items[idx as usize];
+                item.seq >= known[item.client as usize]
+            })
+            .collect::<Vec<_>>();
+        let mut inserts = self.runs_of(&indices);
+        inserts.extend(self.pending.runs().cloned());
+        let mut deletes = self.delete_set();
+        deletes.extend(self.pending.deletes());
+        normalize_deletes(&mut deletes);
+        Update { inserts, deletes }
+    }
+
+    /// Groups items (given in arena order) into insert runs.
+    fn runs_of(&self, indices: &[u32]) -> Vec<InsertRun> {
         let mut inserts: Vec<InsertRun> = Vec::new();
         let mut prev = NONE;
         let mut run_right = NONE;
-        for (idx, item) in self.items.iter().enumerate() {
-            let idx = idx as u32;
-            if item.seq < known[item.client as usize] {
-                prev = NONE;
-                continue;
-            }
-            let extends = prev != NONE && {
+        for &idx in indices {
+            let item = &self.items[idx as usize];
+            let extends = prev != NONE && prev + 1 == idx && {
                 let p = &self.items[prev as usize];
                 p.client == item.client
                     && p.seq + 1 == item.seq
@@ -250,10 +326,30 @@ impl Doc {
             }
             prev = idx;
         }
-        Update {
-            inserts,
-            deletes: self.delete_set(),
-        }
+        inserts
+    }
+
+    /// The part of an applied update that was new to this replica, as an update
+    /// to forward to others.
+    pub fn accepted_update(&self, applied: &Applied) -> Update {
+        let indices: Vec<u32> = (applied.first_item..applied.end_item).collect();
+        let mut inserts = self.runs_of(&indices);
+        inserts.extend(applied.buffered_runs.iter().cloned());
+        let mut deletes: Vec<DeleteRange> = applied
+            .deleted
+            .iter()
+            .map(|&idx| {
+                let id = self.id_of(idx);
+                DeleteRange {
+                    replica: id.replica,
+                    start: id.seq,
+                    len: 1,
+                }
+            })
+            .chain(applied.buffered_deletes.iter().copied())
+            .collect();
+        normalize_deletes(&mut deletes);
+        Update { inserts, deletes }
     }
 
     /// The whole document as one update.
@@ -261,37 +357,57 @@ impl Doc {
         self.encode_update_since(&StateVector::default())
     }
 
-    /// Applies an update from any replica. Parts whose dependencies are missing
-    /// are kept and applied once the dependencies arrive; parts already applied
-    /// are ignored.
-    pub fn apply_update(&mut self, update: &Update) {
-        let mut queued: HashSet<(Id, usize)> = self
-            .pending_inserts
-            .iter()
-            .map(|p| (p.id, p.content.len()))
-            .collect();
+    /// Applies an update from any replica.
+    ///
+    /// Parts whose dependencies are missing are buffered and applied once the
+    /// dependencies arrive; parts already applied are ignored, so applying is
+    /// idempotent and commutative. The update is checked before anything
+    /// changes: a run that references itself or reuses known ids with
+    /// different content refuses the whole update.
+    pub fn apply_update(&mut self, update: &Update) -> Result<Applied, ApplyError> {
+        let mut seen: HashMap<Id, u64> = HashMap::new();
         for run in &update.inserts {
-            if run.content.is_empty() || queued.contains(&(run.id, run.content.len())) {
-                continue;
+            if !run.is_valid() {
+                return Err(ApplyError::InvalidRun(run.id));
             }
-            queued.insert((run.id, run.content.len()));
-            self.pending_inserts.push(run.clone());
+            if self.conflicts_with_integrated(run) {
+                return Err(ApplyError::Conflict(run.id));
+            }
+            let fp = fingerprint(run);
+            if *seen.entry(run.id).or_insert(fp) != fp {
+                return Err(ApplyError::Conflict(run.id));
+            }
         }
-        self.pending_deletes.extend(update.deletes.iter().copied());
-        self.flush_pending();
+        let mut applied = Applied {
+            first_item: self.items.len() as u32,
+            ..Applied::default()
+        };
+        self.delete_log = Some(Vec::new());
+        let mut work: Vec<(InsertRun, bool)> = update
+            .inserts
+            .iter()
+            .rev()
+            .map(|r| (r.clone(), true))
+            .collect();
+        self.drain(&mut work, &mut applied);
+        for &range in &update.deletes {
+            self.apply_delete(range, true, &mut applied);
+        }
+        applied.deleted = self.delete_log.take().unwrap_or_default();
+        applied.end_item = self.items.len() as u32;
+        Ok(applied)
     }
 
     /// Decodes and applies an update; see [`Doc::apply_update`].
-    pub fn apply_update_bytes(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
+    pub fn apply_update_bytes(&mut self, bytes: &[u8]) -> Result<Applied, ApplyError> {
         let update = Update::decode(bytes)?;
-        self.apply_update(&update);
-        Ok(())
+        self.apply_update(&update)
     }
 
     /// Brings this document up to date with `other`.
-    pub fn merge(&mut self, other: &Doc) {
+    pub fn merge(&mut self, other: &Doc) -> Result<Applied, ApplyError> {
         let update = other.encode_update_since(&self.state_vector());
-        self.apply_update(&update);
+        self.apply_update(&update)
     }
 
     /// All items in document order, tombstones included.
@@ -546,6 +662,9 @@ impl Doc {
     }
 
     fn mark_deleted(&mut self, idx: u32) {
+        if let Some(log) = &mut self.delete_log {
+            log.push(idx);
+        }
         let item = &mut self.items[idx as usize];
         debug_assert!(!item.deleted);
         item.deleted = true;
@@ -618,42 +737,108 @@ impl Doc {
         (idx, at)
     }
 
-    /// Applies a run if its dependencies are present. Returns false when it has
-    /// to wait.
-    fn try_integrate_run(&mut self, run: &InsertRun) -> bool {
+    fn exists(&self, id: Id) -> bool {
+        self.find(id).is_some()
+    }
+
+    fn next_seq_of(&self, replica: ReplicaId) -> u32 {
+        self.client_index
+            .get(&replica)
+            .map_or(0, |&c| self.next_seq(c))
+    }
+
+    /// True when the run overlaps integrated items whose content or origins differ.
+    fn conflicts_with_integrated(&self, run: &InsertRun) -> bool {
+        let Some(&client) = self.client_index.get(&run.id.replica) else {
+            return false;
+        };
+        let next = self.next_seq(client);
+        if run.id.seq >= next {
+            return false;
+        }
+        let overlap = ((next - run.id.seq) as usize).min(run.content.len());
+        let right = run.right;
+        (0..overlap).any(|k| {
+            let seq = run.id.seq + k as u32;
+            let idx = self.by_client[client as usize][seq as usize];
+            let item = &self.items[idx as usize];
+            let left = if k == 0 {
+                run.left
+            } else {
+                Some(Id::new(run.id.replica, seq - 1))
+            };
+            item.unit != run.content[k]
+                || self.opt_id(item.left) != left
+                || self.opt_id(item.right) != right
+        })
+    }
+
+    /// The first item the run still needs, or `None` when it can be applied.
+    fn first_missing(&self, run: &InsertRun) -> Option<Id> {
+        let next = self.next_seq_of(run.id.replica);
+        if run.id.seq > next {
+            return Some(Id::new(run.id.replica, run.id.seq - 1));
+        }
+        if run.id.seq == next {
+            if let Some(left) = run.left.filter(|&l| !self.exists(l)) {
+                return Some(left);
+            }
+        }
+        run.right.filter(|&r| !self.exists(r))
+    }
+
+    /// Integrates runs from `work` (a stack), buffering the ones that must wait
+    /// and waking buffered runs whose dependency just arrived.
+    fn drain(&mut self, work: &mut Vec<(InsertRun, bool)>, applied: &mut Applied) {
+        while let Some((run, fresh)) = work.pop() {
+            if self.conflicts_with_integrated(&run) {
+                applied.conflicts += 1;
+                continue;
+            }
+            let end = run.id.seq + run.content.len() as u32;
+            if end <= self.next_seq_of(run.id.replica) {
+                continue;
+            }
+            if let Some(dep) = self.first_missing(&run) {
+                match self.pending.park(dep, run.clone()) {
+                    Buffered::New if fresh => applied.buffered_runs.push(run),
+                    Buffered::Full => applied.dropped += 1,
+                    _ => {}
+                }
+                continue;
+            }
+            if self.integrate_run(&run) {
+                let replica = run.id.replica;
+                let next = self.next_seq_of(replica);
+                for ready in self.pending.take_ready(replica, next) {
+                    work.push((ready, false));
+                }
+                for range in self.pending.take_deletes(replica, next) {
+                    self.apply_delete(range, false, applied);
+                }
+            }
+        }
+    }
+
+    /// Integrates the part of a run that is not present yet. Its dependencies
+    /// must be present. Returns whether anything was added.
+    fn integrate_run(&mut self, run: &InsertRun) -> bool {
         let client = self.client_of(run.id.replica);
         let next = self.next_seq(client);
-        let Some(end) = u32::try_from(run.content.len())
-            .ok()
-            .and_then(|n| run.id.seq.checked_add(n))
-        else {
-            return true;
-        };
+        let end = run.id.seq + run.content.len() as u32;
         if end <= next {
-            return true;
-        }
-        if run.id.seq > next {
             return false;
         }
         let skip = (next - run.id.seq) as usize;
         let mut left = if skip > 0 {
             self.by_client[client as usize][next as usize - 1]
         } else {
-            match run.left {
-                None => NONE,
-                Some(id) => match self.find(id) {
-                    Some(x) => x,
-                    None => return false,
-                },
-            }
+            run.left
+                .map_or(NONE, |id| self.find(id).expect("left origin is present"))
         };
-        let right = match run.right {
-            None => NONE,
-            Some(id) => match self.find(id) {
-                Some(x) => x,
-                None => return false,
-            },
-        };
+        let right = run
+            .right
+            .map_or(NONE, |id| self.find(id).expect("right origin is present"));
         let mut left_at = None;
         for &unit in &run.content[skip..] {
             let (idx, at) = self.integrate(client, left, left_at, right, unit);
@@ -663,53 +848,32 @@ impl Doc {
         true
     }
 
-    /// Deletes what is present of a range and returns the part still missing.
-    fn try_delete(&mut self, range: DeleteRange) -> Option<DeleteRange> {
-        let Some(&client) = self.client_index.get(&range.replica) else {
-            return Some(range);
-        };
-        let next = self.next_seq(client);
+    /// Deletes what is present of a range and buffers the rest.
+    fn apply_delete(&mut self, range: DeleteRange, fresh: bool, applied: &mut Applied) {
+        let next = self.next_seq_of(range.replica);
         let end = range.end();
-        for seq in range.start..end.min(next) {
-            let idx = self.by_client[client as usize][seq as usize];
-            if !self.items[idx as usize].deleted {
-                self.mark_deleted(idx);
+        if range.start < next {
+            let client = self.client_index[&range.replica];
+            for seq in range.start..end.min(next) {
+                let idx = self.by_client[client as usize][seq as usize];
+                if !self.items[idx as usize].deleted {
+                    self.mark_deleted(idx);
+                }
             }
         }
-        (end > next).then(|| {
+        if end > next {
             let start = range.start.max(next);
-            DeleteRange {
+            let rest = DeleteRange {
                 replica: range.replica,
                 start,
                 len: end - start,
-            }
-        })
-    }
-
-    fn flush_pending(&mut self) {
-        loop {
-            let runs = std::mem::take(&mut self.pending_inserts);
-            let mut progress = false;
-            let mut blocked = Vec::new();
-            for run in runs {
-                if self.try_integrate_run(&run) {
-                    progress = true;
-                } else {
-                    blocked.push(run);
-                }
-            }
-            self.pending_inserts = blocked;
-            if !progress || self.pending_inserts.is_empty() {
-                break;
+            };
+            match self.pending.add_delete(rest) {
+                Buffered::New if fresh => applied.buffered_deletes.push(rest),
+                Buffered::Full => applied.dropped += 1,
+                _ => {}
             }
         }
-        let deletes = std::mem::take(&mut self.pending_deletes);
-        let mut rest: Vec<DeleteRange> = deletes
-            .into_iter()
-            .filter_map(|d| self.try_delete(d))
-            .collect();
-        normalize_deletes(&mut rest);
-        self.pending_deletes = rest;
     }
 
     fn delete_set(&self) -> Vec<DeleteRange> {
@@ -760,8 +924,8 @@ mod tests {
     fn sync(a: &mut Doc, b: &mut Doc) {
         let ua = a.encode_update_since(&b.state_vector());
         let ub = b.encode_update_since(&a.state_vector());
-        b.apply_update(&ua);
-        a.apply_update(&ub);
+        b.apply_update(&ua).unwrap();
+        a.apply_update(&ub).unwrap();
     }
 
     #[test]

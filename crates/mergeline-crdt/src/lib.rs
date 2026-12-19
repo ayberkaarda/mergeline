@@ -19,17 +19,18 @@
 //! let mut b = Doc::new(2);
 //! let ua = a.insert(0, "Hello");
 //! let ub = b.insert(0, "World");
-//! a.apply_update(&ub);
-//! b.apply_update(&ua);
+//! a.apply_update(&ub).unwrap();
+//! b.apply_update(&ua).unwrap();
 //! assert_eq!(a.text(), b.text());
 //! ```
 
 mod doc;
 mod encoding;
+mod pending;
 mod update;
 
-pub use doc::{Doc, ItemInfo};
-pub use encoding::DecodeError;
+pub use doc::{Applied, ApplyError, Doc, ItemInfo};
+pub use encoding::{DecodeError, MAX_DELETE_RANGES, MAX_REPLICAS, MAX_RUNS, MAX_UNITS};
 pub use update::{DeleteRange, InsertRun, StateVector, Update};
 
 /// Identifier of a replica. Two live replicas must never share an id.
