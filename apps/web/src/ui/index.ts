@@ -37,7 +37,13 @@ export {
   type OpLogEntry,
   type OpState,
 } from './OpLog';
-export { AttributionRun, createCaretElement, PresenceCaret, PresenceSelection } from './Presence';
+export {
+  AttributionRun,
+  createCaretElement,
+  PresenceCaret,
+  PresenceSelection,
+  updateCaretElement,
+} from './Presence';
 export { Range, type RangeProps } from './Range';
 export { Segmented, type SegmentedOption, type SegmentedProps } from './Segmented';
 export { StatusPill, type StatusPillProps, type StatusTone } from './StatusPill';

@@ -222,4 +222,175 @@
   .ml-toolbar {
     top: 0;
   }
+
+  .editor-page__status {
+    flex-wrap: wrap;
+    row-gap: var(--space-2);
+  }
+}
+
+/* On a phone the faces say who is here; the count would push them off the row. */
+@media (max-width: 600px) {
+  .sync-status__peers {
+    display: none;
+  }
+}
+
+/* Presence: faces in the doc toolbar, carets in the text. */
+.presence {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.presence__faces {
+  align-items: center;
+}
+
+.ml-faces .presence__more {
+  width: auto;
+  min-width: 20px;
+  padding: 0 5px;
+  background: var(--surface-3);
+  color: var(--ink-2);
+  font: 600 10px/1 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.presence__you,
+.presence__people {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.ml-faces > * + .presence__you {
+  margin-left: -4px;
+}
+
+.presence__you .ml-client {
+  box-shadow: 0 0 0 2px var(--surface-1);
+  transition: box-shadow var(--dur-instant) var(--ease-standard);
+}
+
+.presence__you:hover .ml-client,
+.presence__you[aria-expanded='true'] .ml-client {
+  box-shadow:
+    0 0 0 2px var(--surface-1),
+    0 0 0 3.5px var(--ink-3);
+}
+
+.presence__you:focus-visible,
+.presence__people:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.presence__list {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.presence__person {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.presence__name {
+  overflow: hidden;
+  font: var(--type-body);
+  color: var(--ink-1);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.presence__note {
+  flex: none;
+  margin-left: auto;
+  font: var(--type-caption);
+  color: var(--ink-3);
+}
+
+.presence__panel {
+  position: absolute;
+  top: calc(100% + var(--space-2));
+  right: 0;
+  z-index: var(--z-popover);
+  display: grid;
+  gap: var(--space-3);
+  width: 248px;
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-pop);
+}
+
+.presence__colors {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.presence__colors legend {
+  float: left;
+  margin-right: auto;
+  padding: 0;
+}
+
+.presence__color {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+
+.presence__color input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.presence__color .ml-client {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+}
+
+.presence__color:has(input:checked) .ml-client {
+  box-shadow:
+    0 0 0 2px var(--surface-1),
+    0 0 0 3.5px var(--c);
+}
+
+.presence__color:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.presence__hint {
+  margin: 0;
+  font: var(--type-caption);
+  color: var(--ink-3);
+}
+
+/* Carets are decorations inside the text: they never take the pointer or the selection. */
+.ml-editor .ml-caret {
+  pointer-events: none;
+  user-select: none;
 }

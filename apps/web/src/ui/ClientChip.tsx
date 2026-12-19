@@ -12,6 +12,9 @@ export const clientClass = (slot: ClientSlot) => `ml-c-${slot}`;
 export const slotAt = (index: number): ClientSlot =>
   CLIENT_SLOTS[((index % CLIENT_SLOTS.length) + CLIENT_SLOTS.length) % CLIENT_SLOTS.length] ?? 'a';
 
+/** First character of a label as one code point, so an emoji or astral letter stays whole. */
+const firstCharacter = (label: string) => (Array.from(label.trim())[0] ?? '').toUpperCase();
+
 export interface ClientChipProps {
   readonly slot: ClientSlot;
   /** Letter or initial; defaults to the slot letter. */
@@ -46,7 +49,7 @@ export function ClientChip({
       aria-hidden={name ? undefined : true}
       title={name}
     >
-      {(letter ?? slot).slice(0, 1).toUpperCase()}
+      {firstCharacter(letter ?? slot)}
     </span>
   );
 }
