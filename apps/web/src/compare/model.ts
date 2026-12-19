@@ -82,7 +82,8 @@ export function searchOf(choice: Choice): string {
 
 // Op notation --------------------------------------------------------------------------------
 
-const quote = (text: string) => JSON.stringify(text);
+/** Text in double quotes with escapes, so spaces at the ends and line breaks stay visible. */
+export const quote = (text: string) => JSON.stringify(text);
 
 /**
  * `ins(4,"very ")`, `del(4,12)`. Several edits are listed left to right, each position counted in

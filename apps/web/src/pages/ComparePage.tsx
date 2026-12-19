@@ -9,6 +9,7 @@ import {
   MAX_SEED,
   parseSeed,
   PICKER_OPTIONS,
+  quote,
   RANDOM,
   scenarioOf,
   searchOf,
@@ -65,7 +66,10 @@ export function ComparePage() {
             <p>
               {scenario.summary} Starting from{' '}
               {scenario.initialText ? (
-                <span className="cmp__base">“{scenario.initialText.trimEnd()}”</span>
+                // Exactly as the edits see it: offsets count the trailing space or line break.
+                <code className="cmp__base" data-testid="base-text">
+                  {quote(scenario.initialText)}
+                </code>
               ) : (
                 'an empty document'
               )}

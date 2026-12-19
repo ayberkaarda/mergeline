@@ -17,9 +17,13 @@
   max-width: 760px;
 }
 
+/* The base text in the same notation as the steps' ops: quoted, with \n for a line break. */
 .cmp__base {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
   color: var(--ink-1);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* Scenario picker on the left, step control on the right; wraps on narrow screens. */
