@@ -1,5 +1,5 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import { createDocument, editorContent } from './helpers';
+import { createSharedDocument, editorContent } from './helpers';
 
 const IDENTITY_KEY = 'mergeline:identity';
 const syncStatus = (page: Page) => page.locator('.sync-status__state');
@@ -38,7 +38,7 @@ test('two tabs of one browser rename and recolour without undoing each other', a
 }) => {
   const alice = await profile(browser, 'Alice', 'a');
   const first = await alice.newPage();
-  const path = await createDocument(first);
+  const path = await createSharedDocument(first);
   const second = await join(alice, path);
   const bob = await profile(browser, 'Bob', 'b');
   const b = await join(bob, path);
@@ -72,7 +72,7 @@ test('two tabs of one browser rename and recolour without undoing each other', a
 test('switching documents withdraws presence from the one left behind', async ({ browser }) => {
   const alice = await profile(browser, 'Alice', 'a');
   const a = await alice.newPage();
-  const first = await createDocument(a);
+  const first = await createSharedDocument(a);
   const bob = await profile(browser, 'Bob', 'b');
   const b = await join(bob, first);
   await expect(face(b, 'Alice')).toBeVisible();
@@ -89,7 +89,8 @@ test('switching documents withdraws presence from the one left behind', async ({
   // Back in the first document: present once, with a new session and no leftover.
   await a.goBack();
   await a.goBack();
-  await expect(a).toHaveURL(new RegExp(`${first}$`));
+  // The key left the address bar when the link was opened.
+  await expect(a).toHaveURL(new RegExp(`${first.split('#')[0]}$`));
   await expect(face(b, 'Alice')).toHaveCount(1);
   await expect(face(a, 'Bob')).toHaveCount(1);
 
@@ -100,7 +101,7 @@ test('switching documents withdraws presence from the one left behind', async ({
 test('presence is withdrawn on pagehide and announced again on pageshow', async ({ browser }) => {
   const alice = await profile(browser, 'Alice', 'a');
   const a = await alice.newPage();
-  const path = await createDocument(a);
+  const path = await createSharedDocument(a);
   const bob = await profile(browser, 'Bob', 'b');
   const b = await join(bob, path);
   await expect(face(a, 'Bob')).toBeVisible();
@@ -127,7 +128,7 @@ test('a collaborator whose presence is not renewed for 30 s disappears until it 
   const alice = await profile(browser, 'Alice', 'a');
   const a = await alice.newPage();
   await a.clock.install();
-  const path = await createDocument(a);
+  const path = await createSharedDocument(a);
   await editorContent(a).click();
   await a.keyboard.type('Measure twice.');
   await expect(syncStatus(a)).toHaveText('Synced');

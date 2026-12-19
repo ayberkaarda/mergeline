@@ -64,6 +64,21 @@ function migrations(types: Dialect): Migration[] {
             SET last_seq = ${types.greatest}(doc.last_seq, excluded.last_seq);
       `,
     },
+    {
+      // End-to-end encrypted documents: the relay keeps the key epoch and the SHA-256 of the
+      // access proof, never the key, and the recovery base: the oldest checkpoint it keeps,
+      // with every update after it (0 = the start of the log).
+      version: 4,
+      name: 'room_key',
+      sql: `
+        CREATE TABLE IF NOT EXISTS room_key (
+          doc_id   TEXT PRIMARY KEY,
+          epoch    ${types.bigint} NOT NULL,
+          verifier ${types.blob} NOT NULL,
+          base_seq ${types.bigint} NOT NULL DEFAULT 0
+        );
+      `,
+    },
   ];
 }
 
@@ -85,6 +100,18 @@ export const MIGRATIONS_TABLE_SQL = `
     name       TEXT NOT NULL,
     applied_at BIGINT NOT NULL
   )
+`;
+
+/**
+ * Claims a document for end-to-end encryption at epoch 0, only while it has neither a key nor
+ * any stored update or snapshot. Parameters: document id, verifier, document id, document id.
+ */
+export const CLAIM_KEY_SQL = (p: [string, string, string, string]) => `
+  INSERT INTO room_key (doc_id, epoch, verifier, base_seq)
+  SELECT ${p[0]}, 0, ${p[1]}, 0
+  WHERE NOT EXISTS (SELECT 1 FROM doc WHERE doc_id = ${p[2]} AND last_seq > 0)
+    AND NOT EXISTS (SELECT 1 FROM snapshot WHERE doc_id = ${p[3]})
+  ON CONFLICT (doc_id) DO NOTHING
 `;
 
 /** Takes the next sequence number for a document; `$1`/`?` is the document id. */

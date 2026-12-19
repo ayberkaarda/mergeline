@@ -9,11 +9,11 @@
 [![CI](https://github.com/ayberkaarda/mergeline/actions/workflows/ci.yml/badge.svg)](https://github.com/ayberkaarda/mergeline/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<img src="docs/images/app/editor-dark.png" alt="Koyu temada Mergeline editörü: solda bu tarayıcıda saklanan beş belgeyi gösteren belge listesi, başlıklar, paragraflar ve madde işaretli listeler içeren açık 'Kitchen renovation plan' belgesi, paragraf, H1-H3 ve listeler için bir blok araç çubuğu, başlık çubuğunda 'Local' senkronizasyon durumu ve 'Not encrypted' rozeti, altta da belgenin bu tarayıcıya kaydedildiğini söyleyen bir durum satırı" width="900">
+<img src="docs/images/app/editor-dark.png" alt="Koyu temada Mergeline editörü: solda bu tarayıcıda saklanan beş belgeyi gösteren belge listesi, başlıklar, paragraflar ve madde işaretli listeler içeren açık 'Kitchen renovation plan' belgesi, paragraf, H1-H3 ve listeler için bir blok araç çubuğu, başlık çubuğunda 'Synced' durumu, 'End-to-end encrypted' rozeti, iki ortak çalışanın yüzü ve Share düğmesi, metinde onların imleçleri ve bir seçim, altta da belgenin bu tarayıcıya kaydedildiğini söyleyen bir durum satırı" width="900">
 
 </div>
 
-> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); iki ila dört simüle istemcinin kendi ağ kabloları arkasında düzenleme yaptığı ve bir rozetin yakınsamayı bildirdiği Lab sayfası (P3); CI'da ve her gece çalışan bir yakınsama fuzz testi, OpenTelemetry ile relay telemetrisi ve bir Grafana panosu (P5); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Editör Yjs ile çalışıyor; kendi CRDT'miz Lab'in ikinci, düz metin motoru olarak çalışıyor. `main` dalında ayrıca kaydedilmiş bir Lab çalıştırmasını düzenleme düzenleme yeniden oynatan bir zaman çizelgesi kaydırıcısı (M2 modülü) ve adlar, renkler, canlı imleçler ve seçimlerle varlık bilgisi (presence, M3 modülü) var. OT vs CRDT sayfası bu karşılaştırmayı tarayıcıda çalıştırır (M6b modülü). Lab istemcilerini kendi CRDT'mize geçirebilir; Benchmark sayfası yayımlanan sayıları Yjs'e karşı gösterir ve tarayıcıda daha küçük bir iz çalıştırır (M1b modülü, incelemede). Bkz. [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** `main` dalında olanlar: çalışma alanı, relay, Docker Compose yığını ve CI (P0); TipTap, IndexedDB kalıcılığı ve kurulabilir çevrimdışı PWA ile yalnızca yerel çalışan editör (P1); WebSocket üzerinden relay odalarıyla özel bir ikili senkronizasyon protokolü, SQLite veya Postgres'te salt eklemeli (append-only) bir güncelleme günlüğü ve snapshot'lara sıkıştırma (P2); iki ila dört simüle istemcinin kendi ağ kabloları arkasında düzenleme yaptığı ve bir rozetin yakınsamayı bildirdiği Lab sayfası (P3); CI'da ve her gece çalışan bir yakınsama fuzz testi, OpenTelemetry ile relay telemetrisi ve bir Grafana panosu (P5); koyu ve açık temalı tasarım sistemi; Rust ile yazılmış, WebAssembly'ye derlenen ve Yjs'e karşı benchmark'lanan kendi FugueMax metin CRDT'si (M1 modülü); ve OT'yi aynı simüle ağ üzerinde CRDT'ye karşı ölçen bir senaryo çalıştırıcısıyla bir operational transformation motoru (M6 modülü). Editör Yjs ile çalışıyor; kendi CRDT'miz Lab'in ikinci, düz metin motoru olarak çalışıyor. `main` dalında ayrıca kaydedilmiş bir Lab çalıştırmasını düzenleme düzenleme yeniden oynatan bir zaman çizelgesi kaydırıcısı (M2 modülü) ve adlar, renkler, canlı imleçler ve seçimlerle varlık bilgisi (presence, M3 modülü) var. OT vs CRDT sayfası bu karşılaştırmayı tarayıcıda çalıştırır (M6b modülü). Lab istemcilerini kendi CRDT'mize geçirebilir; Benchmark sayfası yayımlanan sayıları Yjs'e karşı gösterir ve tarayıcıda daha küçük bir iz çalıştırır (M1b modülü). Belgeler varsayılan olarak uçtan uca şifrelenir; anahtar paylaşım bağlantısındadır (M4 modülü, incelemede). Bkz. [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -172,6 +172,21 @@ Lab, her istemcinin yaptığı her güncellemeyi Yjs'in ürettiği hâliyle ve y
 
 Her tarayıcı bir ad ve dört replika renginden birini seçer (yerelde saklanır, belge araç çubuğundaki kendi yüzünden değiştirilir); ortak çalışanlar kilit rozetinin yanında yüzler, metinde ise ad etiketli imleçler ve kendi renklerinde seçimler olarak görünür. Awareness üzerinden gelen her şey önce doğrulanır: adlar temizlenir ve 32 karaktere kısaltılır, renkler yalnızca bir palet yuvası seçer, yenilenmeyen durumlar 30 sn sonra kaybolur. Ayrıntılar: [docs/protocol.md](docs/protocol.md#presence-state).
 
+### Uçtan uca şifreleme (M4)
+
+Yeni belgeler uçtan uca şifrelenir. Her belgenin bu tarayıcının IndexedDB'sinde duran ve yalnızca paylaşım bağlantısının içinde, `#k=` sonrasında taşınan 256 bitlik bir sırrı vardır: tarayıcılar fragment'i hiçbir sunucuya göndermez, uygulama da anahtarı kaydeder kaydetmez onu adres çubuğundan siler. HKDF bu sırdan bir AES-GCM-256 anahtarı (WebCrypto'da dışa aktarılamaz), bir erişim kanıtı ve bir parmak izi türetir. Her güncelleme, snapshot ve varlık durumu (adlar dahil) tarayıcıdan rastgele 96 bitlik bir nonce ile bir zarf olarak çıkar; zarf belge id'si, protokol sürümü, anahtar dönemi (epoch) ve varlık bilgisi için istemci id'si ve saatiyle birlikte doğrulanır, yani hiçbir şey çözülemez hale gelmeden başka bir belgeye, döneme ya da istemciye taşınamaz.
+
+Relay yalnızca eklemeli bir şifreli metin günlüğü ve erişim kanıtının SHA-256 özetini tutar: güncellemeleri sıralar, saklar, iletir ve tüm sınırları uygular ama okuyamaz; anahtarı olmayan bir istemci tek bir bayt almadan reddedilir. Relay okuyamadığını birleştiremeyeceği için el sıkışma durum vektörleri yerine sıra numaralarıyla yürür ve günlüğü sıkıştırmak için şifreli snapshot'ları istemciler yükler. Relay bir snapshot'ı denetleyemediği için bir önceki kontrol noktasını ve ondan sonraki tüm güncellemeleri saklar: katılan istemciler belgeyi bunlardan kurar, en yeni snapshot'ı bunlarla karşılaştırır ve eksik olanı değiştirir; anahtar sahiplerinin geçmişi bilerek yok etmeyeceğine güvenilir. **Rotate key** belgeyi yeni bir anahtarla yeniden şifreler; eski bağlantılar çalışmaz olur, bağlı ortak çalışanlar yeni bağlantıyı alana kadar kilitli kalır. Bağlantı, relay döndürmeyi onaylamadan koparsa tarayıcı iki anahtarı da saklar ve relay'in kabul ettiğini kullanır. Bir bağlantıdan gelen anahtar, kayıtlı olanın yerine ancak relay onu kabul ettikten sonra geçer; editör de yalnızca relay'in kabul ettiği (çevrimdışıyken daha önce kabul ettiği) bir anahtarla açılır. Anahtarı olmayan ya da eski anahtarlı bir bağlantı belgeyi değil kilitli bir sayfayı açar. Şifrelemeden önce oluşturulan belgeler relay tarafından okunabilir kalır. Tasarım ve ödünleşimler: [ADR 0005](docs/adr/0005-end-to-end-encryption.md); hat biçimi: [docs/protocol.md](docs/protocol.md#end-to-end-encrypted-rooms).
+
+<p>
+<img src="docs/images/app/share-dark.png" alt="Koyu temada mutfak tadilatı planının üstünde Share penceresi: 'End-to-end encrypted' açıklaması, temel adresi soluk ve '#k=' anahtarı tam kontrastla gösteren bağlantı ve yanında açık yeşil 'Copy link' düğmesi, AES-GCM 256 anahtar parmak izi ile kırmızı 'Rotate key' düğmesi ve döndürmenin sonuçları, altta 'Lost the key? Nobody, including the relay, can recover it.'" width="900">
+</p>
+
+<p>
+<img src="docs/images/app/locked-dark.png" alt="Koyu temada kilitli sayfa: 'Key missing' rozeti, 'This document is end-to-end encrypted' başlığı, bağlantıda anahtar olmadığını anlatan metin ve tam bağlantıyı ya da anahtarı yapıştırmak için bir alan" width="440">
+<img src="docs/images/app/share-mobile-light.png" alt="Telefon boyutlu ekranda açık temada Share penceresi" width="200">
+</p>
+
 ## Teknoloji yığını
 
 | Bileşen     | Yol                                                            | Yığın                                                                                                   |
@@ -295,7 +310,7 @@ Mergeline yayın öncesi aşamada ve demolar için tasarlandı:
 - **Sınırlar.** Frame'ler, birleştirilmiş mesajlar, parça aktarımları, giden tamponlar, kuyruktaki gelen mesajlar, tamponlanan güncellemeler ve bellekteki odalar sınırlıdır; bozuk bir frame bağlantıyı kapatır ([Relay configuration](docs/protocol.md#relay-configuration)).
 - **Başlıklar.** nginx her yanıtta `Content-Security-Policy: frame-ancestors 'none'` ve `X-Content-Type-Options: nosniff` gönderir.
 
-Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
+Uygulamada oluşturulan belgeler uçtan uca şifrelenir ([Uçtan uca şifreleme](#uçtan-uca-şifreleme-m4)): relay yalnızca şifreli metin saklar, anahtarı hiç almaz ve anahtara sahip olduğunu kanıtlayamayan istemcileri reddeder. Yine de üst verileri görür: belge id'leri, güncellemelerin sayısı, boyutu ve zamanlaması, kaç kişinin ne zaman bağlı olduğu, IP adresleri ve bir anahtarın ne zaman döndürüldüğü. Güncellemeleri geri tutabilir ya da daha eski bir durum sunabilir; istemciler bunu fark edemez. Bir anahtar sahibi de geçmişi bilerek silebilir ([ADR 0005](docs/adr/0005-end-to-end-encryption.md#relay-an-append-only-ciphertext-log)). Bu özellikler testlerle gösterilmiştir, bir denetimle değil. Anahtarlar yalnızca onları oluşturan ya da açan tarayıcıda tutulur; site verilerini temizlemek onları siler ve kaybolan bir anahtarı kimse geri getiremez. Şifrelemeden önce oluşturulan belgeler ve relay'in şifreli olarak tanımadığı, anahtarsız id ile açılan belgeler şifrelenmez; relay bunları okuyabilir. Cihaza güvenilir: içerik, giden kuyruk ve anahtarlar tarayıcı profilinde şifresiz saklanır.
 
 ## Proje durumu
 
@@ -310,15 +325,15 @@ Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
 
 İsteğe bağlı modüller ([Modüller](#modüller)):
 
-| Modül | Kapsam                                                                                                     | Durum      |
-| ----- | ---------------------------------------------------------------------------------------------------------- | ---------- |
-| M1    | Rust'ta kendi FugueMax CRDT'miz, WebAssembly'ye derlenmiş, Yjs'e karşı benchmark'lanmış (ADR 0004)         | Tamamlandı |
-| M6    | OT motoru, senaryo çalıştırıcısı ve OT ile CRDT karşılaştırması ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md)) | Tamamlandı |
-| M2    | Zaman çizelgesi kaydırıcısı: kaydedilmiş bir Lab çalıştırmasının istemci renkleriyle yeniden oynatılması   | Tamamlandı |
-| M3    | Varlık bilgisi (presence): adlar, renkler, canlı imleçler ve seçimler, belge araç çubuğunda yüzler         | Tamamlandı |
-| M6b   | OT vs CRDT sayfası: iki çalıştırma adım adım, sanal zamanda eşzamanlı, bir ölçüm tablosuyla                | Tamamlandı |
-| M1b   | Kendi CRDT'miz Lab'in ikinci motoru olarak; yayımlanmış ve tarayıcı içi çalıştırmalarla Benchmark sayfası  | İncelemede |
-| M4    | Uçtan uca şifreleme                                                                                        | Planlandı  |
+| Modül | Kapsam                                                                                                        | Durum      |
+| ----- | ------------------------------------------------------------------------------------------------------------- | ---------- |
+| M1    | Rust'ta kendi FugueMax CRDT'miz, WebAssembly'ye derlenmiş, Yjs'e karşı benchmark'lanmış (ADR 0004)            | Tamamlandı |
+| M6    | OT motoru, senaryo çalıştırıcısı ve OT ile CRDT karşılaştırması ([docs/ot-vs-crdt.md](docs/ot-vs-crdt.md))    | Tamamlandı |
+| M2    | Zaman çizelgesi kaydırıcısı: kaydedilmiş bir Lab çalıştırmasının istemci renkleriyle yeniden oynatılması      | Tamamlandı |
+| M3    | Varlık bilgisi (presence): adlar, renkler, canlı imleçler ve seçimler, belge araç çubuğunda yüzler            | Tamamlandı |
+| M6b   | OT vs CRDT sayfası: iki çalıştırma adım adım, sanal zamanda eşzamanlı, bir ölçüm tablosuyla                   | Tamamlandı |
+| M1b   | Kendi CRDT'miz Lab'in ikinci motoru olarak; yayımlanmış ve tarayıcı içi çalıştırmalarla Benchmark sayfası     | Tamamlandı |
+| M4    | Uçtan uca şifreleme: bağlantı fragment'ında belge başına AES-GCM anahtarı, yalnızca şifreli metin gören relay | İncelemede |
 
 ### Bilinen sınırlamalar
 

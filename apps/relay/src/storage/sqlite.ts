@@ -2,13 +2,17 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  CLAIM_KEY_SQL,
   MIGRATIONS_TABLE_SQL,
   NEXT_SEQ_SQL,
   READ_PAGE_SQL,
   sqliteMigrations,
 } from './migrations.js';
 import {
+  type KeyRotationRecord,
+  type RoomKeyRecord,
   resolvePageOptions,
+  type SealedCheckpointRecord,
   type ReadUpdatesOptions,
   type SnapshotRecord,
   type Storage,
@@ -136,6 +140,85 @@ export class SqliteStorage implements Storage {
     );
   }
 
+  snapshotAt(docId: string, uptoSeq: number): Promise<SnapshotRecord | undefined> {
+    const row = this.#db
+      .prepare('SELECT bytes FROM snapshot WHERE doc_id = ? AND upto_seq = ?')
+      .get(docId, uptoSeq) as { bytes: Uint8Array } | undefined;
+    return Promise.resolve(row && { docId, uptoSeq, bytes: new Uint8Array(row.bytes) });
+  }
+
+  roomKey(docId: string): Promise<RoomKeyRecord | undefined> {
+    const row = this.#db
+      .prepare('SELECT epoch, verifier, base_seq FROM room_key WHERE doc_id = ?')
+      .get(docId) as { epoch: number; verifier: Uint8Array; base_seq: number } | undefined;
+    return Promise.resolve(
+      row && {
+        epoch: Number(row.epoch),
+        verifier: new Uint8Array(row.verifier),
+        baseSeq: Number(row.base_seq),
+      },
+    );
+  }
+
+  claimRoomKey(docId: string, verifier: Uint8Array): Promise<boolean> {
+    const result = this.#db
+      .prepare(CLAIM_KEY_SQL(['?', '?', '?', '?']))
+      .run(docId, verifier, docId, docId);
+    return Promise.resolve(Number(result.changes) === 1);
+  }
+
+  rotateRoomKey(docId: string, rotation: KeyRotationRecord): Promise<boolean> {
+    return settle(() =>
+      this.#transaction(() => {
+        const updated = this.#db
+          .prepare(
+            'UPDATE room_key SET epoch = ?, verifier = ?, base_seq = ? WHERE doc_id = ? AND epoch = ?',
+          )
+          .run(rotation.epoch, rotation.verifier, rotation.uptoSeq, docId, rotation.fromEpoch);
+        if (Number(updated.changes) !== 1) return false;
+        this.#db
+          .prepare(
+            `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES (?, ?, ?)
+           ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
+          )
+          .run(docId, rotation.uptoSeq, rotation.snapshot);
+        // Snapshots and updates of the old key go: the relay keeps no ciphertext it replaced.
+        this.#db
+          .prepare('DELETE FROM snapshot WHERE doc_id = ? AND upto_seq <> ?')
+          .run(docId, rotation.uptoSeq);
+        this.#db
+          .prepare('DELETE FROM "update" WHERE doc_id = ? AND seq <= ?')
+          .run(docId, rotation.uptoSeq);
+        return true;
+      }),
+    );
+  }
+
+  putSealedSnapshot(docId: string, checkpoint: SealedCheckpointRecord): Promise<boolean> {
+    return settle(() =>
+      this.#transaction(() => {
+        const updated = this.#db
+          .prepare('UPDATE room_key SET base_seq = ? WHERE doc_id = ? AND epoch = ?')
+          .run(checkpoint.baseSeq, docId, checkpoint.epoch);
+        if (Number(updated.changes) !== 1) return false;
+        this.#db
+          .prepare(
+            `INSERT INTO snapshot (doc_id, upto_seq, bytes) VALUES (?, ?, ?)
+           ON CONFLICT (doc_id, upto_seq) DO UPDATE SET bytes = excluded.bytes`,
+          )
+          .run(docId, checkpoint.uptoSeq, checkpoint.snapshot);
+        // The base stays (with every update after it): no snapshot replaces history it covers.
+        this.#db
+          .prepare('DELETE FROM snapshot WHERE doc_id = ? AND upto_seq <> ? AND upto_seq <> ?')
+          .run(docId, checkpoint.uptoSeq, checkpoint.baseSeq);
+        this.#db
+          .prepare('DELETE FROM "update" WHERE doc_id = ? AND seq <= ?')
+          .run(docId, checkpoint.baseSeq);
+        return true;
+      }),
+    );
+  }
+
   close(): Promise<void> {
     this.#db.close();
     return Promise.resolve();
@@ -151,5 +234,14 @@ export class SqliteStorage implements Storage {
       this.#db.exec('ROLLBACK');
       throw error;
     }
+  }
+}
+
+/** Runs synchronous database work as a promise that rejects (instead of throwing) on failure. */
+function settle<T>(work: () => T): Promise<T> {
+  try {
+    return Promise.resolve(work());
+  } catch (error) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)));
   }
 }

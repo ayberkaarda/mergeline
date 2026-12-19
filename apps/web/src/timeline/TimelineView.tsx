@@ -10,6 +10,8 @@ import {
   useState,
 } from 'react';
 import * as Y from 'yjs';
+import { createEncryptedDocument } from '../e2e/createDocument';
+import { deleteKey } from '../e2e/keyStore';
 import { navigate, routePath } from '../router';
 import { describeError, useStore } from '../storeContext';
 import { Button, ClientChip, Icon, Segmented, cx } from '../ui';
@@ -649,7 +651,8 @@ function SaveVersion({
     let target: YjsDocument | undefined;
     let failure: unknown;
     try {
-      created = (await store.create(title)).id;
+      // Encrypted like every new document: the key exists before the document does.
+      created = (await createEncryptedDocument(store, title)).id;
       target = new YjsDocument(created);
       await target.whenLoaded;
       const fragment = target.ydoc.getXmlFragment(CONTENT_FIELD);
@@ -663,7 +666,11 @@ function SaveVersion({
     }
     if (failure !== undefined) {
       // Leave no empty document behind in the list.
-      if (created) await store.delete(created).catch(() => undefined);
+      if (created) {
+        const id = created;
+        await store.delete(id).catch(() => undefined);
+        await deleteKey(id).catch(() => undefined);
+      }
       setState({ saving: false, error: describeError(failure) });
       return;
     }

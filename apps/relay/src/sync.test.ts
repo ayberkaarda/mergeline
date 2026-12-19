@@ -1,5 +1,7 @@
 import {
+  DocumentCipher,
   ErrorCode,
+  generateSecret,
   SyncProvider,
   webSocketTransport,
   type SyncError,
@@ -59,14 +61,17 @@ describe.each(backends)('sync over WebSocket (%s)', (_name, createStorage, enabl
     await storage.close();
   });
 
-  function client(token: TokenSource = () => issueRoomToken(SECRET, docId, 60).token) {
+  function client(
+    token: TokenSource = () => issueRoomToken(SECRET, docId, 60).token,
+    encryption?: DocumentCipher,
+  ) {
     const doc = new Y.Doc();
     const errors: SyncError[] = [];
     const provider = new SyncProvider(
       doc,
       docId,
       webSocketTransport(`ws://127.0.0.1:${port}/rooms/${docId}`),
-      { token, backoff: { baseMs: 20, maxMs: 200 } },
+      { token, backoff: { baseMs: 20, maxMs: 200 }, ...(encryption ? { encryption } : {}) },
     );
     provider.on('error', (error) => errors.push(error));
     providers.push(provider);
@@ -82,6 +87,41 @@ describe.each(backends)('sync over WebSocket (%s)', (_name, createStorage, enabl
     await until(() => a.text.toString() === b.text.toString() && a.text.length === 11);
     await Promise.all([a.provider.whenSynced(), b.provider.whenSynced()]);
     expect(await storage.lastSeq(docId)).toBeGreaterThanOrEqual(2);
+  });
+
+  it('stores only ciphertext for an encrypted document, through eviction and a late join', async () => {
+    const MARKER = 'relay-must-not-see-this';
+    const secret = generateSecret();
+    const token = () => issueRoomToken(SECRET, docId, 60).token;
+    const a = client(token, await DocumentCipher.create(docId, secret));
+    const b = client(token, await DocumentCipher.create(docId, secret));
+    a.provider.awareness.setLocalStateField('user', { name: 'Ada Lovelace', color: '#3b82f6' });
+    await Promise.all([a.provider.whenSynced(), b.provider.whenSynced()]);
+    a.text.insert(0, `${MARKER} `);
+    b.text.insert(0, 'second ');
+    await until(() => a.text.toString() === b.text.toString() && a.text.length > 20);
+    await Promise.all([a.provider.whenSynced(), b.provider.whenSynced()]);
+    await Promise.all([a.provider.destroyAsync(), b.provider.destroyAsync()]);
+
+    const stored = [
+      ...(await storage.readUpdates(docId, 0)).updates.map((update) => update.bytes),
+      ...[await storage.latestSnapshot(docId)].flatMap((snapshot) => snapshot?.bytes ?? []),
+    ];
+    expect(stored.length).toBeGreaterThan(0);
+    for (const bytes of stored) {
+      expect(Buffer.from(bytes).includes(MARKER)).toBe(false);
+      expect(Buffer.from(bytes).includes('second')).toBe(false);
+    }
+    expect((await storage.roomKey(docId))?.epoch).toBe(0);
+
+    // After the room was evicted, a late joiner with the key reads it from storage; one
+    // without it is refused.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const late = client(token, await DocumentCipher.create(docId, secret));
+    await until(() => late.text.toString() === a.text.toString());
+    const keyless = client(token);
+    await until(() => keyless.provider.locked === 'key-required');
+    expect(keyless.text.toString()).toBe('');
   });
 
   it('merges edits one client made offline once it reconnects', async () => {

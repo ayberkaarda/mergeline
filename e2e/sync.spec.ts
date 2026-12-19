@@ -1,5 +1,5 @@
 import { expect, test, type Browser, type Page } from '@playwright/test';
-import { createDocument, editorContent, relayGate } from './helpers';
+import { createSharedDocument, editorContent, relayGate } from './helpers';
 
 const syncStatus = (page: Page) => page.locator('.sync-status__state');
 const peers = (page: Page) => page.locator('.sync-status__peers');
@@ -28,7 +28,7 @@ test('two browsers converge after concurrent edits, offline edits and a late joi
   const alice = await browser.newContext();
   const aliceRelay = await relayGate(alice);
   const a = await alice.newPage();
-  const path = await createDocument(a);
+  const path = await createSharedDocument(a);
   await expect(syncStatus(a)).toHaveText('Synced');
 
   const { context: bob, page: b, relay: bobRelay } = await join(browser, path);

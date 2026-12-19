@@ -2,6 +2,7 @@
 import { writeFileSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
+import { DocumentCipher } from './e2e.js';
 import { SimulatedLink } from './memory-transport.js';
 import { SyncProvider } from './provider.js';
 import { MemoryUpdateLog, RoomHost, type RoomHostOptions } from './server.js';
@@ -20,6 +21,11 @@ import { divergence, docState, prng, type DocState } from './test-utils.js';
  * reconnect jitter) comes from the seed, so a failing seed replays exactly. Times in the summary
  * are simulated milliseconds, except the total, which is wall time.
  *
+ * The same seeds also run against end-to-end encrypted rooms (FUZZ_SEALED_SEEDS of them,
+ * default 8): the relay then stores ciphertext only and clients compact the log themselves.
+ * WebCrypto finishes outside the simulated clock and nonces are random, so those runs are not
+ * bit-for-bit replayable, but they must converge all the same.
+ *
  * FUZZ_SEEDS (default 24), FUZZ_SEED_START (default 1) and FUZZ_ROUNDS (default 14) size the
  * run; FUZZ_STATS_FILE writes the per-seed statistics as JSON.
  */
@@ -27,6 +33,7 @@ import { divergence, docState, prng, type DocState } from './test-utils.js';
 const SEEDS = envInt('FUZZ_SEEDS', 24);
 const SEED_START = envInt('FUZZ_SEED_START', 1);
 const ROUNDS = envInt('FUZZ_ROUNDS', 14);
+const SEALED_SEEDS = envInt('FUZZ_SEALED_SEEDS', 8);
 /** Simulated time the replicas get to converge after the heal, shared by every later wait. */
 const CONVERGE_BUDGET_MS = 30_000;
 /** Wall-clock budget of one seed before teardown; the test timeout leaves room for cleanup. */
@@ -104,6 +111,12 @@ describe('convergence fuzz', () => {
       stats.push(await runSeed(seed));
     });
   }
+
+  for (let seed = SEED_START; seed < SEED_START + SEALED_SEEDS; seed++) {
+    it(`seed ${seed} converges end-to-end encrypted`, { timeout: TEST_TIMEOUT_MS }, async () => {
+      await runSeed(seed, await DocumentCipher.create(DOC, sealedSecret(seed)));
+    });
+  }
 });
 
 interface Replica {
@@ -140,6 +153,8 @@ async function advanceUntil(
     if (Date.now() > until) throw new Error(`timed out waiting for ${what}`);
     wall.check(what);
     await vi.advanceTimersByTimeAsync(STEP_MS);
+    // WebCrypto settles on the real event loop (encrypted runs); setImmediate is not faked.
+    await new Promise((resolve) => setImmediate(resolve));
   }
 }
 
@@ -152,7 +167,7 @@ async function settle<T>(promise: Promise<T>, what: string, wall: WallDeadline):
   return settled;
 }
 
-async function runSeed(seed: number): Promise<SeedStats> {
+async function runSeed(seed: number, cipher?: DocumentCipher): Promise<SeedStats> {
   const started = performance.now();
   const simulatedStart = Date.now();
   const wall = new WallDeadline();
@@ -213,6 +228,9 @@ async function runSeed(seed: number): Promise<SeedStats> {
       ackTimeoutMs: 400,
       resyncIntervalMs: 300,
       writerId: `replica-${index}`,
+      ...(cipher
+        ? { encryption: cipher, compactAfterUpdates: hostOptions.compactAfterUpdates }
+        : {}),
     });
     const errors: string[] = [];
     provider.on('error', (error) => {
@@ -322,9 +340,17 @@ async function runSeed(seed: number): Promise<SeedStats> {
   // After the final eviction the log replays to exactly the converged document.
   const restored = new Y.Doc();
   const snapshot = await log.latestSnapshot(DOC);
-  if (snapshot) Y.applyUpdate(restored, snapshot.bytes);
+  const epoch = (await log.roomKey(DOC))?.epoch ?? 0;
+  if (snapshot) {
+    Y.applyUpdate(
+      restored,
+      cipher ? await cipher.openSnapshot(epoch, snapshot.uptoSeq, snapshot.bytes) : snapshot.bytes,
+    );
+  }
   const { updates } = await log.readUpdates(DOC, snapshot?.uptoSeq ?? 0, { limit: 1e9 });
-  for (const { bytes } of updates) Y.applyUpdate(restored, bytes);
+  for (const { bytes } of updates) {
+    Y.applyUpdate(restored, cipher ? (await cipher.openUpdate(epoch, bytes)).update : bytes);
+  }
   const replayed = divergence([restored], content, result.final);
   restored.destroy();
   expect(replayed, `replay of seed ${seed}`).toBeUndefined();
@@ -332,6 +358,12 @@ async function runSeed(seed: number): Promise<SeedStats> {
   result.simulatedMs = Date.now() - simulatedStart;
   result.runMs = Math.round(performance.now() - started);
   return result;
+}
+
+/** A document secret derived from the seed, so a failing encrypted seed is easy to name. */
+function sealedSecret(seed: number): Uint8Array {
+  const random = prng(seed ^ 0x6a09e667);
+  return Uint8Array.from({ length: 32 }, () => Math.floor(random() * 256));
 }
 
 /** Distinct non-zero 32-bit Yjs client ids drawn from `random`. */

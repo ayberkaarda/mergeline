@@ -19,6 +19,11 @@
       "mergeline-dist": "./dist/server.js",
       "default": "./src/server.ts"
     },
+    "./e2e": {
+      "types": "./src/e2e.ts",
+      "mergeline-dist": "./dist/e2e.js",
+      "default": "./src/e2e.ts"
+    },
     "./idb": {
       "types": "./src/idb-queue.ts",
       "mergeline-dist": "./dist/idb-queue.js",

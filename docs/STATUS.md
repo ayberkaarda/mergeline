@@ -1,11 +1,11 @@
 # Status
 
-| Field          | Value                                                      |
-| -------------- | ---------------------------------------------------------- |
-| Current phase  | Optional modules                                           |
-| Open PR        | M1b engine toggle and benchmark page (`feat/engine-bench`) |
-| Last CI result | Green on `main`                                            |
-| Next step      | End-to-end encryption                                      |
+| Field          | Value                                            |
+| -------------- | ------------------------------------------------ |
+| Current phase  | Optional modules                                 |
+| Open PR        | M4 end-to-end encryption (`feat/e2e-encryption`) |
+| Last CI result | Green on `main`                                  |
+| Next step      | Review of M4                                     |
 
 ## Phases
 
@@ -27,7 +27,8 @@
 | M2     | Timeline scrubber                                    | Done      |
 | M3     | Presence: names, colours, carets and selections      | Done      |
 | M6b    | OT vs CRDT page in the web app                       | Done      |
-| M1b    | Mergeline CRDT as a lab engine, benchmark page       | In review |
+| M1b    | Mergeline CRDT as a lab engine, benchmark page       | Done      |
+| M4     | End-to-end encryption                                | In review |
 
 ## P1 — Local-only editor
 
@@ -299,3 +300,36 @@
   published numbers and a finished run in the browser (the module-dependent tests require it
   when `MERGELINE_REQUIRE_WASM=1`, as in CI), and the not-included messages in a build without
   the module.
+
+## M4 — End-to-end encryption
+
+- Design: [ADR 0005](adr/0005-end-to-end-encryption.md); wire format in
+  [protocol.md](protocol.md#end-to-end-encrypted-rooms).
+- Per-document 256-bit secret in the share link's fragment (`#k=`); HKDF-SHA-256 (salt = document
+  id) derives a non-extractable AES-GCM-256 key, an access proof (the relay stores its SHA-256)
+  and a fingerprint. Envelopes with random 96-bit nonces and AAD binding document id, protocol
+  version, kind, key epoch and the snapshot sequence or presence client id and clock; updates
+  carry a sender id and counter inside the ciphertext, and replays are dropped.
+- Relay: encrypted rooms are claimed by the first `SealedHello` on an empty document; plain
+  Hellos get `KeyRequired`, wrong keys `KeyRejected`. It stores an append-only ciphertext log,
+  checks envelope headers and every existing limit, and refuses presence states that are not
+  sealed. Compaction moves to the clients (`SealedSnapshot`); rotation (`Rotate`) replaces key,
+  snapshot and log in one transaction and closes every other connection. New `room_key` table
+  (SQLite and Postgres).
+- Provider: sequence-number handshake instead of state vectors, ordered asynchronous decryption,
+  gap detection, client-side compaction, `rotateKey`, a `locked` state that stops reconnecting.
+- Web app: new documents are encrypted by default, existing ones stay plain. Keys live in
+  IndexedDB (`mergeline-keys`), the fragment is removed from the address bar at startup,
+  `Referrer-Policy: no-referrer`. Lock badge in the doc toolbar and lock icons in the list; Share
+  dialog with the link (base dimmed, key in `ink-1`), Copy link, fingerprint, Rotate key with a
+  confirmation and its consequences, and the lost-key footer; a locked state for links without a
+  key or with a rotated one, where a full link or key can be pasted.
+- Tests: Vitest for envelopes (round trip, nonce uniqueness over 500 seals, every tampered byte,
+  other document, kind, epoch, sequence, client id or clock, wrong key), the codec, the room host
+  (malformed frames, claiming, snapshots, rotations), providers over simulated links (convergence
+  with no plaintext in any frame or stored byte, late join from a client snapshot, relay restart,
+  locks, rotation, replay), the convergence fuzz over encrypted rooms (8 seeds in CI), storage
+  and WebSocket integration against SQLite and Postgres (no plaintext in stored bytes).
+  Playwright: two browsers share a link and converge with no plaintext or name in any relay
+  frame, a link without its key shows the locked state and unlocks with the full link, rotating
+  locks out the connected collaborator and the old link while the new link opens everything.

@@ -3,7 +3,9 @@
 // and light; the lab with two clients diverged and converged and with four clients, and the
 // inspector dock; the timeline replaying a lab run, desktop and phone; the OT vs CRDT comparison
 // stepped into a server outage, desktop and phone; the lab on the Mergeline CRDT after the
-// same-sentence scenario and the benchmark page after a run in the browser, desktop and phone)
+// same-sentence scenario and the benchmark page after a run in the browser, desktop and phone;
+// the share dialog of an end-to-end encrypted document and the locked state of a link without
+// its key, desktop and phone, dark and light)
 // into docs/images/app. Runs
 // headless Chromium against a production build and an in-memory relay, so the editor shots show
 // two collaborators' carets and faces.
@@ -12,7 +14,9 @@
 //   node scripts/screenshots.mjs --url URL    capture from a server that is already running
 //                                             (and proxies to a relay that accepts its origin)
 //   node scripts/screenshots.mjs --only NAME  capture one group: documents, lab, timeline,
-//                                             compare, engine or benchmark
+//                                             compare, engine, benchmark or share
+//
+// SCREENSHOT_PORT and SCREENSHOT_RELAY_PORT move the preview server and relay off their defaults.
 import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -21,9 +25,9 @@ import { chromium } from '@playwright/test';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = join(root, 'docs', 'images', 'app');
-const PORT = 4179;
+const PORT = Number(process.env.SCREENSHOT_PORT ?? 4179);
 /** An own relay for the shots; the preview server proxies relay paths to it. */
-const RELAY_PORT = 8797;
+const RELAY_PORT = Number(process.env.SCREENSHOT_RELAY_PORT ?? 8797);
 const RELAY_URL = `http://127.0.0.1:${RELAY_PORT}`;
 
 const urlFlag = process.argv.indexOf('--url');
@@ -33,7 +37,7 @@ if (urlFlag > -1 && !/^https?:\/\//.test(externalUrl ?? '')) {
   process.exit(2);
 }
 const baseURL = externalUrl ?? `http://127.0.0.1:${PORT}`;
-const GROUPS = ['documents', 'lab', 'timeline', 'compare', 'engine', 'benchmark'];
+const GROUPS = ['documents', 'lab', 'timeline', 'compare', 'engine', 'benchmark', 'share'];
 const onlyFlag = process.argv.indexOf('--only');
 const only = onlyFlag > -1 ? process.argv[onlyFlag + 1] : undefined;
 if (onlyFlag > -1 && !GROUPS.includes(only)) {
@@ -98,6 +102,42 @@ async function createDocument(page, title) {
   // The breadcrumb shows the stored title: leaving earlier could cut the write short.
   await page.locator('.editor-page__crumb [aria-current="page"]', { hasText: title }).waitFor();
   await page.locator('.save-indicator', { hasText: /^Saved$/ }).waitFor();
+}
+
+/**
+ * The share link of the open document, read from its Share dialog: a path with the key after
+ * `#k=`, which is what a collaborator needs to open an encrypted document.
+ */
+async function shareLinkPath(page) {
+  await page.getByRole('button', { name: 'Share', exact: true }).click();
+  const link = await page.locator('.share-dialog__url').textContent();
+  await page.getByRole('button', { name: 'Done' }).click();
+  const url = new URL(link ?? '');
+  return `${url.pathname}${url.hash}`;
+}
+
+/**
+ * A fixed, made-up key and fingerprint in place of the real ones before a capture: a picture of
+ * the Share dialog must never publish a working key, least of all one of an external deployment.
+ */
+const DISPLAY_KEY = '#k=EXAMPLE-not-a-real-key-00000000000000000000';
+const DISPLAY_FINGERPRINT = 'AES-GCM 256 · fingerprint 3A9F 61C2 0B7E';
+
+async function showSyntheticKey(page) {
+  await page.evaluate(
+    ({ key, fingerprint }) => {
+      for (const element of document.querySelectorAll('.sc-link__key')) element.textContent = key;
+      for (const element of document.querySelectorAll('.share-dialog__url')) {
+        element.setAttribute('title', `${element.textContent ?? ''}`);
+      }
+      for (const element of document.querySelectorAll('.share-dialog__fingerprint')) {
+        element.textContent = fingerprint;
+      }
+    },
+    { key: DISPLAY_KEY, fingerprint: DISPLAY_FINGERPRINT },
+  );
+  const shown = await page.locator('.share-dialog').innerHTML();
+  if (/#k=(?!EXAMPLE)/.test(shown)) throw new Error('a real key is still visible in the dialog');
 }
 
 async function writeKitchenPlan(page) {
@@ -209,7 +249,7 @@ async function capture(browser, device) {
   await writeKitchenPlan(page);
   await page.locator('.sync-status__state', { hasText: /^Synced$/ }).waitFor();
   const editorPath = new URL(page.url()).pathname;
-  const collaborators = await joinCollaborators(browser, editorPath);
+  const collaborators = await joinCollaborators(browser, await shareLinkPath(page));
 
   const files = [];
   for (const theme of THEMES) {
@@ -495,6 +535,68 @@ async function captureCompare(browser) {
   return files;
 }
 
+/**
+ * The Share dialog of the encrypted kitchen plan (with two collaborators present), and what a
+ * collaborator sees when the link lost its key.
+ */
+async function captureShare(browser, device) {
+  const context = await browser.newContext({
+    baseURL,
+    viewport: device.viewport,
+    deviceScaleFactor: device.deviceScaleFactor,
+    isMobile: device.isMobile ?? false,
+    hasTouch: device.isMobile ?? false,
+    reducedMotion: 'reduce',
+    serviceWorkers: 'block',
+  });
+  await withIdentity(context, AUTHOR);
+  const page = await context.newPage();
+  for (const title of SAMPLE_TITLES) await createDocument(page, title);
+  await writeKitchenPlan(page);
+  await page.locator('.sync-status__state', { hasText: /^Synced$/ }).waitFor();
+  const editorPath = new URL(page.url()).pathname;
+  const collaborators = await joinCollaborators(browser, await shareLinkPath(page));
+
+  const files = [];
+  for (const theme of THEMES) {
+    await page.evaluate((value) => localStorage.setItem('mergeline:theme', value), theme);
+    await page.goto(editorPath);
+    await page.getByRole('textbox', { name: 'Document content' }).waitFor();
+    await page.locator('.sync-status__state', { hasText: /^Synced$/ }).waitFor();
+    await page.getByRole('button', { name: 'Share', exact: true }).click();
+    await page.getByRole('dialog').waitFor();
+    await settle(page);
+    await showSyntheticKey(page);
+    const shareFile = join(outDir, `share${device.name}-${theme}.png`);
+    await page.screenshot({ path: shareFile });
+    files.push(shareFile);
+
+    // A collaborator whose link lost everything after the #.
+    const keyless = await browser.newContext({
+      baseURL,
+      viewport: device.viewport,
+      deviceScaleFactor: device.deviceScaleFactor,
+      isMobile: device.isMobile ?? false,
+      hasTouch: device.isMobile ?? false,
+      reducedMotion: 'reduce',
+      serviceWorkers: 'block',
+    });
+    await keyless.addInitScript((value) => localStorage.setItem('mergeline:theme', value), theme);
+    const locked = await keyless.newPage();
+    await locked.goto(editorPath);
+    await locked.getByRole('button', { name: 'Open document' }).click();
+    await locked.getByRole('heading', { name: 'This document is end-to-end encrypted' }).waitFor();
+    await settle(locked);
+    const lockedFile = join(outDir, `locked${device.name}-${theme}.png`);
+    await locked.screenshot({ path: lockedFile });
+    files.push(lockedFile);
+    await keyless.close();
+  }
+  for (const other of collaborators) await other.close();
+  await context.close();
+  return files;
+}
+
 /** Starts an in-memory relay that accepts the preview origin. */
 async function startRelay() {
   const relay = run('pnpm', ['--filter', '@mergeline/relay', 'exec', 'tsx', 'src/index.ts'], {
@@ -542,6 +644,11 @@ async function main() {
     if (wanted('compare')) for (const file of await captureCompare(browser)) console.log(file);
     if (wanted('engine')) for (const file of await captureEngine(browser)) console.log(file);
     if (wanted('benchmark')) for (const file of await captureBenchmark(browser)) console.log(file);
+    if (wanted('share')) {
+      for (const device of DEVICES) {
+        for (const file of await captureShare(browser, device)) console.log(file);
+      }
+    }
   } finally {
     await browser.close();
     stop(server);

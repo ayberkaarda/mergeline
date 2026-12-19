@@ -30,7 +30,7 @@ export function LockBadge({
       data-state={state}
     >
       <Icon name={state === 'on' ? 'lock' : state === 'off' ? 'unlock' : 'key'} />
-      {label ?? LABELS[state]}
+      <span className="ml-lock__label">{label ?? LABELS[state]}</span>
     </span>
   );
 }

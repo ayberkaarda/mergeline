@@ -46,6 +46,27 @@ export async function createDocument(page: Page): Promise<string> {
   return new URL(page.url()).pathname;
 }
 
+/**
+ * The share link of the open document as a path with its key (`/d/<id>#k=…`), read from the
+ * Share dialog: what a collaborator needs to open an end-to-end encrypted document.
+ */
+export async function shareLink(page: Page): Promise<string> {
+  await page.getByRole('button', { name: 'Share', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  const text = await dialog.locator('.share-dialog__url').textContent();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  await expect(dialog).toBeHidden();
+  const url = new URL(text ?? '');
+  expect(url.hash).toMatch(/^#k=[A-Za-z0-9_-]{43}$/);
+  return `${url.pathname}${url.hash}`;
+}
+
+/** Creates a document and returns its share link (path and key). */
+export async function createSharedDocument(page: Page): Promise<string> {
+  await createDocument(page);
+  return shareLink(page);
+}
+
 /** Waits until a service worker controls the page. */
 export async function waitForServiceWorker(page: Page): Promise<void> {
   await page.evaluate(async () => {
