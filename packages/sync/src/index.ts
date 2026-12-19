@@ -1,21 +1,29 @@
-export interface BackoffOptions {
-  /** Delay before the first retry, in milliseconds. */
-  baseMs?: number;
-  /** Upper bound for any single delay, in milliseconds. */
-  maxMs?: number;
-  /** Random source in [0, 1); injectable for deterministic tests. */
-  random?: () => number;
-}
-
-/**
- * Exponential backoff with "full jitter": the delay for `attempt` (0-based) is drawn uniformly
- * from [0, min(maxMs, baseMs * 2^attempt)).
- */
-export function backoffDelay(attempt: number, options: BackoffOptions = {}): number {
-  const { baseMs = 250, maxMs = 30_000, random = Math.random } = options;
-  if (!Number.isInteger(attempt) || attempt < 0) {
-    throw new RangeError(`attempt must be a non-negative integer, got ${attempt}`);
-  }
-  const ceiling = Math.min(maxMs, baseMs * 2 ** attempt);
-  return Math.floor(random() * ceiling);
-}
+export { backoffDelay, type BackoffOptions } from './backoff.js';
+export { ChunkAssembler, encodeFrames, type ChunkAssemblerOptions } from './chunking.js';
+export {
+  SimulatedLink,
+  type AcceptFn,
+  type LinkConditions,
+  type LinkStats,
+  type SimulatedLinkOptions,
+} from './memory-transport.js';
+export * from './protocol.js';
+export {
+  SyncProvider,
+  type SyncError,
+  type SyncProviderEvents,
+  type SyncProviderOptions,
+  type SyncStatus,
+  type TokenSource,
+} from './provider.js';
+export { MemoryQueueStore, type OutboundQueueStore, type QueuedUpdate } from './queue.js';
+export {
+  webSocketTransport,
+  type CloseInfo,
+  type Transport,
+  type TransportFactory,
+  type TransportHandlers,
+  type WebSocketConstructor,
+  type WebSocketLike,
+  type WebSocketTransportOptions,
+} from './transport.js';

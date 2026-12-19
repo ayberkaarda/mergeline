@@ -1,0 +1,243 @@
+# Sync protocol
+
+Mergeline clients keep a full Yjs document locally and exchange binary deltas with the relay over
+one WebSocket per document: `ws(s)://<relay>/rooms/<docId>`. This page describes the wire format
+and the session rules. The codec lives in `packages/sync/src/protocol.ts`, the client in
+`packages/sync/src/provider.ts` and the relay side in `packages/sync/src/server.ts` (used by
+`apps/relay`).
+
+## Framing
+
+Every WebSocket message is one binary frame:
+
+| Offset | Size     | Field                                   |
+| ------ | -------- | --------------------------------------- |
+| 0      | 1 byte   | Protocol version, currently `1`         |
+| 1      | 1 byte   | Message type                            |
+| 2      | variable | Fields of that type, in the order below |
+
+Fields use lib0 encodings:
+
+- `uint`: unsigned LEB128 varint (7 bits per byte, high bit = continue). Values up to
+  `Number.MAX_SAFE_INTEGER`.
+- `string`: `uint` byte length followed by UTF-8 bytes.
+- `bytes`: `uint` length followed by raw bytes.
+
+A frame must contain exactly one message: unknown versions or types, truncated fields and trailing
+bytes are rejected. Text frames are not part of the protocol; the relay closes the connection with
+`1003`.
+
+## Messages
+
+| Type | Name      | Direction      | Fields                                                           |
+| ---- | --------- | -------------- | ---------------------------------------------------------------- |
+| 0    | Hello     | client → relay | `docId: string`, `token: string`, `stateVector: bytes`           |
+| 1    | Diff      | relay → client | `update: bytes`, `stateVector: bytes`                            |
+| 2    | Update    | both           | `ref: uint`, `update: bytes`                                     |
+| 3    | Ack       | relay → client | `ref: uint`                                                      |
+| 4    | Awareness | both           | `update: bytes`                                                  |
+| 5    | Error     | relay → client | `code: uint`, `message: string`                                  |
+| 6    | Chunk     | both           | `transferId: uint`, `index: uint`, `total: uint`, `bytes: bytes` |
+
+- **Hello** opens a session (and may be repeated to resynchronise or to renew the token). `docId`
+  must match the URL; `token` is the room token; `stateVector` is `Y.encodeStateVector(doc)`.
+- **Diff** answers every Hello: `update = Y.encodeStateAsUpdate(relayDoc, clientStateVector)`, i.e.
+  only what the client is missing, plus the relay's own state vector so the client can send back
+  exactly what the relay is missing. Both are computed from committed state only.
+- **Update** carries a Yjs update. From a client, `ref` is a client-chosen id, unique per
+  connection, echoed in the Ack. From the relay, `ref` is the sequence number the update was
+  stored under.
+- **Ack** confirms that the client update with exactly this `ref` is durably stored. Acks are not
+  cumulative: on a lossy link update 1 can be lost while update 2 is acknowledged.
+- **Awareness** carries a y-protocols awareness update (presence, cursors, online status).
+- **Error** precedes a close initiated by the relay. The close code is `4000 + code`.
+- **Chunk** carries one slice of a frame too large to send at once (see below).
+
+Example: `Ack { ref: 5 }` is the three bytes `01 03 05`.
+
+### Error codes
+
+| Code | Name               | Meaning                                                      |
+| ---- | ------------------ | ------------------------------------------------------------ |
+| 1    | BadMessage         | Undecodable frame, malformed update, or message out of order |
+| 2    | Unauthorized       | Missing, invalid, expired or foreign room token              |
+| 3    | UnsupportedVersion | Unknown protocol version                                     |
+| 4    | TooLarge           | Reassembled message over the size limit                      |
+| 5    | Storage            | The relay could not load or persist the document             |
+| 6    | Overloaded         | Too many messages or chunk transfers in flight               |
+| 7    | HandshakeTimeout   | No Hello within the deadline (10 s by default)               |
+
+## Session
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant R as Relay
+  C->>R: Hello { docId, token, SV_c }
+  Note over R: verify token, load room (snapshot + update log)
+  R-->>C: Diff { update = state − SV_c, SV_r }
+  R-->>C: Awareness { current room presence }
+  C->>R: Update { ref: n, update = local − SV_r }
+  Note over R: persist (seq s), apply, broadcast
+  R-->>C: Ack { ref: n }
+  R-->>Others: Update { ref: s, update }
+```
+
+1. The client connects and sends Hello. Nothing else is accepted before it.
+2. The relay checks the token (on every Hello), loads the room and replies with Diff and the room's
+   awareness states. The session ends with `Unauthorized` when the token expires unless a newer
+   Hello carried a fresh token; the provider then reconnects and asks its token source again.
+3. The client applies the Diff and sends `Y.encodeStateAsUpdate(doc, relayStateVector)` as one
+   Update, which covers every edit made offline, whether or not it is still in the outbound queue.
+4. Afterwards each local Yjs update is written to the outbound queue first, then sent as an Update.
+   It leaves the queue when the relay acknowledges that very update (or the handshake update that
+   covered it).
+5. The relay handles one update per room at a time. It first integrates the update into a
+   staging copy of the committed room state: if that fails the update is refused and never
+   reaches the log; if it changes nothing (a resend after a lost Ack, or a duplicate of an update
+   still waiting for missing dependencies) it is acknowledged without growing the log. Otherwise
+   the relay appends it to the log, and only after the append succeeded applies it to the room
+   document, broadcasts it and acknowledges it. Updates whose dependencies are missing may hold
+   at most 4 MiB per room; beyond that they are refused with `TooLarge`.
+
+Clients send only Hello, Update and Awareness; a Diff, Ack or Error from a client closes the
+connection before the message is queued. Queued messages count against the per-peer byte limit
+with their real size.
+
+The outbound queue is shared by every tab of a browser profile, so entries are keyed by writer
+(one random id per provider) and id. A provider adopts entries left by other writers when it
+starts, covers them with its handshake update and removes them by key once that is acknowledged.
+When the queue grows past 100 entries it is merged into one row that remembers which updates it
+contains; the row leaves the queue only when the row itself, or every one of those updates, has
+been acknowledged. A failed queue write keeps the edit in memory (it is still sent), sets
+`queueFailed` and is retried; a failed removal is retried with the next one. Version 1 of the
+IndexedDB queue (rows keyed without a writer) is migrated on open, inside the upgrade transaction.
+
+The client reports its state through `status` events: `connecting` → `online` (Hello sent) →
+`syncing` (Diff pending or updates unacknowledged) ⇄ `synced`, and `offline` between attempts.
+
+### Recovery
+
+- **Lost connection**: reconnect with exponential backoff and full jitter
+  (`delay = random(0, min(maxMs, baseMs · 2^attempt))`, defaults 250 ms and 30 s). The attempt
+  counter resets after a successful Diff.
+- **Lost Hello, Diff, Update or Ack** (possible on the simulated lossy link): if a Diff does not
+  arrive, or the oldest unacknowledged Update stays unacknowledged, longer than the timeout (15 s
+  by default) the client reconnects and the handshake repairs the gap. Acks for newer updates do
+  not reset that clock.
+- **Lost Update from the relay**: Yjs parks updates whose dependencies are missing. When that
+  happens the client repeats Hello on the same connection to fetch the gap. An optional periodic
+  resync (`resyncIntervalMs`) covers a lost final update.
+- **Relay storage failure**: the relay closes every connection in the room with `Storage` and drops
+  the room from memory; clients reconnect, the room is rebuilt from storage, and their unacknowledged
+  updates fill in the rest. A stored update that cannot be read makes loading the room fail
+  instead of being skipped, so it is never compacted away.
+- **Browser offline**: the web app disconnects on the window `offline` event and reconnects on
+  `online`, rather than waiting for a half-open socket to time out.
+
+## Chunking
+
+The relay accepts WebSocket frames up to 1 MiB. A message whose frame is larger, for example a long
+offline session, is encoded once and split into Chunk frames of at most 256 KiB. Slices of one
+transfer are sent in order with `index = 0 … total − 1`; the receiver concatenates them and
+decodes the result as a regular frame. Rules enforced on receipt:
+
+- slices of a transfer arrive in order and are never empty;
+- a transfer has at most 4096 slices;
+- the reassembled size, and the bytes held by all unfinished transfers of a connection together,
+  stay under the limit (32 MiB at the relay, 64 MiB at the client);
+- at most 4 transfers are in progress per connection, and one that sees no slice for 60 s is
+  dropped by a timer;
+- a reassembled frame is never itself a Chunk.
+
+The relay sends large Diffs frame by frame, waiting while more than 1 MiB is buffered on the
+socket. An offline delta larger than the relay's 32 MiB message limit cannot be delivered in one
+handshake; that is a documented limit, far beyond what a text document produces.
+
+## Awareness
+
+The provider owns a y-protocols `Awareness` instance. Local changes are sent as Awareness messages;
+the relay keeps a room-level awareness, forwards changes to the other members and sends the full
+set to new members after their Diff. A connection owns the client ids it announced first (at
+most 4); awareness updates that speak for an id owned by another connection are ignored, so nobody
+can overwrite or remove someone else's presence. When a connection closes the relay announces the removal of
+every client id that connection controlled, without bumping their clocks, and forgets them. On
+reconnect the client re-announces its state with a bumped clock, so the other members accept it
+again. While offline, a client drops every remote state, so the UI shows other users as offline.
+
+## Room tokens and origins
+
+Tokens are `base64url(payload) "." base64url(HMAC-SHA256(secret, base64url(payload)))` with payload
+`{"d": docId, "e": expiresAtUnixSeconds}`. A token is valid for one document until it expires
+(1 hour by default). The token travels inside Hello rather than in the URL, so it does not end up in
+proxy access logs.
+
+`POST /token` with `{"docId": "..."}` issues a token. It is a demo endpoint, served only when
+`DEMO_TOKENS` is on (the default outside `NODE_ENV=production`; the Compose demo stack turns it on):
+any browser on an allowed origin gets a token for any document, and requests without an `Origin`
+header get none. A real deployment turns it off and issues tokens after authenticating the user.
+
+WebSocket upgrades must come from an origin in `ALLOWED_ORIGINS`. Upgrades without an `Origin`
+header are allowed because only browsers send one reliably; they still need a valid token.
+
+## Relay configuration
+
+| Variable             | Default                                                   | Purpose                     |
+| -------------------- | --------------------------------------------------------- | --------------------------- |
+| `RELAY_TOKEN_SECRET` | random per process (warning logged)                       | HMAC secret, 32+ characters |
+| `TOKEN_TTL_SECONDS`  | `3600`                                                    | Lifetime of issued tokens   |
+| `ALLOWED_ORIGINS`    | `http://localhost:5173`, `:4173`, `:8080` (and 127.0.0.1) | Comma-separated, `*` = any  |
+| `DEMO_TOKENS`        | on unless `NODE_ENV=production`                           | Serve `POST /token`         |
+
+Other limits (constructor options of the relay and room host): 1 MiB WebSocket frames, 32 MiB
+reassembled messages, 8 MiB outbound buffer per peer before a slow reader is dropped, 64 queued
+inbound messages and 64 MiB of queued inbound bytes per peer (reading pauses above 8 MiB), 1000
+resident rooms, 10 s Hello deadline, 30 s idle time before an empty room is evicted. A room whose
+only joiner left while it was loading is evicted like any other empty room.
+
+One relay owns a database: on Postgres the relay takes a session advisory lock at startup and a
+second instance refuses to start ([ADR 0003](adr/0003-single-relay-instance.md)). If the
+connection holding the lock fails, the relay refuses further writes and exits so its supervisor
+can restart it.
+
+## Documents in the web app
+
+- **Title**: the title lives in the document's shared `meta` map as well as in the local document
+  list, so a rename syncs like any other edit. A fresh local copy that still says "Untitled"
+  adopts the shared title and never overwrites it.
+- **Sync is automatic**: every document opened in the editor connects to the relay when the
+  browser is online. Room tokens come from the demo issuer, so anyone who can reach a demo relay
+  and knows a document id can open that document. Do not use the demo stack for private data.
+- **Deletion is local**: deleting a document removes its content, its list entry and its unsent
+  sync queue from this device. The relay keeps its copy; opening the same link again downloads
+  the document. Deleting on the relay is not part of the protocol yet.
+
+## Compaction
+
+When an idle room is evicted and at least 200 updates follow the last snapshot, the relay writes a
+snapshot (`Y.encodeStateAsUpdate` of the room document) covering every sequence number up to the
+last one it applied and prunes the covered updates; older snapshots are deleted in the same
+transaction as the new one is stored. Sequence numbers come from a per-document counter (seeded
+from both the log and the snapshots), so pruning never causes a number to be reused. A document
+that is reopened while its eviction is still compacting waits for the compaction to finish.
+
+## Using the provider
+
+```ts
+import { SyncProvider, webSocketTransport } from '@mergeline/sync';
+import { IndexedDbQueueStore } from '@mergeline/sync/idb';
+import * as Y from 'yjs';
+
+const doc = new Y.Doc();
+const provider = new SyncProvider(doc, docId, webSocketTransport(`${wsBase}/rooms/${docId}`), {
+  token: async () =>
+    (await (await fetch('/token', { method: 'POST', body: JSON.stringify({ docId }) })).json())
+      .token,
+  queue: new IndexedDbQueueStore(docId),
+});
+provider.on('status', (status) => render(status));
+provider.awareness.setLocalStateField('user', { name: 'Ada', color: '#c33' });
+```
+
+For the lab, `SimulatedLink` replaces the WebSocket with an in-memory cable to a `RoomHost` backed
+by `MemoryUpdateLog`, with `setOnline`, latency, jitter and packet loss.

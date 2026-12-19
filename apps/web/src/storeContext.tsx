@@ -1,4 +1,5 @@
-import { DocumentStore, yjsEngine } from '@mergeline/editor';
+import { type DocumentEngine, DocumentStore, yjsEngine } from '@mergeline/editor';
+import { purgeOutboundQueue } from '@mergeline/sync/idb';
 import { createContext, use, useEffect, useState, type ReactNode } from 'react';
 
 type StoreState =
@@ -8,6 +9,19 @@ type StoreState =
 
 const StoreContext = createContext<DocumentStore | null>(null);
 
+/**
+ * The Yjs engine, plus: deleting a document also drops its unsent sync queue, so a document
+ * created later under the same id cannot bring old edits back. Deletion is local to this device;
+ * the relay keeps its copy, and opening the same link again downloads it.
+ */
+const engine: DocumentEngine = {
+  open: (id) => yjsEngine.open(id),
+  remove: async (id) => {
+    await yjsEngine.remove(id);
+    await purgeOutboundQueue(id);
+  },
+};
+
 /** Opens the document store once and provides it to the tree. */
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<StoreState>({ status: 'loading' });
@@ -15,7 +29,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     let opened: DocumentStore | undefined;
-    DocumentStore.open({ engine: yjsEngine }).then(
+    DocumentStore.open({ engine }).then(
       (store) => {
         if (!active) {
           store.close();

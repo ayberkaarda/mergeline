@@ -1,0 +1,357 @@
+import { applyAwarenessUpdate, Awareness, encodeAwarenessUpdate } from 'y-protocols/awareness';
+import { afterEach, describe, expect, it } from 'vitest';
+import * as Y from 'yjs';
+import { decodeMessage, encodeMessage, ErrorCode, MessageType, type Message } from './protocol.js';
+import { MemoryUpdateLog, RoomHost, type RoomHostOptions, type UpdateLog } from './server.js';
+import { waitFor } from './test-utils.js';
+
+const DOC = 'doc';
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function textUpdate(text: string, doc = new Y.Doc()): Uint8Array {
+  doc.getText('t').insert(0, text);
+  return Y.encodeStateAsUpdate(doc);
+}
+
+describe('RoomHost', () => {
+  const hosts: RoomHost[] = [];
+  afterEach(async () => {
+    await Promise.all(hosts.splice(0).map((host) => host.close()));
+  });
+
+  function makeHost(options: Partial<RoomHostOptions> & { log?: UpdateLog } = {}) {
+    const host = new RoomHost({ log: new MemoryUpdateLog(), idleRoomMs: 10, ...options });
+    hosts.push(host);
+    return host;
+  }
+
+  /** A connection driven by hand: frames in, decoded messages out. */
+  function peer(host: RoomHost, docId = DOC) {
+    const received: Message[] = [];
+    let closeCode: number | undefined;
+    const handle = host.accept(
+      docId,
+      {
+        send: (frame) => received.push(decodeMessage(frame)),
+        close: (code) => (closeCode = code),
+      },
+      `peer-${Math.random()}`,
+    );
+    const send = (message: Message) => handle.receive(encodeMessage(message));
+    return {
+      received,
+      send,
+      handle,
+      get closeCode() {
+        return closeCode;
+      },
+      hello: (token = '', stateVector = Y.encodeStateVector(new Y.Doc())) =>
+        send({ type: MessageType.Hello, docId, token, stateVector }),
+      of: (type: number) => received.filter((message) => message.type === type),
+    };
+  }
+
+  it('acknowledges a duplicate only after the original append committed', async () => {
+    const gate = deferred<number>();
+    const log = new MemoryUpdateLog();
+    let appends = 0;
+    const host = makeHost({
+      log: {
+        ...bind(log),
+        appendUpdate: () => (++appends === 1 ? gate.promise : Promise.resolve(2)),
+      },
+    });
+    const a = peer(host);
+    const b = peer(host);
+    a.hello();
+    b.hello();
+    await waitFor(() => a.of(MessageType.Diff).length === 1 && b.of(MessageType.Diff).length === 1);
+
+    const update = textUpdate('hi');
+    a.send({ type: MessageType.Update, ref: 1, update });
+    b.send({ type: MessageType.Update, ref: 1, update });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(b.of(MessageType.Ack)).toEqual([]);
+
+    // The first append fails: nobody may have been told the update is stored.
+    gate.reject(new Error('disk full'));
+    await waitFor(() => a.closeCode !== undefined && b.closeCode !== undefined);
+    expect(a.of(MessageType.Ack)).toEqual([]);
+    expect(b.of(MessageType.Ack)).toEqual([]);
+    expect(b.of(MessageType.Error)).toMatchObject([{ code: ErrorCode.Storage }]);
+  });
+
+  it('never shows uncommitted state in a Diff', async () => {
+    const gate = deferred<number>();
+    const host = makeHost({
+      log: { ...bind(new MemoryUpdateLog()), appendUpdate: () => gate.promise },
+    });
+    const writer = peer(host);
+    writer.hello();
+    await waitFor(() => writer.of(MessageType.Diff).length === 1);
+    writer.send({ type: MessageType.Update, ref: 1, update: textUpdate('pending') });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const reader = peer(host);
+    reader.hello();
+    await waitFor(() => reader.of(MessageType.Diff).length === 1);
+    const diff = reader.of(MessageType.Diff)[0]!;
+    if (diff.type !== MessageType.Diff) throw new Error('expected Diff');
+    const replica = new Y.Doc();
+    Y.applyUpdate(replica, diff.update);
+    expect(replica.getText('t').toString()).toBe('');
+    gate.resolve(1);
+    await waitFor(() => reader.of(MessageType.Update).length === 1);
+  });
+
+  it('treats a synchronously throwing append as a storage failure', async () => {
+    const host = makeHost({
+      log: {
+        ...bind(new MemoryUpdateLog()),
+        appendUpdate: () => {
+          throw new Error('SQLITE_FULL');
+        },
+      },
+    });
+    const a = peer(host);
+    a.hello();
+    await waitFor(() => a.of(MessageType.Diff).length === 1);
+    a.send({ type: MessageType.Update, ref: 1, update: textUpdate('x') });
+    await waitFor(() => a.closeCode === 4000 + ErrorCode.Storage);
+    expect(a.of(MessageType.Ack)).toEqual([]);
+
+    // The room was dropped and rebuilds from storage without the lost update.
+    const b = peer(host);
+    b.hello();
+    await waitFor(() => b.of(MessageType.Diff).length === 1);
+  });
+
+  it('reopens an evicted document only after its compaction finished', async () => {
+    const memory = new MemoryUpdateLog();
+    const calls: string[] = [];
+    const snapshotGate = deferred();
+    const host = makeHost({
+      compactAfterUpdates: 1,
+      log: {
+        ...bind(memory),
+        putSnapshot: async (...args) => {
+          calls.push('putSnapshot');
+          await snapshotGate.promise;
+          return memory.putSnapshot(...args);
+        },
+        pruneUpdates: async (...args) => {
+          calls.push('pruneUpdates');
+          return memory.pruneUpdates(...args);
+        },
+        latestSnapshot: async (docId) => {
+          calls.push('latestSnapshot');
+          return memory.latestSnapshot(docId);
+        },
+      },
+    });
+    const a = peer(host);
+    a.hello();
+    await waitFor(() => a.of(MessageType.Diff).length === 1);
+    a.send({ type: MessageType.Update, ref: 1, update: textUpdate('kept') });
+    await waitFor(() => a.of(MessageType.Ack).length === 1);
+    a.handle.closed();
+    await waitFor(() => calls.includes('putSnapshot'));
+
+    const b = peer(host);
+    b.hello();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(b.of(MessageType.Diff)).toEqual([]);
+    snapshotGate.resolve();
+    await waitFor(() => b.of(MessageType.Diff).length === 1);
+    expect(calls).toEqual(['latestSnapshot', 'putSnapshot', 'pruneUpdates', 'latestSnapshot']);
+    const diff = b.of(MessageType.Diff)[0]!;
+    if (diff.type !== MessageType.Diff) throw new Error('expected Diff');
+    const replica = new Y.Doc();
+    Y.applyUpdate(replica, diff.update);
+    expect(replica.getText('t').toString()).toBe('kept');
+  });
+
+  it('fails hydration on an unreadable stored update and keeps the log', async () => {
+    const log = new MemoryUpdateLog();
+    await log.appendUpdate(DOC, textUpdate('ok'));
+    await log.appendUpdate(DOC, Uint8Array.of(1, 1, 200, 200, 200, 7));
+    const host = makeHost({ log, compactAfterUpdates: 1 });
+    const a = peer(host);
+    a.hello();
+    await waitFor(() => a.closeCode === 4000 + ErrorCode.Storage);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(log.size(DOC)).toBe(2);
+    expect(host.roomCount).toBe(0);
+  });
+
+  it('evicts a room whose only joiner left during hydration', async () => {
+    const gate = deferred();
+    const memory = new MemoryUpdateLog();
+    const host = makeHost({
+      log: {
+        ...bind(memory),
+        latestSnapshot: async (docId) => {
+          await gate.promise;
+          return memory.latestSnapshot(docId);
+        },
+      },
+    });
+    const a = peer(host);
+    a.hello();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    a.handle.closed();
+    gate.resolve();
+    await waitFor(() => host.roomCount === 0, 1_000, 'eviction');
+  });
+
+  it('caps resident rooms', async () => {
+    const host = makeHost({ maxRooms: 1 });
+    const a = peer(host, 'one');
+    a.hello();
+    await waitFor(() => a.of(MessageType.Diff).length === 1);
+    const b = peer(host, 'two');
+    b.hello();
+    await waitFor(() => b.closeCode === 4000 + ErrorCode.Overloaded);
+  });
+
+  it('ends a session when its token expires unless a new Hello renews it', async () => {
+    const host = makeHost({
+      authorize: (_docId, token) =>
+        token === 'short' ? { expiresAt: Date.now() + 40 } : { expiresAt: Date.now() + 60_000 },
+    });
+    const renewed = peer(host);
+    renewed.hello('short');
+    await waitFor(() => renewed.of(MessageType.Diff).length === 1);
+    renewed.hello('long');
+    const expiring = peer(host);
+    expiring.hello('short');
+    await waitFor(() => expiring.closeCode === 4000 + ErrorCode.Unauthorized);
+    expect(renewed.closeCode).toBeUndefined();
+  });
+
+  it('refuses awareness updates for client ids owned by another connection', async () => {
+    const host = makeHost();
+    const a = peer(host);
+    const b = peer(host);
+    a.hello();
+    b.hello();
+    await waitFor(() => b.of(MessageType.Diff).length === 1);
+
+    const alice = new Awareness(new Y.Doc());
+    alice.setLocalState({ name: 'Ada' });
+    a.send({
+      type: MessageType.Awareness,
+      update: encodeAwarenessUpdate(alice, [alice.clientID]),
+    });
+    await waitFor(() => b.of(MessageType.Awareness).length === 1);
+
+    // B replays Ada's id with a newer clock and a different name: ignored.
+    alice.setLocalState({ name: 'Mallory' });
+    b.send({
+      type: MessageType.Awareness,
+      update: encodeAwarenessUpdate(alice, [alice.clientID]),
+    });
+    // B leaving must not remove Ada either.
+    b.handle.closed();
+    const c = peer(host);
+    c.hello();
+    await waitFor(() => c.of(MessageType.Awareness).length === 1);
+    const replica = new Awareness(new Y.Doc());
+    const awarenessMessage = c.of(MessageType.Awareness)[0]!;
+    if (awarenessMessage.type !== MessageType.Awareness) throw new Error('expected Awareness');
+    applyAwarenessUpdate(replica, awarenessMessage.update, null);
+    expect(replica.getStates().get(alice.clientID)).toEqual({ name: 'Ada' });
+    alice.destroy();
+    replica.destroy();
+  });
+
+  it('disconnects a peer that queues more bytes than allowed', async () => {
+    const gate = deferred<number>();
+    const host = makeHost({
+      maxQueuedBytes: 10_000,
+      log: { ...bind(new MemoryUpdateLog()), appendUpdate: () => gate.promise },
+    });
+    const a = peer(host);
+    a.hello();
+    await waitFor(() => a.of(MessageType.Diff).length === 1);
+    const doc = new Y.Doc();
+    for (let i = 0; i < 10 && a.closeCode === undefined; i++) {
+      a.send({ type: MessageType.Update, ref: i + 1, update: textUpdate('x'.repeat(2_000), doc) });
+    }
+    expect(a.closeCode).toBe(4000 + ErrorCode.Overloaded);
+    gate.resolve(1);
+  });
+
+  it('rejects relay-only message types from clients before queueing them', async () => {
+    const host = makeHost();
+    const a = peer(host);
+    a.send({
+      type: MessageType.Diff,
+      update: new Uint8Array(1_000),
+      stateVector: Uint8Array.of(0),
+    });
+    expect(a.closeCode).toBe(4000 + ErrorCode.BadMessage);
+  });
+
+  it('stores an update with missing dependencies once and bounds such updates', async () => {
+    const log = new MemoryUpdateLog();
+    const host = makeHost({ log, maxPendingBytes: 300 });
+    const a = peer(host);
+    a.hello();
+    await waitFor(() => a.of(MessageType.Diff).length === 1);
+    // An update that depends on content the relay has never seen.
+    const source = new Y.Doc();
+    const text = source.getText('t');
+    text.insert(0, 'base');
+    const base = Y.encodeStateVector(source);
+    text.insert(4, ' more');
+    const dependent = Y.encodeStateAsUpdate(source, base);
+    a.send({ type: MessageType.Update, ref: 1, update: dependent });
+    a.send({ type: MessageType.Update, ref: 2, update: dependent });
+    await waitFor(() => a.of(MessageType.Ack).length === 2);
+    expect(log.size(DOC)).toBe(1);
+
+    text.insert(0, 'x'.repeat(400));
+    a.send({ type: MessageType.Update, ref: 3, update: Y.encodeStateAsUpdate(source, base) });
+    await waitFor(() => a.closeCode === 4000 + ErrorCode.TooLarge);
+    expect(log.size(DOC)).toBe(1);
+  });
+
+  it('ignores awareness updates that name one client id twice', async () => {
+    const host = makeHost();
+    const a = peer(host);
+    const b = peer(host);
+    a.hello();
+    b.hello();
+    await waitFor(() => b.of(MessageType.Diff).length === 1);
+    const states = new Awareness(new Y.Doc());
+    states.setLocalState({ name: 'Ada' });
+    const once = encodeAwarenessUpdate(states, [states.clientID]);
+    // Same entry twice in one message: [count=2, entry, entry].
+    const entry = once.subarray(1);
+    a.send({ type: MessageType.Awareness, update: Uint8Array.of(2, ...entry, ...entry) });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(b.of(MessageType.Awareness)).toEqual([]);
+    states.destroy();
+  });
+});
+
+/** Copies an update log's methods so single ones can be overridden in a spread. */
+function bind(log: MemoryUpdateLog): UpdateLog {
+  return {
+    appendUpdate: log.appendUpdate.bind(log),
+    readUpdates: log.readUpdates.bind(log),
+    latestSnapshot: log.latestSnapshot.bind(log),
+    putSnapshot: log.putSnapshot.bind(log),
+    pruneUpdates: log.pruneUpdates.bind(log),
+  };
+}

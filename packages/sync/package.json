@@ -6,14 +6,37 @@
   "exports": {
     ".": {
       "types": "./src/index.ts",
+      "mergeline-dist": "./dist/index.js",
       "default": "./src/index.ts"
+    },
+    "./protocol": {
+      "types": "./src/protocol.ts",
+      "mergeline-dist": "./dist/protocol.js",
+      "default": "./src/protocol.ts"
+    },
+    "./server": {
+      "types": "./src/server.ts",
+      "mergeline-dist": "./dist/server.js",
+      "default": "./src/server.ts"
+    },
+    "./idb": {
+      "types": "./src/idb-queue.ts",
+      "mergeline-dist": "./dist/idb-queue.js",
+      "default": "./src/idb-queue.ts"
     }
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
+  "dependencies": {
+    "lib0": "^0.2.121",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
+  },
   "devDependencies": {
+    "fake-indexeddb": "^6.2.9",
     "typescript": "~6.0.3",
     "vitest": "^5.1.2"
   }

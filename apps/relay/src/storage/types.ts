@@ -67,7 +67,10 @@ export interface Storage {
   readUpdates(docId: string, afterSeq: number, options?: ReadUpdatesOptions): Promise<UpdatePage>;
   /** Deletes updates with `seq <= uptoSeq` (after a snapshot covers them); returns the count. */
   pruneUpdates(docId: string, uptoSeq: number): Promise<number>;
-  /** Stores a snapshot; a later snapshot for the same `uptoSeq` replaces the earlier one. */
+  /**
+   * Stores a snapshot and, in the same transaction, deletes the document's older snapshots. A
+   * later snapshot for the same `uptoSeq` replaces the earlier one.
+   */
   putSnapshot(docId: string, uptoSeq: number, bytes: Uint8Array): Promise<void>;
   /** Returns the snapshot with the highest `uptoSeq`, if any. */
   latestSnapshot(docId: string): Promise<SnapshotRecord | undefined>;
