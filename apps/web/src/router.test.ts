@@ -1,0 +1,24 @@
+import { describe, expect, it } from 'vitest';
+import { parseRoute, routePath } from './router';
+
+describe('parseRoute', () => {
+  it('maps the root to the document list', () => {
+    expect(parseRoute('/')).toEqual({ name: 'documents' });
+  });
+
+  it('maps document paths to the editor', () => {
+    expect(parseRoute('/d/3f2a-11')).toEqual({ name: 'editor', id: '3f2a-11' });
+    expect(parseRoute('/d/abc/')).toEqual({ name: 'editor', id: 'abc' });
+  });
+
+  it('rejects unexpected paths and ids', () => {
+    expect(parseRoute('/d/')).toEqual({ name: 'not-found', path: '/d/' });
+    expect(parseRoute('/d/a%2Fb')).toEqual({ name: 'not-found', path: '/d/a%2Fb' });
+    expect(parseRoute('/elsewhere')).toEqual({ name: 'not-found', path: '/elsewhere' });
+  });
+
+  it('round-trips editor routes', () => {
+    const route = { name: 'editor', id: 'abc-123' } as const;
+    expect(parseRoute(routePath(route))).toEqual(route);
+  });
+});
