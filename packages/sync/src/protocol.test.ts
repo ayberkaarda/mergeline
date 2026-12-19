@@ -1,0 +1,156 @@
+import { describe, expect, it } from 'vitest';
+import {
+  decodeMessage,
+  encodeMessage,
+  ErrorCode,
+  isEmptyUpdate,
+  MessageType,
+  PROTOCOL_VERSION,
+  ProtocolError,
+  type Message,
+} from './protocol.js';
+import { prng } from './test-utils.js';
+
+function randomBytes(random: () => number, max: number): Uint8Array {
+  const bytes = new Uint8Array(Math.floor(random() * max));
+  for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(random() * 256);
+  return bytes;
+}
+
+function randomString(random: () => number): string {
+  const alphabet = 'abcXYZ019-_ çğüşöı€😀';
+  const chars = Array.from(alphabet);
+  let out = '';
+  const length = Math.floor(random() * 40);
+  for (let i = 0; i < length; i++) out += chars[Math.floor(random() * chars.length)];
+  return out;
+}
+
+function randomUint(random: () => number): number {
+  const magnitude = Math.floor(random() * 4);
+  return Math.floor(random() * [128, 65_536, 2 ** 32, Number.MAX_SAFE_INTEGER][magnitude]!);
+}
+
+function randomMessage(random: () => number): Message {
+  switch (Math.floor(random() * 7)) {
+    case 0:
+      return {
+        type: MessageType.Hello,
+        docId: randomString(random),
+        token: randomString(random),
+        stateVector: randomBytes(random, 64),
+      };
+    case 1:
+      return {
+        type: MessageType.Diff,
+        update: randomBytes(random, 512),
+        stateVector: randomBytes(random, 64),
+      };
+    case 2:
+      return {
+        type: MessageType.Update,
+        ref: randomUint(random),
+        update: randomBytes(random, 512),
+      };
+    case 3:
+      return { type: MessageType.Ack, ref: randomUint(random) };
+    case 4:
+      return { type: MessageType.Awareness, update: randomBytes(random, 128) };
+    case 5:
+      return { type: MessageType.Error, code: randomUint(random), message: randomString(random) };
+    default: {
+      const total = 1 + Math.floor(random() * 10);
+      return {
+        type: MessageType.Chunk,
+        transferId: randomUint(random),
+        index: Math.floor(random() * total),
+        total,
+        bytes: randomBytes(random, 256),
+      };
+    }
+  }
+}
+
+describe('protocol codec', () => {
+  it('round-trips every message type', () => {
+    const messages: Message[] = [
+      { type: MessageType.Hello, docId: 'doc-1', token: 'tok', stateVector: Uint8Array.of(1, 2) },
+      { type: MessageType.Diff, update: Uint8Array.of(0, 0), stateVector: Uint8Array.of() },
+      { type: MessageType.Update, ref: 42, update: Uint8Array.of(9, 8, 7) },
+      { type: MessageType.Ack, ref: Number.MAX_SAFE_INTEGER },
+      { type: MessageType.Awareness, update: Uint8Array.of(5) },
+      { type: MessageType.Error, code: ErrorCode.Unauthorized, message: 'nope' },
+      { type: MessageType.Chunk, transferId: 1, index: 2, total: 3, bytes: Uint8Array.of(1) },
+    ];
+    for (const message of messages) {
+      const frame = encodeMessage(message);
+      expect(frame[0]).toBe(PROTOCOL_VERSION);
+      expect(frame[1]).toBe(message.type);
+      expect(decodeMessage(frame)).toEqual(message);
+    }
+  });
+
+  it('encodes small messages compactly', () => {
+    expect(Array.from(encodeMessage({ type: MessageType.Ack, ref: 5 }))).toEqual([1, 3, 5]);
+  });
+
+  it('round-trips randomly generated messages', () => {
+    const random = prng(1);
+    for (let i = 0; i < 2_000; i++) {
+      const message = randomMessage(random);
+      expect(decodeMessage(encodeMessage(message))).toEqual(message);
+    }
+  });
+
+  it('rejects every truncation of a valid frame', () => {
+    const random = prng(2);
+    for (let i = 0; i < 200; i++) {
+      const frame = encodeMessage(randomMessage(random));
+      for (let cut = 0; cut < frame.length; cut++) {
+        expect(() => decodeMessage(frame.subarray(0, cut))).toThrow(ProtocolError);
+      }
+    }
+  });
+
+  it('rejects trailing bytes, unknown types and other versions', () => {
+    const frame = encodeMessage({ type: MessageType.Ack, ref: 1 });
+    expect(() => decodeMessage(Uint8Array.of(...frame, 0))).toThrow(/trailing/);
+    expect(() => decodeMessage(Uint8Array.of(PROTOCOL_VERSION, 99))).toThrow(/unknown/);
+    const other = Uint8Array.of(2, ...frame.subarray(1));
+    expect(() => decodeMessage(other)).toThrow(
+      expect.objectContaining({ code: ErrorCode.UnsupportedVersion }),
+    );
+  });
+
+  it('only ever throws ProtocolError on random input', () => {
+    const random = prng(3);
+    for (let i = 0; i < 20_000; i++) {
+      const bytes = randomBytes(random, 64);
+      // Bias towards the real version byte so the body decoders get exercised.
+      if (bytes.length > 0 && random() < 0.9) bytes[0] = PROTOCOL_VERSION;
+      if (bytes.length > 1 && random() < 0.9) bytes[1] = Math.floor(random() * 8);
+      try {
+        decodeMessage(bytes);
+      } catch (error) {
+        expect(error).toBeInstanceOf(ProtocolError);
+      }
+    }
+  });
+
+  it('copies byte fields so they do not alias the frame', () => {
+    const frame = encodeMessage({ type: MessageType.Awareness, update: Uint8Array.of(7, 7) });
+    const message = decodeMessage(frame);
+    frame.fill(0);
+    expect(message).toEqual({ type: MessageType.Awareness, update: Uint8Array.of(7, 7) });
+  });
+
+  it('refuses to encode negative or unsafe integers', () => {
+    expect(() => encodeMessage({ type: MessageType.Ack, ref: -1 })).toThrow(RangeError);
+    expect(() => encodeMessage({ type: MessageType.Ack, ref: 2 ** 60 })).toThrow(RangeError);
+  });
+
+  it('recognises the empty Yjs update', () => {
+    expect(isEmptyUpdate(Uint8Array.of(0, 0))).toBe(true);
+    expect(isEmptyUpdate(Uint8Array.of(0, 1))).toBe(false);
+  });
+});
