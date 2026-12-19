@@ -1,0 +1,832 @@
+//! The document: items, their order, and the Fugue integration rule.
+//!
+//! Items live in an arena (`items`) in the order this replica integrated them,
+//! which is always a causal order. The document order is kept in chunks of at
+//! most [`CHUNK_MAX`] item indices; each chunk knows how many visible units it
+//! holds, so finding the n-th visible unit walks chunks instead of items. A small
+//! cursor remembers the last chunk visited, which makes the typical editing
+//! pattern (many edits close to each other) cheap.
+
+use std::collections::HashMap;
+
+use crate::update::{DeleteRange, InsertRun, StateVector, Update, normalize_deletes};
+use crate::{DecodeError, Id, ReplicaId};
+
+const NONE: u32 = u32::MAX;
+const CHUNK_MAX: usize = 512;
+
+#[derive(Clone, Debug)]
+struct Item {
+    agent: u32,
+    seq: u32,
+    left: u32,
+    right: u32,
+    chunk: u32,
+    unit: u16,
+    deleted: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Chunk {
+    items: Vec<u32>,
+    visible: u32,
+    ord: u32,
+}
+
+/// One item as seen by an inspector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemInfo {
+    /// The item's id.
+    pub id: Id,
+    /// The item that was immediately left of it when it was inserted.
+    pub left: Option<Id>,
+    /// The item that was immediately right of it when it was inserted.
+    pub right: Option<Id>,
+    /// Whether the item has been deleted (it stays as a tombstone).
+    pub deleted: bool,
+    /// The UTF-16 code unit the item holds.
+    pub unit: u16,
+}
+
+/// A replica of a text document.
+#[derive(Clone, Debug)]
+pub struct Doc {
+    replica: ReplicaId,
+    agents: Vec<ReplicaId>,
+    agent_index: HashMap<ReplicaId, u32>,
+    by_agent: Vec<Vec<u32>>,
+    items: Vec<Item>,
+    chunks: Vec<Chunk>,
+    order: Vec<u32>,
+    visible_len: u32,
+    cursor: Option<(usize, u32)>,
+    pending_inserts: Vec<InsertRun>,
+    pending_deletes: Vec<DeleteRange>,
+}
+
+impl Doc {
+    /// Creates an empty document for the given replica.
+    pub fn new(replica: ReplicaId) -> Self {
+        let mut doc = Self {
+            replica,
+            agents: Vec::new(),
+            agent_index: HashMap::new(),
+            by_agent: Vec::new(),
+            items: Vec::new(),
+            chunks: Vec::new(),
+            order: Vec::new(),
+            visible_len: 0,
+            cursor: None,
+            pending_inserts: Vec::new(),
+            pending_deletes: Vec::new(),
+        };
+        doc.agent_of(replica);
+        doc
+    }
+
+    /// The replica id of this document.
+    pub fn replica(&self) -> ReplicaId {
+        self.replica
+    }
+
+    /// Number of visible UTF-16 code units.
+    pub fn len(&self) -> usize {
+        self.visible_len as usize
+    }
+
+    /// True when no visible text remains.
+    pub fn is_empty(&self) -> bool {
+        self.visible_len == 0
+    }
+
+    /// Number of items including tombstones.
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Number of insert runs and delete ranges waiting for their dependencies.
+    pub fn pending_len(&self) -> usize {
+        self.pending_inserts.len() + self.pending_deletes.len()
+    }
+
+    /// The visible text. Unpaired surrogates are replaced by U+FFFD.
+    pub fn text(&self) -> String {
+        String::from_utf16_lossy(&self.units())
+    }
+
+    /// The visible text as UTF-16 code units.
+    pub fn units(&self) -> Vec<u16> {
+        let mut out = Vec::with_capacity(self.visible_len as usize);
+        for &c in &self.order {
+            for &i in &self.chunks[c as usize].items {
+                let item = &self.items[i as usize];
+                if !item.deleted {
+                    out.push(item.unit);
+                }
+            }
+        }
+        out
+    }
+
+    /// Inserts `text` before the UTF-16 offset `pos` (clamped to the length) and
+    /// returns the update to send to other replicas.
+    pub fn insert(&mut self, pos: usize, text: &str) -> Update {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        self.insert_units(pos, &units)
+    }
+
+    /// Inserts UTF-16 code units; see [`Doc::insert`].
+    pub fn insert_units(&mut self, pos: usize, units: &[u16]) -> Update {
+        if units.is_empty() {
+            return Update::default();
+        }
+        let pos = pos.min(self.len());
+        let (left, right, mut ord, mut i) = if pos == 0 {
+            let right = self
+                .order
+                .first()
+                .map_or(NONE, |&c| self.chunks[c as usize].items[0]);
+            (NONE, right, 0, 0)
+        } else {
+            let (o, j) = self.locate(pos as u32 - 1);
+            let left = self.chunks[self.order[o] as usize].items[j];
+            let (ro, rj) = self.normalize(o, j + 1);
+            (left, self.item_at(ro, rj), o, j + 1)
+        };
+        let agent = self.agent_of(self.replica);
+        let first_seq = self.next_seq(agent);
+        first_seq
+            .checked_add(units.len() as u32)
+            .expect("replica counter overflow");
+        let mut prev = left;
+        for &unit in units {
+            let idx = self.push_item(agent, prev, right, unit);
+            let (o, j) = self.insert_at(ord, i, idx);
+            ord = o;
+            i = j + 1;
+            prev = idx;
+        }
+        Update {
+            inserts: vec![InsertRun {
+                id: Id::new(self.replica, first_seq),
+                left: self.opt_id(left),
+                right: self.opt_id(right),
+                content: units.to_vec(),
+            }],
+            deletes: Vec::new(),
+        }
+    }
+
+    /// Deletes `len` UTF-16 code units starting at `pos` (both clamped to the
+    /// text) and returns the update to send to other replicas.
+    pub fn delete(&mut self, pos: usize, len: usize) -> Update {
+        let pos = pos.min(self.len());
+        let len = len.min(self.len() - pos);
+        if len == 0 {
+            return Update::default();
+        }
+        let (mut ord, mut i) = self.locate(pos as u32);
+        let mut deleted = Vec::with_capacity(len);
+        while deleted.len() < len {
+            (ord, i) = self.normalize(ord, i);
+            let idx = self.chunks[self.order[ord] as usize].items[i];
+            if !self.items[idx as usize].deleted {
+                self.mark_deleted(idx);
+                deleted.push(self.id_of(idx));
+            }
+            i += 1;
+        }
+        Update {
+            inserts: Vec::new(),
+            deletes: ranges_from_ids(deleted),
+        }
+    }
+
+    /// For every replica, how many of its items this document holds.
+    pub fn state_vector(&self) -> StateVector {
+        let mut sv = StateVector::default();
+        for (a, items) in self.by_agent.iter().enumerate() {
+            if !items.is_empty() {
+                sv.0.insert(self.agents[a], items.len() as u32);
+            }
+        }
+        sv
+    }
+
+    /// Everything a replica with state vector `sv` is missing: the inserts it has
+    /// not seen, in causal order, and the full set of deletions.
+    pub fn encode_update_since(&self, sv: &StateVector) -> Update {
+        let known: Vec<u32> = self.agents.iter().map(|&r| sv.get(r)).collect();
+        let mut inserts: Vec<InsertRun> = Vec::new();
+        let mut prev = NONE;
+        let mut run_right = NONE;
+        for (idx, item) in self.items.iter().enumerate() {
+            let idx = idx as u32;
+            if item.seq < known[item.agent as usize] {
+                prev = NONE;
+                continue;
+            }
+            let extends = prev != NONE && {
+                let p = &self.items[prev as usize];
+                p.agent == item.agent
+                    && p.seq + 1 == item.seq
+                    && item.left == prev
+                    && item.right == run_right
+            };
+            if extends {
+                inserts
+                    .last_mut()
+                    .expect("a run is open")
+                    .content
+                    .push(item.unit);
+            } else {
+                inserts.push(InsertRun {
+                    id: self.id_of(idx),
+                    left: self.opt_id(item.left),
+                    right: self.opt_id(item.right),
+                    content: vec![item.unit],
+                });
+                run_right = item.right;
+            }
+            prev = idx;
+        }
+        Update {
+            inserts,
+            deletes: self.delete_set(),
+        }
+    }
+
+    /// The whole document as one update.
+    pub fn encode_state_as_update(&self) -> Update {
+        self.encode_update_since(&StateVector::default())
+    }
+
+    /// Applies an update from any replica. Parts whose dependencies are missing
+    /// are kept and applied once the dependencies arrive; parts already applied
+    /// are ignored.
+    pub fn apply_update(&mut self, update: &Update) {
+        for run in &update.inserts {
+            if run.content.is_empty() {
+                continue;
+            }
+            let duplicate = self
+                .pending_inserts
+                .iter()
+                .any(|p| p.id == run.id && p.content.len() == run.content.len());
+            if !duplicate {
+                self.pending_inserts.push(run.clone());
+            }
+        }
+        self.pending_deletes.extend(update.deletes.iter().copied());
+        self.flush_pending();
+    }
+
+    /// Decodes and applies an update; see [`Doc::apply_update`].
+    pub fn apply_update_bytes(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
+        let update = Update::decode(bytes)?;
+        self.apply_update(&update);
+        Ok(())
+    }
+
+    /// Brings this document up to date with `other`.
+    pub fn merge(&mut self, other: &Doc) {
+        let update = other.encode_update_since(&self.state_vector());
+        self.apply_update(&update);
+    }
+
+    /// All items in document order, tombstones included.
+    pub fn items(&self) -> Vec<ItemInfo> {
+        let mut out = Vec::with_capacity(self.items.len());
+        for &c in &self.order {
+            for &i in &self.chunks[c as usize].items {
+                let item = &self.items[i as usize];
+                out.push(ItemInfo {
+                    id: self.id_of(i),
+                    left: self.opt_id(item.left),
+                    right: self.opt_id(item.right),
+                    deleted: item.deleted,
+                    unit: item.unit,
+                });
+            }
+        }
+        out
+    }
+
+    /// Verifies the internal bookkeeping; used by tests.
+    #[doc(hidden)]
+    pub fn check_invariants(&self) {
+        let mut seen = 0usize;
+        let mut visible = 0u32;
+        for (ord, &c) in self.order.iter().enumerate() {
+            let chunk = &self.chunks[c as usize];
+            assert_eq!(chunk.ord as usize, ord, "chunk ordinal");
+            assert!(
+                !chunk.items.is_empty() && chunk.items.len() <= CHUNK_MAX,
+                "chunk size"
+            );
+            let mut chunk_visible = 0;
+            for &i in &chunk.items {
+                let item = &self.items[i as usize];
+                assert_eq!(item.chunk, c, "item chunk");
+                if !item.deleted {
+                    chunk_visible += 1;
+                }
+            }
+            assert_eq!(chunk.visible, chunk_visible, "chunk visible count");
+            visible += chunk_visible;
+            seen += chunk.items.len();
+        }
+        assert_eq!(seen, self.items.len(), "every item is placed once");
+        assert_eq!(visible, self.visible_len, "visible length");
+        if let Some((ord, prefix)) = self.cursor {
+            if ord < self.order.len() {
+                let expected: u32 = self.order[..ord]
+                    .iter()
+                    .map(|&c| self.chunks[c as usize].visible)
+                    .sum();
+                assert_eq!(prefix, expected, "cursor prefix");
+            }
+        }
+    }
+
+    fn agent_of(&mut self, replica: ReplicaId) -> u32 {
+        if let Some(&a) = self.agent_index.get(&replica) {
+            return a;
+        }
+        let a = self.agents.len() as u32;
+        self.agents.push(replica);
+        self.agent_index.insert(replica, a);
+        self.by_agent.push(Vec::new());
+        a
+    }
+
+    fn next_seq(&self, agent: u32) -> u32 {
+        self.by_agent[agent as usize].len() as u32
+    }
+
+    fn find(&self, id: Id) -> Option<u32> {
+        let a = *self.agent_index.get(&id.replica)?;
+        self.by_agent[a as usize].get(id.seq as usize).copied()
+    }
+
+    fn id_of(&self, idx: u32) -> Id {
+        let item = &self.items[idx as usize];
+        Id::new(self.agents[item.agent as usize], item.seq)
+    }
+
+    fn opt_id(&self, idx: u32) -> Option<Id> {
+        (idx != NONE).then(|| self.id_of(idx))
+    }
+
+    fn push_item(&mut self, agent: u32, left: u32, right: u32, unit: u16) -> u32 {
+        let idx = u32::try_from(self.items.len()).expect("item count fits in u32");
+        assert!(idx != NONE, "item count fits in u32");
+        let seq = self.next_seq(agent);
+        self.items.push(Item {
+            agent,
+            seq,
+            left,
+            right,
+            chunk: NONE,
+            unit,
+            deleted: false,
+        });
+        self.by_agent[agent as usize].push(idx);
+        idx
+    }
+
+    /// Moves `(ord, i)` past the end of short chunks; `ord == order.len()` is the end.
+    fn normalize(&self, mut ord: usize, mut i: usize) -> (usize, usize) {
+        while ord < self.order.len() && i >= self.chunks[self.order[ord] as usize].items.len() {
+            ord += 1;
+            i = 0;
+        }
+        (ord, i)
+    }
+
+    fn item_at(&self, ord: usize, i: usize) -> u32 {
+        if ord < self.order.len() {
+            self.chunks[self.order[ord] as usize].items[i]
+        } else {
+            NONE
+        }
+    }
+
+    /// Position of an item in document order.
+    fn place(&self, idx: u32) -> (usize, usize) {
+        let chunk = &self.chunks[self.items[idx as usize].chunk as usize];
+        let i = chunk
+            .items
+            .iter()
+            .position(|&x| x == idx)
+            .expect("item is in its chunk");
+        (chunk.ord as usize, i)
+    }
+
+    fn order_key(&self, idx: u32) -> u64 {
+        let (ord, i) = self.place(idx);
+        ((ord as u64) << 32 | i as u64) + 1
+    }
+
+    fn left_key(&self, idx: u32) -> u64 {
+        if idx == NONE { 0 } else { self.order_key(idx) }
+    }
+
+    fn right_key(&self, idx: u32) -> u64 {
+        if idx == NONE {
+            u64::MAX
+        } else {
+            self.order_key(idx)
+        }
+    }
+
+    /// Chunk ordinal and offset of the `k`-th visible unit (`k < len`).
+    fn locate(&mut self, k: u32) -> (usize, usize) {
+        debug_assert!(k < self.visible_len);
+        let (mut ord, mut prefix) = match self.cursor {
+            Some((o, p)) if o < self.order.len() => (o, p),
+            _ => (0, 0),
+        };
+        loop {
+            if k < prefix {
+                ord -= 1;
+                prefix -= self.chunks[self.order[ord] as usize].visible;
+                continue;
+            }
+            let visible = self.chunks[self.order[ord] as usize].visible;
+            if k >= prefix + visible {
+                prefix += visible;
+                ord += 1;
+                continue;
+            }
+            break;
+        }
+        self.cursor = Some((ord, prefix));
+        let mut rest = k - prefix;
+        let chunk = &self.chunks[self.order[ord] as usize];
+        for (i, &idx) in chunk.items.iter().enumerate() {
+            if !self.items[idx as usize].deleted {
+                if rest == 0 {
+                    return (ord, i);
+                }
+                rest -= 1;
+            }
+        }
+        unreachable!("chunk visible count is consistent")
+    }
+
+    fn shift_cursor(&mut self, ord: usize, delta: i32) {
+        if let Some((cursor_ord, prefix)) = &mut self.cursor {
+            if *cursor_ord > ord {
+                *prefix = prefix.wrapping_add_signed(delta);
+            }
+        }
+    }
+
+    /// Places a new visible item before position `(ord, i)` and returns where it
+    /// ended up (a chunk split may move it).
+    fn insert_at(&mut self, ord: usize, i: usize, idx: u32) -> (usize, usize) {
+        if self.order.is_empty() {
+            self.chunks.push(Chunk::default());
+            self.order.push(self.chunks.len() as u32 - 1);
+        }
+        let (ord, i) = if ord >= self.order.len() {
+            let last = self.order.len() - 1;
+            (last, self.chunks[self.order[last] as usize].items.len())
+        } else {
+            (ord, i)
+        };
+        let cid = self.order[ord];
+        self.items[idx as usize].chunk = cid;
+        let chunk = &mut self.chunks[cid as usize];
+        chunk.items.insert(i, idx);
+        chunk.visible += 1;
+        let full = chunk.items.len() > CHUNK_MAX;
+        self.visible_len += 1;
+        self.shift_cursor(ord, 1);
+        if full {
+            let half = self.split(ord);
+            if i >= half {
+                return (ord + 1, i - half);
+            }
+        }
+        (ord, i)
+    }
+
+    /// Splits the chunk at `ord` in two and returns the size of the first half.
+    fn split(&mut self, ord: usize) -> usize {
+        let cid = self.order[ord] as usize;
+        let half = self.chunks[cid].items.len() / 2;
+        let tail = self.chunks[cid].items.split_off(half);
+        let new_cid = self.chunks.len() as u32;
+        let mut visible = 0;
+        for &x in &tail {
+            let item = &mut self.items[x as usize];
+            item.chunk = new_cid;
+            if !item.deleted {
+                visible += 1;
+            }
+        }
+        self.chunks[cid].visible -= visible;
+        self.chunks.push(Chunk {
+            items: tail,
+            visible,
+            ord: 0,
+        });
+        self.order.insert(ord + 1, new_cid);
+        for o in ord + 1..self.order.len() {
+            self.chunks[self.order[o] as usize].ord = o as u32;
+        }
+        if let Some((cursor_ord, _)) = &mut self.cursor {
+            if *cursor_ord > ord {
+                *cursor_ord += 1;
+            }
+        }
+        half
+    }
+
+    fn mark_deleted(&mut self, idx: u32) {
+        let item = &mut self.items[idx as usize];
+        debug_assert!(!item.deleted);
+        item.deleted = true;
+        let chunk = &mut self.chunks[item.chunk as usize];
+        chunk.visible -= 1;
+        let ord = chunk.ord as usize;
+        self.visible_len -= 1;
+        self.shift_cursor(ord, -1);
+    }
+
+    /// Integrates one remote unit with the FugueMax rule (equivalent to the
+    /// corrected Yjs integration): scan the items between the left and right
+    /// origins and place the new item among concurrent siblings so that runs
+    /// typed by different replicas never interleave.
+    fn integrate(&mut self, agent: u32, left: u32, right: u32, unit: u16) -> u32 {
+        let idx = self.push_item(agent, left, right, unit);
+        let replica = self.agents[agent as usize];
+        let (mut ord, mut i) = if left == NONE {
+            (0, 0)
+        } else {
+            let (o, j) = self.place(left);
+            (o, j + 1)
+        };
+        let mut dest = (ord, i);
+        let mut scanning = false;
+        let mut left_key = None;
+        let mut right_key = None;
+        loop {
+            (ord, i) = self.normalize(ord, i);
+            if !scanning {
+                dest = (ord, i);
+            }
+            if ord >= self.order.len() {
+                break;
+            }
+            let other = self.chunks[self.order[ord] as usize].items[i];
+            if other == right {
+                break;
+            }
+            let o = &self.items[other as usize];
+            let (o_left, o_right, o_agent) = (o.left, o.right, o.agent);
+            if o_left != left {
+                let lk = *left_key.get_or_insert_with(|| self.left_key(left));
+                if self.left_key(o_left) < lk {
+                    break;
+                }
+                // The sibling hangs off an item inside the range: skip it.
+            } else if o_right == right {
+                if replica < self.agents[o_agent as usize] {
+                    break;
+                }
+                scanning = false;
+            } else {
+                let rk = *right_key.get_or_insert_with(|| self.right_key(right));
+                scanning = self.right_key(o_right) < rk;
+            }
+            i += 1;
+        }
+        self.insert_at(dest.0, dest.1, idx);
+        idx
+    }
+
+    /// Applies a run if its dependencies are present. Returns false when it has
+    /// to wait.
+    fn try_integrate_run(&mut self, run: &InsertRun) -> bool {
+        let agent = self.agent_of(run.id.replica);
+        let next = self.next_seq(agent);
+        let Some(end) = u32::try_from(run.content.len())
+            .ok()
+            .and_then(|n| run.id.seq.checked_add(n))
+        else {
+            return true;
+        };
+        if end <= next {
+            return true;
+        }
+        if run.id.seq > next {
+            return false;
+        }
+        let skip = (next - run.id.seq) as usize;
+        let mut left = if skip > 0 {
+            self.by_agent[agent as usize][next as usize - 1]
+        } else {
+            match run.left {
+                None => NONE,
+                Some(id) => match self.find(id) {
+                    Some(x) => x,
+                    None => return false,
+                },
+            }
+        };
+        let right = match run.right {
+            None => NONE,
+            Some(id) => match self.find(id) {
+                Some(x) => x,
+                None => return false,
+            },
+        };
+        for &unit in &run.content[skip..] {
+            left = self.integrate(agent, left, right, unit);
+        }
+        true
+    }
+
+    /// Deletes what is present of a range and returns the part still missing.
+    fn try_delete(&mut self, range: DeleteRange) -> Option<DeleteRange> {
+        let Some(&agent) = self.agent_index.get(&range.replica) else {
+            return Some(range);
+        };
+        let next = self.next_seq(agent);
+        let end = range.end();
+        for seq in range.start..end.min(next) {
+            let idx = self.by_agent[agent as usize][seq as usize];
+            if !self.items[idx as usize].deleted {
+                self.mark_deleted(idx);
+            }
+        }
+        (end > next).then(|| {
+            let start = range.start.max(next);
+            DeleteRange {
+                replica: range.replica,
+                start,
+                len: end - start,
+            }
+        })
+    }
+
+    fn flush_pending(&mut self) {
+        loop {
+            let runs = std::mem::take(&mut self.pending_inserts);
+            let mut progress = false;
+            let mut blocked = Vec::new();
+            for run in runs {
+                if self.try_integrate_run(&run) {
+                    progress = true;
+                } else {
+                    blocked.push(run);
+                }
+            }
+            self.pending_inserts = blocked;
+            if !progress || self.pending_inserts.is_empty() {
+                break;
+            }
+        }
+        let deletes = std::mem::take(&mut self.pending_deletes);
+        let mut rest: Vec<DeleteRange> = deletes
+            .into_iter()
+            .filter_map(|d| self.try_delete(d))
+            .collect();
+        normalize_deletes(&mut rest);
+        self.pending_deletes = rest;
+    }
+
+    fn delete_set(&self) -> Vec<DeleteRange> {
+        let mut out = Vec::new();
+        for (a, items) in self.by_agent.iter().enumerate() {
+            let replica = self.agents[a];
+            let mut open: Option<DeleteRange> = None;
+            for (seq, &idx) in items.iter().enumerate() {
+                if self.items[idx as usize].deleted {
+                    match &mut open {
+                        Some(r) => r.len += 1,
+                        None => {
+                            open = Some(DeleteRange {
+                                replica,
+                                start: seq as u32,
+                                len: 1,
+                            })
+                        }
+                    }
+                } else if let Some(r) = open.take() {
+                    out.push(r);
+                }
+            }
+            out.extend(open);
+        }
+        normalize_deletes(&mut out);
+        out
+    }
+}
+
+fn ranges_from_ids(ids: Vec<Id>) -> Vec<DeleteRange> {
+    let mut ranges: Vec<DeleteRange> = ids
+        .into_iter()
+        .map(|id| DeleteRange {
+            replica: id.replica,
+            start: id.seq,
+            len: 1,
+        })
+        .collect();
+    normalize_deletes(&mut ranges);
+    ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sync(a: &mut Doc, b: &mut Doc) {
+        let ua = a.encode_update_since(&b.state_vector());
+        let ub = b.encode_update_since(&a.state_vector());
+        b.apply_update(&ua);
+        a.apply_update(&ub);
+    }
+
+    #[test]
+    fn local_edits_behave_like_a_string() {
+        let mut d = Doc::new(1);
+        d.insert(0, "hello");
+        d.insert(5, " world");
+        d.insert(0, ">> ");
+        d.delete(3, 6);
+        d.insert(3, "big");
+        assert_eq!(d.text(), ">> bigworld");
+        d.check_invariants();
+    }
+
+    #[test]
+    fn positions_are_utf16_code_units() {
+        let mut d = Doc::new(1);
+        d.insert(0, "a👋b");
+        assert_eq!(d.len(), 4);
+        d.insert(3, "!");
+        assert_eq!(d.text(), "a👋!b");
+        d.delete(1, 2);
+        assert_eq!(d.text(), "a!b");
+    }
+
+    #[test]
+    fn concurrent_forward_runs_do_not_interleave() {
+        let mut a = Doc::new(1);
+        let mut b = Doc::new(2);
+        for (i, c) in "abc".chars().enumerate() {
+            a.insert(i, &c.to_string());
+        }
+        for (i, c) in "xyz".chars().enumerate() {
+            b.insert(i, &c.to_string());
+        }
+        sync(&mut a, &mut b);
+        assert_eq!(a.text(), b.text());
+        assert_eq!(a.text(), "abcxyz");
+    }
+
+    #[test]
+    fn concurrent_backward_runs_do_not_interleave() {
+        let mut a = Doc::new(1);
+        let mut b = Doc::new(2);
+        a.insert(0, "_");
+        sync(&mut a, &mut b);
+        for c in "cba".chars() {
+            a.insert(1, &c.to_string());
+        }
+        for c in "zyx".chars() {
+            b.insert(1, &c.to_string());
+        }
+        sync(&mut a, &mut b);
+        assert_eq!(a.text(), b.text());
+        let t = a.text();
+        assert!(t == "_abcxyz" || t == "_xyzabc", "interleaved: {t}");
+    }
+
+    #[test]
+    fn large_documents_split_chunks_and_stay_consistent() {
+        let mut d = Doc::new(1);
+        let mut model = String::new();
+        for i in 0..5000usize {
+            let pos = (i * 7919) % (model.len() + 1);
+            d.insert(pos, "x");
+            model.insert(pos, 'x');
+            if i % 3 == 0 {
+                let pos = (i * 104_729) % model.len();
+                d.delete(pos, 1);
+                model.remove(pos);
+            }
+        }
+        assert_eq!(d.text(), model);
+        d.check_invariants();
+        let mut copy = Doc::new(2);
+        copy.apply_update_bytes(&d.encode_state_as_update().encode())
+            .unwrap();
+        assert_eq!(copy.text(), model);
+        copy.check_invariants();
+    }
+}
