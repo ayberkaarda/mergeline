@@ -1,0 +1,85 @@
+# Architecture
+
+Mergeline is a local-first collaborative editor. Every client keeps a full CRDT document (Yjs) and
+persists it in IndexedDB, so editing never waits for the network. A small relay forwards binary
+deltas between clients in the same room and keeps an update log so late joiners can catch up.
+
+## Components
+
+```mermaid
+flowchart LR
+  subgraph Browser["Browser client (per tab / per lab pane)"]
+    ED["Editor<br/>TipTap / ProseMirror binding"]
+    DOC["CRDT document<br/>Yjs (core) or own engine (M1)"]
+    IDB[("IndexedDB<br/>updates + snapshots")]
+    NET["Sync provider<br/>state vectors, delta queue"]
+    SW["Service worker<br/>offline shell (PWA)"]
+    VIS["Inspector<br/>op log, state tree, timeline"]
+  end
+  subgraph Server["Relay (Node + TypeScript)"]
+    WS["WebSocket rooms"]
+    STORE[("Update log<br/>SQLite / Postgres")]
+    COMPACT["Compactor<br/>merge updates into snapshots"]
+  end
+  OTEL["OTel → Prometheus / Grafana"]
+
+  ED <--> DOC
+  DOC <--> IDB
+  DOC <--> NET
+  DOC --> VIS
+  NET <-- "binary deltas" --> WS
+  WS <--> STORE
+  COMPACT --> STORE
+  Server -.-> OTEL
+```
+
+| Path                 | Role                                                                 |
+| -------------------- | -------------------------------------------------------------------- |
+| `apps/web`           | Vite + React app: document list, editor, lab page                    |
+| `apps/relay`         | Node 22 + `ws` relay: rooms, update log, compaction                  |
+| `packages/editor`    | Editor binding (TipTap on top of the CRDT document)                  |
+| `packages/sync`      | Custom sync provider: state-vector handshake, delta queue, reconnect |
+| `packages/inspector` | Reads CRDT internals and renders the op log and item origins         |
+| `deploy/`            | Docker Compose stack: Postgres, relay, web (nginx)                   |
+
+## Critical path: offline edits on two clients, then reconnect
+
+```mermaid
+sequenceDiagram
+  participant A as Client A
+  participant R as Relay
+  participant B as Client B
+  Note over A: network cut
+  A->>A: insert "fast " at pos 4 → local update, persisted to IndexedDB, queued
+  B->>R: insert "very " at pos 4 → update u_b
+  R-->>B: ack
+  Note over A: network restored
+  A->>R: hello + state vector SV_A
+  R-->>A: diff(SV_A) = [u_b]
+  A->>R: queued updates [u_a]
+  R-->>B: [u_a]
+  A->>A: apply u_b, deterministic ordering by (clientId, clock)
+  B->>B: apply u_a
+  Note over A,B: both converge to the same text, inspector highlights interleaving decision
+```
+
+## Relay storage
+
+The relay stores an append-only update log and periodic snapshots behind a small `Storage`
+interface (`apps/relay/src/storage`). It uses SQLite (`node:sqlite`) by default and Postgres when
+`DATABASE_URL` is set, as it is in Docker Compose.
+
+| Table      | Columns                                     | Notes                                                        |
+| ---------- | ------------------------------------------- | ------------------------------------------------------------ |
+| `update`   | `doc_id, seq, bytes, client_id, created_at` | Primary key `(doc_id, seq)`; `seq` is gap-free per document  |
+| `snapshot` | `doc_id, upto_seq, bytes`                   | Compacted state covering every update with `seq <= upto_seq` |
+
+Migrations are versioned in `apps/relay/src/storage/migrations.ts` and recorded in
+`schema_migrations`; the relay applies them on startup.
+
+## Relay endpoints
+
+| Endpoint            | Purpose                                                                             |
+| ------------------- | ----------------------------------------------------------------------------------- |
+| `GET /healthz`      | Liveness and storage check: `{"status":"ok","storage":"postgres","rooms":0}`        |
+| `WS /rooms/:roomId` | Joins a room; frames are forwarded to the other members (sync protocol lands in P2) |
