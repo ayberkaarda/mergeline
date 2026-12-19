@@ -68,7 +68,7 @@ export const SCENARIOS: readonly Scenario[] = [
           await lab.type('b', 'Friday', 'start', 'by ');
         })(),
       );
-      await lab.wait(1800);
+      await lab.wait(3000);
       lab.plug('a');
     },
   },
@@ -103,7 +103,7 @@ export const SCENARIOS: readonly Scenario[] = [
         lab.type('c', 'slider done', 'end', ', tested at 30 %'),
         lab.addListItem('d', 'tombstone view', 'Fuzz: 10 000 seeds, all converged'),
       );
-      await lab.wait(1800);
+      await lab.wait(3000);
       lab.plug('d');
     },
   },
@@ -132,7 +132,7 @@ export const SCENARIOS: readonly Scenario[] = [
           lab.deleteBlock('a', 'Tiles: matte');
         })(),
       );
-      await lab.wait(1800);
+      await lab.wait(3000);
       lab.plug('b');
     },
   },

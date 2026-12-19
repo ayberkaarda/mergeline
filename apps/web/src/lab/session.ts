@@ -416,7 +416,7 @@ export class LabSession {
     const provider = new SyncProvider(doc, room, link.transport, {
       writerId: `lab-${slot}`,
       backoff: { baseMs: 300, maxMs: 2500 },
-      ackTimeoutMs: 2500,
+      ackTimeoutMs: 2000,
       // Lost frames are repaired by the next handshake.
       resyncIntervalMs: 1500,
     });
