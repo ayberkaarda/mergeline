@@ -158,7 +158,8 @@ import { compareScenario, randomScenario, runScenario, scenarios } from '@mergel
 
 const { ot, crdt } = compareScenario(scenarios[0]!);
 ot.timeline; // TimelineEvent[]: edit, queued, send, receive, transform, ack, connect, ...
-// edits carry `index`; OT transform and receive events carry `op`, `original` and `revision`
+// edits carry `index`; OT transform and receive events carry `op`, `original` and `revision`;
+// every event has an `id`, and send and queued events name the event that caused them in `cause`
 ot.converged; // all clients and the server ended with the same text
 crdt.checkpoints; // texts captured by `checkpoint` steps
 

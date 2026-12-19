@@ -81,10 +81,16 @@ interface Task {
 export class Scheduler {
   #now = 0;
   #order = 0;
+  #task = 0;
   readonly #queue: Task[] = [];
 
   get now(): number {
     return this.#now;
+  }
+
+  /** Number of the task that is running (1 for the first one); 0 before any task ran. */
+  get task(): number {
+    return this.#task;
   }
 
   get idle(): boolean {
@@ -114,6 +120,7 @@ export class Scheduler {
     const task = this.#queue.shift();
     if (!task) return false;
     this.#now = task.at;
+    this.#task++;
     task.run();
     return true;
   }
