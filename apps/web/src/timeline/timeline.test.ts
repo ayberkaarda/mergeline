@@ -225,6 +225,58 @@ describe('grouping updates into operations', () => {
     expect(ops.every((op) => op.kind === 'ins')).toBe(true);
   });
 
+  it('keeps a run whole while others type elsewhere', () => {
+    const { recorder, one, two, sync, tick } = handHistory();
+    // Two keystrokes each, exchanged after every one: A at the end, B in front.
+    const end = locate(one, 'Hello', 'end');
+    end.text.insert(end.index, 'a');
+    tick(40);
+    sync(one, two);
+    locate(two, 'Hello', 'start').text.insert(0, 'x');
+    tick(40);
+    sync(two, one);
+    const after = locate(one, 'Helloa', 'end');
+    after.text.insert(after.index, 'b');
+    tick(40);
+    sync(one, two);
+    locate(two, 'xHello', 'start').text.insert(1, 'y');
+    const ops = groupOps(recorder.capture());
+    expect(ops.map((op) => [op.slot, op.updates.length])).toEqual([
+      ['a', 2],
+      ['b', 2],
+    ]);
+  });
+
+  it('starts a new operation when typing builds on text that arrived during the run', () => {
+    const { recorder, one, two, sync, tick } = handHistory();
+    locate(two, 'Hello', 'start').text.insert(1, 'x');
+    tick(40);
+    sync(two, one);
+    // A types right after B's "x"; B, typing on after its "x", now has A's text to its right.
+    locate(one, 'Hxello', 'start').text.insert(2, 'a');
+    tick(40);
+    sync(one, two);
+    locate(two, 'Hxaello', 'start').text.insert(2, 'y');
+    const history = recorder.capture();
+    const ops = groupOps(history);
+    expect(ops.map((op) => [op.slot, op.updates.length])).toEqual([
+      ['b', 1],
+      ['a', 1],
+      ['b', 1],
+    ]);
+    // Every position replays without waiting for anything that comes later.
+    const replayer = new Replayer(buildTimeline(history));
+    const texts = [0, 1, 2, 3].map((position) =>
+      replayer.docAt(position).getXmlFragment(CONTENT_FIELD).toString(),
+    );
+    expect(texts.map((text) => text.replace(/<[^>]*>/g, ''))).toEqual([
+      'Hello',
+      'Hxello',
+      'Hxaello',
+      'Hxyaello',
+    ]);
+  });
+
   it('joins erasing with backspace into one deletion', () => {
     const { recorder, one, tick } = handHistory();
     const spot = locate(one, 'Hello', 'start');

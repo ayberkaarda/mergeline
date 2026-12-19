@@ -61,6 +61,8 @@ interface Shape {
   readonly origin: Y.ID | null;
   /** Deleted units, for joining backspaces: client and clock range. */
   readonly deletes: readonly { client: number; clock: number; len: number }[];
+  /** Units it builds on: origins and parents of its items, and the units it deletes. */
+  readonly needs: readonly { client: number; clock: number }[];
 }
 
 function shapeOf(update: Uint8Array, client: number): Shape {
@@ -68,8 +70,12 @@ function shapeOf(update: Uint8Array, client: number): Shape {
   let first = -1;
   let last = -1;
   let origin: Y.ID | null = null;
+  const needs: { client: number; clock: number }[] = [];
   for (const struct of structs) {
     if (!(struct instanceof Y.Item) || struct.id.client !== client) continue;
+    if (struct.origin) needs.push(struct.origin);
+    if (struct.rightOrigin) needs.push(struct.rightOrigin);
+    if (struct.parent instanceof Y.ID) needs.push(struct.parent);
     if (first < 0 || struct.id.clock < first) {
       first = struct.id.clock;
       origin = struct.origin;
@@ -78,12 +84,15 @@ function shapeOf(update: Uint8Array, client: number): Shape {
   }
   const deletes: { client: number; clock: number; len: number }[] = [];
   for (const [owner, ranges] of ds.clients) {
-    for (const { clock, len } of ranges) deletes.push({ client: owner, clock, len });
+    for (const { clock, len } of ranges) {
+      deletes.push({ client: owner, clock, len });
+      for (let unit = clock; unit < clock + len; unit++) needs.push({ client: owner, clock: unit });
+    }
   }
   const inserts = first >= 0;
   const kind: TimelineOpKind =
     inserts && deletes.length > 0 ? 'edit' : inserts ? 'ins' : deletes.length > 0 ? 'del' : 'edit';
-  return { kind, first, last, origin, deletes };
+  return { kind, first, last, origin, deletes, needs };
 }
 
 /** Whether `next` carries on typing (or erasing) where `previous` stopped. */
@@ -131,13 +140,48 @@ export function offlineSpans(history: History): OfflineSpan[] {
 const isOffline = (spans: readonly OfflineSpan[], slot: Slot, at: number) =>
   spans.some((span) => span.slot === slot && at >= span.from && (at < span.to || span.open));
 
+/** When each unit was made: the starting content at `-Infinity`, recorded units at their time. */
+function creationTimes(history: History): (client: number, clock: number) => number {
+  const base = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(history.base));
+  const ranges = new Map<number, { from: number; to: number; at: number }[]>();
+  for (const update of history.updates) {
+    for (const struct of Y.decodeUpdate(update.update).structs) {
+      if (struct.id.client !== update.client) continue;
+      let list = ranges.get(update.client);
+      if (!list) {
+        list = [];
+        ranges.set(update.client, list);
+      }
+      list.push({ from: struct.id.clock, to: struct.id.clock + struct.length, at: update.at });
+    }
+  }
+  for (const list of ranges.values()) list.sort((a, b) => a.from - b.from);
+  return (client, clock) => {
+    if (clock < (base.get(client) ?? 0)) return -Infinity;
+    const list = ranges.get(client);
+    if (!list) return Infinity;
+    let low = 0;
+    let high = list.length - 1;
+    while (low <= high) {
+      const middle = (low + high) >> 1;
+      const range = list[middle] as { from: number; to: number; at: number };
+      if (clock < range.from) high = middle - 1;
+      else if (clock >= range.to) low = middle + 1;
+      else return range.at;
+    }
+    return Infinity;
+  };
+}
+
 /**
  * Joins the recorded updates into operations. Updates of one client join while they continue
- * the same run (typing on, erasing on) without a pause, a cable change or changes received from
- * elsewhere in between; receiving changes ends a run, so an operation never depends on text
- * that arrived after it started. Operations are ordered by start, which keeps that causal order.
+ * the same run (typing on, erasing on) without a pause or a cable change, and only while
+ * everything they build on is the run's own or older than the run: an update that builds on text
+ * which arrived during the run starts a new operation. Operations are ordered by start, so every
+ * operation comes after all the operations it depends on.
  */
 export function groupOps(history: History, spans = offlineSpans(history)): TimelineOp[] {
+  const createdAt = creationTimes(history);
   interface Open {
     slot: Slot;
     client: number;
@@ -148,10 +192,12 @@ export function groupOps(history: History, spans = offlineSpans(history)): Timel
     offline: boolean;
     reachedAt: number | undefined;
     reached: boolean;
+    /** First own clock of the run; later own units belong to it. */
+    firstClock: number;
   }
   const done: Open[] = [];
   const open = new Map<number, Open>();
-  // Receipts and cable changes break runs: walk all events in time order.
+  // Cable changes break runs: walk all events in time order.
   type Event =
     | { at: number; order: number; type: 'update'; update: RecordedUpdate }
     | { at: number; order: number; type: 'break'; slot: Slot };
@@ -162,12 +208,6 @@ export function groupOps(history: History, spans = offlineSpans(history)): Timel
       type: 'update',
       update,
     })),
-    ...history.receipts.map((receipt, order): Event => ({
-      at: receipt.at,
-      order,
-      type: 'break',
-      slot: receipt.slot,
-    })),
     ...history.cables.map((cable, order): Event => ({
       at: cable.at,
       order,
@@ -176,7 +216,7 @@ export function groupOps(history: History, spans = offlineSpans(history)): Timel
     })),
   ];
   // Stable on time; at the same millisecond a break comes before an update, so an update made
-  // right after a receipt does not join the run before it.
+  // right after a cable change does not join the run before it.
   events.sort(
     (a, b) => a.at - b.at || (a.type === b.type ? a.order - b.order : a.type === 'break' ? -1 : 1),
   );
@@ -200,7 +240,12 @@ export function groupOps(history: History, spans = offlineSpans(history)): Timel
       run &&
       run.offline === offline &&
       update.at - run.end <= OP_GAP_MS &&
-      continues(run.shape, shape, update.client)
+      continues(run.shape, shape, update.client) &&
+      shape.needs.every(
+        (unit) =>
+          (unit.client === run.client && unit.clock >= run.firstClock) ||
+          createdAt(unit.client, unit.clock) < run.at,
+      )
     ) {
       run.updates.push(update.update);
       run.end = update.at;
@@ -225,6 +270,7 @@ export function groupOps(history: History, spans = offlineSpans(history)): Timel
       offline,
       reachedAt: update.reachedAt,
       reached: update.reachedAt !== undefined,
+      firstClock: shape.first >= 0 ? shape.first : Infinity,
     });
   }
   for (const client of [...open.keys()]) close(client);
@@ -270,16 +316,22 @@ export function syncEvents(ops: readonly TimelineOp[], windowMs = 400): SyncEven
 
 /** The operations, offline spans and syncs of a recording. */
 export function buildTimeline(history: History): Timeline {
-  const spans = offlineSpans(history);
-  const ops = groupOps(history, spans);
+  const recorded = offlineSpans(history);
+  const ops = groupOps(history, recorded);
   const syncs = syncEvents(ops);
-  const last = Math.max(
-    history.duration,
-    ops.at(-1)?.end ?? 0,
+  // The run ends with its last event, not when it was handed over: the lab may sit idle first.
+  const lastEvent = Math.max(
+    0,
+    ...ops.map((op) => Math.max(op.end, op.reachedAt ?? 0)),
     ...syncs.map((sync) => sync.at),
-    ...spans.map((span) => span.to),
+    ...history.cables.map((cable) => cable.at),
   );
-  return { history, ops, spans, syncs, duration: Math.max(last, 1) };
+  const duration = Math.min(
+    Math.max(history.duration, 1),
+    Math.max(lastEvent + Math.max(400, lastEvent * 0.04), 1),
+  );
+  const spans = recorded.map((span) => (span.open ? { ...span, to: duration } : span));
+  return { history, ops, spans, syncs, duration };
 }
 
 /** Operations that started at or before `time`: the playhead position for that time. */
