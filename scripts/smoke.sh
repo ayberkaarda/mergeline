@@ -23,10 +23,13 @@ check_relay() {
 }
 
 check_web() {
-  local body
+  local body headers
   body="$(curl -fsS "$WEB_URL/")" || return 1
   [[ "$body" == *'<title>Mergeline</title>'* ]] || return 1
-  echo "web /: serves Mergeline"
+  headers="$(curl -fsSI "$WEB_URL/")" || return 1
+  [[ "$headers" == *"frame-ancestors 'none'"* ]] || return 1
+  [[ "$headers" == *'nosniff'* ]] || return 1
+  echo "web /: serves Mergeline with security headers"
 }
 
 check_pwa() {
@@ -35,6 +38,7 @@ check_pwa() {
   [[ "$manifest" == *'"name":"Mergeline"'* ]] || return 1
   headers="$(curl -fsSI "$WEB_URL/sw.js")" || return 1
   [[ "$headers" == *'no-cache'* ]] || return 1
+  [[ "$headers" == *'nosniff'* ]] || return 1
   echo "web /manifest.webmanifest and /sw.js (no-cache): ok"
 }
 
