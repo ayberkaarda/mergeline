@@ -42,20 +42,70 @@ test('the same-sentence scenario shows the decisive item and the client-id rule'
     timeout: 20_000,
   });
 
+  const card = inspector(page).getByRole('region', { name: /comes before/ });
+  const decisive = inspector(page).locator('.ml-item[data-decisive]');
   for (const letter of ['A', 'B']) {
     await follow(page, `Client ${letter}`).click();
     await tab(page, 'Items').click();
-    const card = inspector(page).getByRole('region', { name: /comes before/ });
     await expect(card).toHaveAccessibleName('Why “signed” comes before “tested”');
     await expect(card).toContainText('1873 < 4120 → A left of B');
-    await expect(card).toHaveAttribute('data-decisive', 'B:0–6');
-    const decisive = inspector(page).locator('.ml-item[data-variant="decisive"]');
+    // Only the first units competed; the card says so and names the rest of each run.
+    await expect(card).toHaveAttribute('data-decisive', 'B:0');
+    await expect(card).toContainText(/The first units A:\d+ “s” and B:0 “t”/);
+    await expect(card).toContainText(/The rest of each run \(A:\d+–\d+, B:1–6\)/);
     await expect(decisive).toHaveCount(1);
     await expect(decisive).toContainText('tested');
     await expect(decisive).toContainText('B:0–6');
     // B's deletion of "on " stays in the list as a tombstone.
     await expect(inspector(page).locator('.ml-item[data-variant="tombstone"]')).toContainText('on');
   }
+});
+
+/** Puts the caret of a client after the first `offset` characters of the sentence. */
+async function caretIn(page: Page, letter: string, offset: number) {
+  await pane(page, letter)
+    .getByText(/^Ship the /)
+    .click();
+  await page.keyboard.press('Home');
+  for (let step = 0; step < offset; step++) await page.keyboard.press('ArrowRight');
+}
+
+test('text typed after seeing the other side is not claimed as concurrent', async ({ page }) => {
+  await openLab(page);
+  const card = inspector(page).getByRole('region', { name: /comes before/ });
+  const decisive = inspector(page).locator('.ml-item[data-decisive]');
+
+  // Both type in front of "release" while A is offline.
+  await setCable(page, 'A', false);
+  await caretIn(page, 'A', 'Ship the '.length);
+  await page.keyboard.type('signed ');
+  await caretIn(page, 'B', 'Ship the '.length);
+  await page.keyboard.type('tested ');
+  await setCable(page, 'A', true);
+  await expect(badge(page)).toHaveAttribute('data-state', 'converged', { timeout: 20_000 });
+  await follow(page, 'Client B').click();
+  await tab(page, 'Items').click();
+  await expect(card).toHaveAttribute('data-decisive', 'B:0');
+  await expect(decisive).toContainText('B:0–6');
+
+  // B has seen "signed " now and types on at the end of its run. Yjs merges the new units into
+  // the run; the card still claims only the first units were concurrent.
+  await caretIn(page, 'B', 'Ship the signed tested '.length);
+  await page.keyboard.type('now ');
+  await expect(badge(page)).toHaveAttribute('data-state', 'converged', { timeout: 20_000 });
+  await expect(decisive).toContainText('B:0–10');
+  await expect(card).toHaveAccessibleName('Why “signed” comes before “tested now”');
+  await expect(card).toHaveAttribute('data-decisive', 'B:0');
+  await expect(card).toContainText(/The first units A:\d+ “s” and B:0 “t”/);
+  await expect(card).toContainText(/B:1–10\) was typed after its own first unit/);
+  await expect(card).not.toContainText('concurrently');
+
+  // Deleting the decisive run keeps it decisive and shows it as a tombstone as well.
+  for (let step = 0; step < 'tested now '.length; step++) await page.keyboard.press('Backspace');
+  await expect(badge(page)).toHaveAttribute('data-state', 'converged', { timeout: 20_000 });
+  await expect(decisive).toHaveAttribute('data-variant', 'tombstone');
+  await expect(decisive).toContainText('Deleted:');
+  await expect(card).toHaveAttribute('data-decisive', 'B:0');
 });
 
 test('switching whom to follow changes the clock comparison', async ({ page }) => {
@@ -93,6 +143,37 @@ test('switching whom to follow changes the clock comparison', async ({ page }) =
   await expect(row('A')).toContainText('same state');
 });
 
+test('an offline deletion keeps the clocks equal but not the state', async ({ page }) => {
+  await openLab(page);
+  await setCable(page, 'A', false);
+  await editor(page, 'A').click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.press('Backspace');
+
+  const row = (letter: string) =>
+    inspector(page).getByRole('row', { name: new RegExp(`^Client ${letter}`) });
+  await tab(page, 'Clocks').click();
+  await follow(page, 'Client B').click();
+  // A deleted without a new clock: the vectors match, the delete sets do not.
+  await expect(row('A')).toContainText(/same clocks.*has deletion A:\d+ that Client B lacks/);
+  await expect(row('A')).not.toContainText('same state');
+  await expect(inspector(page).getByRole('row', { name: /^Relay/ })).toContainText('same state');
+
+  // The deletion is A's own and the relay does not have it yet.
+  await follow(page, 'Client A').click();
+  await tab(page, 'Op log').click();
+  await expect(inspector(page).locator('tbody tr').last()).toContainText('queued');
+
+  await setCable(page, 'A', true);
+  await expect(badge(page)).toHaveAttribute('data-state', 'converged', { timeout: 20_000 });
+  await expect(inspector(page).locator('tbody tr', { hasText: 'del' }).last()).toContainText(
+    'on relay',
+  );
+  await tab(page, 'Clocks').click();
+  await follow(page, 'Client B').click();
+  await expect(row('A')).toContainText('same state');
+});
+
 test('with four clients the inspector is a bar that expands', async ({ page }) => {
   await openLab(page);
   await page.getByRole('button', { name: '4', exact: true }).click();
@@ -105,6 +186,8 @@ test('with four clients the inspector is a bar that expands', async ({ page }) =
 
   await bar.getByRole('button', { name: 'Expand' }).click();
   await expect(tab(page, 'Op log')).toHaveAttribute('aria-selected', 'true');
+  // The pressed button is gone with the bar; focus lands on the selected tab.
+  await expect(tab(page, 'Op log')).toBeFocused();
   await expect(inspector(page).getByRole('radiogroup', { name: 'Follow' })).toContainText(
     'ABCDRelay',
   );
@@ -113,4 +196,10 @@ test('with four clients the inspector is a bar that expands', async ({ page }) =
 
   await inspector(page).getByRole('button', { name: 'Collapse inspector' }).click();
   await expect(inspector(page).getByRole('button', { name: 'Expand' })).toBeVisible();
+  await expect(inspector(page).getByRole('button', { name: 'Expand' })).toBeFocused();
+
+  // A tab button of the bar opens that tab and focuses it.
+  await inspector(page).getByRole('button', { name: 'Delete set' }).click();
+  await expect(tab(page, 'Delete set')).toHaveAttribute('aria-selected', 'true');
+  await expect(tab(page, 'Delete set')).toBeFocused();
 });

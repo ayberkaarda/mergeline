@@ -188,7 +188,7 @@ async function captureLab(browser) {
     await verdict('converged').waitFor({ timeout: 20_000 });
     await page.getByRole('button', { name: 'Play scenario' }).waitFor({ timeout: 20_000 });
     await inspector.getByRole('tab', { name: /^Items/ }).click();
-    await inspector.locator('.ml-item[data-variant="decisive"]').waitFor();
+    await inspector.locator('.ml-item[data-decisive]').waitFor();
     await page.waitForTimeout(600);
     await shoot('lab-converged');
     await shoot('inspector-items', inspector);
