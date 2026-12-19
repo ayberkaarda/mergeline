@@ -1,6 +1,6 @@
 import { decodeSecret, encodeSecret } from '@mergeline/sync/e2e';
 import { parseRoute, routePath } from '../router';
-import { getKey, putKey } from './keyStore';
+import { stageKey } from './keyStore';
 
 /** The share link of an encrypted document: the key travels in the fragment after `#k=`. */
 export function shareLink(origin: string, docId: string, secret: Uint8Array): ShareLink {
@@ -65,25 +65,38 @@ export function captureKeyFromLocation(
 
 let stored: Promise<void> = Promise.resolve();
 
-/** Stores a captured key; {@link capturedKeyStored} resolves once it is in IndexedDB. */
+/**
+ * Keeps a captured key; {@link capturedKeyStored} resolves once it is in IndexedDB. The key is
+ * staged, not trusted: it replaces this browser's key only after the relay accepts it.
+ */
 export function rememberCapturedKey(captured: CapturedKey | undefined): void {
   if (!captured) return;
-  stored = (async () => {
-    const existing = await getKey(captured.docId);
-    if (existing && sameBytes(existing.secret, captured.secret)) return;
-    await putKey({
-      docId: captured.docId,
-      secret: captured.secret,
-      addedAt: Date.now(),
-      source: 'link',
-    });
-  })().catch(() => undefined);
+  const previous = stored;
+  stored = previous
+    .then(() => stageKey(captured.docId, captured.secret))
+    .then(
+      () => undefined,
+      () => undefined,
+    );
 }
 
 export function capturedKeyStored(): Promise<void> {
   return stored;
 }
 
-export function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+/**
+ * Captures a key whenever one reaches the address bar: at startup, and on every same-document
+ * fragment change or history navigation afterwards (a pasted link, the back button). Returns a
+ * function that stops listening.
+ */
+export function watchLocationForKeys(target: Window = window): () => void {
+  const capture = () =>
+    rememberCapturedKey(captureKeyFromLocation(target.location, target.history));
+  capture();
+  target.addEventListener('hashchange', capture);
+  target.addEventListener('popstate', capture);
+  return () => {
+    target.removeEventListener('hashchange', capture);
+    target.removeEventListener('popstate', capture);
+  };
 }
