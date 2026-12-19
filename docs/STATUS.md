@@ -1,34 +1,34 @@
 # Status
 
-| Field          | Value                                            |
-| -------------- | ------------------------------------------------ |
-| Current phase  | Optional modules                                 |
-| Open PR        | M4 end-to-end encryption (`feat/e2e-encryption`) |
-| Last CI result | Green on `main`                                  |
-| Next step      | Review of M4                                     |
+| Field          | Value                                  |
+| -------------- | -------------------------------------- |
+| Current phase  | Done: every phase and module is merged |
+| Open PR        | None                                   |
+| Last CI result | Green on `main`                        |
+| Next step      | None; maintenance only                 |
 
 ## Phases
 
-| Phase | Scope                                  | State     |
-| ----- | -------------------------------------- | --------- |
-| P0    | Workspace, web app, relay, Compose, CI | Done      |
-| P1    | Local-only editor                      | Done      |
-| P2    | Sync protocol and relay                | Done      |
-| P3    | Lab page                               | Done      |
-| P4    | Inspector                              | In review |
-| P5    | Hardening and observability            | Done      |
+| Phase | Scope                                  | State |
+| ----- | -------------------------------------- | ----- |
+| P0    | Workspace, web app, relay, Compose, CI | Done  |
+| P1    | Local-only editor                      | Done  |
+| P2    | Sync protocol and relay                | Done  |
+| P3    | Lab page                               | Done  |
+| P4    | Inspector                              | Done  |
+| P5    | Hardening and observability            | Done  |
 
 ## Modules
 
-| Module | Scope                                                | State     |
-| ------ | ---------------------------------------------------- | --------- |
-| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done      |
-| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done      |
-| M2     | Timeline scrubber                                    | Done      |
-| M3     | Presence: names, colours, carets and selections      | Done      |
-| M6b    | OT vs CRDT page in the web app                       | Done      |
-| M1b    | Mergeline CRDT as a lab engine, benchmark page       | Done      |
-| M4     | End-to-end encryption                                | In review |
+| Module | Scope                                                | State |
+| ------ | ---------------------------------------------------- | ----- |
+| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done  |
+| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done  |
+| M2     | Timeline scrubber                                    | Done  |
+| M3     | Presence: names, colours, carets and selections      | Done  |
+| M6b    | OT vs CRDT page in the web app                       | Done  |
+| M1b    | Mergeline CRDT as a lab engine, benchmark page       | Done  |
+| M4     | End-to-end encryption                                | Done  |
 
 ## P1 — Local-only editor
 
@@ -161,6 +161,48 @@
   [observability.md](observability.md).
 - Published numbers in [benchmarks.md](benchmarks.md#sync-protocol): sync payload versus full
   state, time to converge after reconnect, fuzz statistics.
+
+## M1 — Own CRDT in Rust and WebAssembly
+
+- `crates/mergeline-crdt`: FugueMax sequence CRDT with no dependencies and
+  `unsafe_code = "forbid"` ([ADR 0004](adr/0004-own-crdt-fugue.md)). One item per UTF-16 code
+  unit, ids `(replica, counter)` with dense counters, left and right origins, tombstones.
+- Causal delivery: an insert run waits for its predecessor and both origins, a delete for its
+  target; a waiting run is filed under the one item it still needs, so out-of-order delivery
+  costs `O(n log n)`. Applying an update twice changes nothing. Updates that reference themselves
+  or reuse known ids with different content are refused before anything changes; the buffer of
+  waiting parts is capped.
+- Sync through state vectors; encoding with LEB128 varints, a replica table, runs of inserts as
+  one entry and delete sets as ranges; the decoder bounds every count and rejects malformed data
+  without panicking. Document order in chunks of at most 512 items with a cursor.
+- `crates/mergeline-crdt-wasm` (`wasm-bindgen` bindings) and `packages/crdt-wasm` (`WasmTextDoc`,
+  random 32-bit replica ids, the benchmark harness). The module is built in CI and by `pnpm test`
+  when the toolchain is present; it is not committed.
+- Benchmark against Yjs 13.6.33 on a synthetic and the automerge-paper trace: 7 to 8x the
+  throughput for local edits and remote updates, slower whole-document loads and more memory
+  ([benchmarks.md](benchmarks.md)).
+- Tests: property tests with up to five replicas, random delivery order with duplicates or sync
+  through state vectors only, checked item for item against a naive FugueMax reference;
+  robustness tests for hostile and malformed updates; Vitest for the wrapper on the WebAssembly
+  build. CI runs `cargo fmt`, `clippy` (also for `wasm32-unknown-unknown`), `cargo test` and the
+  WebAssembly tests with the build required.
+
+## M6 — OT engine and OT vs CRDT comparison
+
+- `packages/ot`: text operations (`retain`, `insert`, `delete`) with `apply`, `compose`,
+  `invert` and `transform` on a canonical form; a server with one linear history that transforms
+  each submission against what it missed, deduplicates resubmissions per session and keeps frozen
+  copies of accepted operations; the three-state Jupiter / ot.js client; reconnect with catch-up;
+  a binary codec with the sync protocol's varints.
+- A simulated network on a virtual clock (cables, latency, jitter, loss, outages, peer links for
+  the CRDT) and a scenario runner that plays the same clients, links, edit script and outages
+  against OT and against Yjs with Mergeline's handshake. `compareScenario` reports convergence
+  time, messages, bytes, transforms, connections and dropped frames; five built-in scenarios
+  ([ot-vs-crdt.md](ot-vs-crdt.md)).
+- Tests: TP1, compose and invert with fast-check (2,000 cases each); 300 lossless and 100 lossy
+  OT runs and 100 lossless and 100 lossy CRDT runs with offline periods, a server outage and a
+  peer link, each converging with an oracle that checks every inserted character survives
+  exactly once; determinism per seed.
 
 ## M2 — Timeline scrubber
 

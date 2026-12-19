@@ -83,7 +83,7 @@ would make CRDT frames unrealistically small.
 **Peer links.** A scenario can declare direct client-to-client links. Only the CRDT uses them, with
 the same handshake and no acks: a CRDT replica can merge updates from anyone. OT with a central
 server has no peer path, because only the server may decide the order. Mergeline itself syncs
-through the relay; peer-to-peer transport is a separate optional module (M7). The links show what
+through the relay and has no peer-to-peer transport. The links show what
 the data model allows, not what the app ships today.
 
 ## Measured results

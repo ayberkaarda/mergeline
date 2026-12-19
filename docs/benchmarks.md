@@ -161,6 +161,11 @@ must match, and the stored snapshot plus log must replay to exactly the state sa
 teardown. `packages/sync/src/convergence-oracle.test.ts` shows that this check rejects divergent
 delete sets, truncated replays and pending buffers.
 
+The first seeds (8 by default, `FUZZ_SEALED_SEEDS`) also run against end-to-end encrypted rooms:
+the relay then stores ciphertext only and the clients compact the log with encrypted snapshots.
+WebCrypto finishes outside the simulated clock and nonces are random, so those runs do not replay
+bit for bit, but they must converge under the same checks.
+
 The test runs on a simulated clock (Vitest fake timers), and every random choice comes from the
 seed: edits, network conditions, Yjs client ids and reconnect jitter. A seed therefore replays
 exactly, which a test checks by running one seed twice. Convergence times below are simulated

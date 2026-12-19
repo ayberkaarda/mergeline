@@ -66,7 +66,7 @@ Implement FugueMax in Rust and ship it to the browser through `wasm-bindgen`.
   vectors while some updates are still buffered, and every replica must match an independent,
   deliberately naive FugueMax implementation item for item. A mutation of the integration rule
   makes these tests fail, so they exercise the rule rather than only the plumbing.
-- The benchmark (`docs/benchmarks.md`) shows 7 to 9x the throughput of Yjs for edits and
+- The benchmark (`docs/benchmarks.md`) shows 7 to 8x the throughput of Yjs for edits and
   remote updates, but slower whole-document loads and more memory on long documents, because
   items are per code unit rather than per run.
   Run-length items, and dropping the content of deleted runs from encoded state, are the next
