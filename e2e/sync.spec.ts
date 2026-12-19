@@ -1,0 +1,64 @@
+import { expect, test, type Browser, type Page } from '@playwright/test';
+import { createDocument, editorContent } from './helpers';
+
+const syncStatus = (page: Page) => page.locator('.sync-indicator');
+
+/** Opens a document by link in a fresh browser profile, as a collaborator would. */
+async function join(browser: Browser, path: string) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.goto(path);
+  await page.getByRole('button', { name: 'Open document' }).click();
+  await expect(editorContent(page)).toBeVisible();
+  await expect(syncStatus(page)).toHaveText('Synced');
+  return { context, page };
+}
+
+async function typeAtEnd(page: Page, text: string) {
+  await editorContent(page).click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type(text);
+}
+
+test('two browsers converge after concurrent edits, offline edits and a late join', async ({
+  browser,
+}) => {
+  const alice = await browser.newContext();
+  const a = await alice.newPage();
+  const path = await createDocument(a);
+  await expect(syncStatus(a)).toHaveText('Synced');
+
+  const { context: bob, page: b } = await join(browser, path);
+  await expect(a.locator('.presence-count')).toHaveText('1 other online');
+
+  // Concurrent edits from both sides.
+  await Promise.all([typeAtEnd(a, 'Alice was here. '), typeAtEnd(b, 'Bob too. ')]);
+  for (const page of [a, b]) {
+    await expect(editorContent(page)).toContainText('Alice was here.');
+    await expect(editorContent(page)).toContainText('Bob too.');
+  }
+  await expect(editorContent(b)).toHaveText((await editorContent(a).innerText()).trim());
+
+  // Bob goes offline and keeps typing; Alice keeps typing too.
+  await bob.setOffline(true);
+  await expect(syncStatus(b)).toHaveText('Offline');
+  await expect(a.locator('.presence-count')).toHaveCount(0);
+  await typeAtEnd(b, 'Written offline. ');
+  await typeAtEnd(a, 'Meanwhile online. ');
+  await expect(editorContent(a)).not.toContainText('Written offline.');
+
+  await bob.setOffline(false);
+  await expect(syncStatus(b)).toHaveText('Synced', { timeout: 15_000 });
+  for (const page of [a, b]) {
+    await expect(editorContent(page)).toContainText('Written offline.');
+    await expect(editorContent(page)).toContainText('Meanwhile online.');
+  }
+  const converged = (await editorContent(a).innerText()).trim();
+  await expect(editorContent(b)).toHaveText(converged);
+
+  // A late joiner gets everything from the relay.
+  const { context: carol, page: c } = await join(browser, path);
+  await expect(editorContent(c)).toHaveText(converged);
+
+  await Promise.all([alice.close(), bob.close(), carol.close()]);
+});
