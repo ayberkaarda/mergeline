@@ -23,10 +23,23 @@ check_relay() {
 }
 
 check_web() {
-  local body
+  local body headers
   body="$(curl -fsS "$WEB_URL/")" || return 1
   [[ "$body" == *'<title>Mergeline</title>'* ]] || return 1
-  echo "web /: serves Mergeline"
+  headers="$(curl -fsSI "$WEB_URL/")" || return 1
+  [[ "$headers" == *"frame-ancestors 'none'"* ]] || return 1
+  [[ "$headers" == *'nosniff'* ]] || return 1
+  echo "web /: serves Mergeline with security headers"
+}
+
+check_pwa() {
+  local manifest headers
+  manifest="$(curl -fsS "$WEB_URL/manifest.webmanifest")" || return 1
+  [[ "$manifest" == *'"name":"Mergeline"'* ]] || return 1
+  headers="$(curl -fsSI "$WEB_URL/sw.js")" || return 1
+  [[ "$headers" == *'no-cache'* ]] || return 1
+  [[ "$headers" == *'nosniff'* ]] || return 1
+  echo "web /manifest.webmanifest and /sw.js (no-cache): ok"
 }
 
 check_web_proxy() {
@@ -45,6 +58,7 @@ check_token() {
 
 retry check_relay || { echo "relay health check failed: $RELAY_URL/healthz" >&2; exit 1; }
 retry check_web || { echo "web check failed: $WEB_URL/" >&2; exit 1; }
+retry check_pwa || { echo "PWA check failed: $WEB_URL/manifest.webmanifest, $WEB_URL/sw.js" >&2; exit 1; }
 retry check_web_proxy || { echo "web proxy check failed: $WEB_URL/healthz" >&2; exit 1; }
 retry check_token || { echo "token check failed: $WEB_URL/token" >&2; exit 1; }
 echo "smoke test passed"

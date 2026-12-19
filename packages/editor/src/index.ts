@@ -1,11 +1,20 @@
-/** Title shown for documents that have not been named yet. */
-export const UNTITLED = 'Untitled';
-
-/**
- * Normalizes a user-entered document title: collapses whitespace and falls back to
- * {@link UNTITLED} when nothing meaningful is left.
- */
-export function normalizeTitle(input: string): string {
-  const title = input.replace(/\s+/g, ' ').trim();
-  return title.length > 0 ? title : UNTITLED;
-}
+export type { CollaborativeDocument, DocumentEngine, SaveState } from './document';
+export { DocumentEditor, type DocumentEditorProps } from './DocumentEditor';
+export {
+  DEFAULT_META_DATABASE,
+  DocumentStore,
+  createDocumentId,
+  type DocumentMeta,
+  type DocumentStoreOptions,
+} from './documentStore';
+export { MAX_TITLE_LENGTH, UNTITLED, normalizeTitle } from './title';
+export {
+  CONTENT_FIELD,
+  DEFAULT_LOAD_TIMEOUT_MS,
+  DEFAULT_REPLICA_ID,
+  YjsDocument,
+  contentDatabaseName,
+  createYjsEngine,
+  yjsEngine,
+  type YjsDocumentOptions,
+} from './yjsDocument';
