@@ -6,14 +6,12 @@ import {
   type PresencePeer,
   type PresenceSlot,
   presenceUser,
+  watchFreshness,
   YjsDocument,
 } from '@mergeline/editor';
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { CaretRenderer } from './carets';
 import { type Identity, identityStore } from './identity';
-
-/** How often the peer list is checked for states that went stale without a removal. */
-const STALE_CHECK_MS = 5000;
 
 export interface Presence {
   /** Awareness to sync, once the document is open. */
@@ -119,7 +117,10 @@ const NO_PEERS: readonly PresencePeer[] = [];
 const peersKey = (peers: readonly PresencePeer[]) =>
   peers.map((peer) => `${peer.clientId}:${peer.slot}:${peer.editing}:${peer.name}`).join('\n');
 
-/** Other collaborators, refreshed on every awareness change and when a state goes stale. */
+/**
+ * Other collaborators, refreshed on every awareness change, at the moment a state goes stale and
+ * when a stale state is renewed (the same moments the editor redraws carets).
+ */
 export function usePeers(awareness: Awareness | undefined): readonly PresencePeer[] {
   const [peers, setPeers] = useState<readonly PresencePeer[]>(NO_PEERS);
 
@@ -135,10 +136,10 @@ export function usePeers(awareness: Awareness | undefined): readonly PresencePee
     };
     update();
     awareness.on('change', update);
-    const timer = setInterval(update, STALE_CHECK_MS);
+    const stop = watchFreshness(awareness, update);
     return () => {
       awareness.off('change', update);
-      clearInterval(timer);
+      stop();
       setPeers(NO_PEERS);
     };
   }, [awareness]);

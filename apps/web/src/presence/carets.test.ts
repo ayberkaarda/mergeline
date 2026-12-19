@@ -99,13 +99,10 @@ describe('CaretRenderer', () => {
     expect(caret.classList.contains('ml-c-d')).toBe(true);
   });
 
-  it('hides carets of stale states and forgets removed ones', () => {
+  it('forgets removed collaborators', () => {
     mira.setLocalState({ user: presenceUser({ name: 'Mira', slot: 'b' }), cursor: cursor(1) });
     relay(mira, local);
-    expect(renderer.options.show!(2)).toBe(true);
-    const meta = local.meta.get(2)!;
-    local.meta.set(2, { ...meta, lastUpdated: meta.lastUpdated - 60_000 });
-    expect(renderer.options.show!(2)).toBe(false);
+    expect(renderer.isActive(2)).toBe(true);
 
     mira.setLocalState(null);
     relay(mira, local);

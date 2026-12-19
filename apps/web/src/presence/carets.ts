@@ -1,6 +1,5 @@
 import {
   type Awareness,
-  isStale,
   type PresenceOptions,
   type PresencePeer,
   readPresence,
@@ -42,7 +41,7 @@ export class CaretRenderer {
       selection: (_user, clientId) => ({
         class: `ml-sel ${clientClass(this.#peer(clientId).slot)}`,
       }),
-      show: (clientId) => !isStale(awareness, clientId),
+      // Stale states are hidden (and redrawn when they expire or come back) by the editor.
     };
   }
 
