@@ -35,7 +35,7 @@ flowchart LR
 
 | Path                 | Role                                                                 |
 | -------------------- | -------------------------------------------------------------------- |
-| `apps/web`           | Vite + React app: document list, editor, lab page                    |
+| `apps/web`           | Vite + React app: document list, editor, lab page, timeline          |
 | `apps/relay`         | Node 22 + `ws` relay: rooms, update log, compaction                  |
 | `packages/editor`    | Editor binding (TipTap on top of the CRDT document)                  |
 | `packages/sync`      | Custom sync provider: state-vector handshake, delta queue, reconnect |
@@ -128,6 +128,36 @@ The lab's Inspector shows one party's state at a time: a client or the relay.
   Derived state is cached per document until that party's revision changes; the item walk runs
   only for the tabs that show it. Recording continues while collapsed, since rows cannot be
   rebuilt afterwards.
+
+## Timeline
+
+The timeline replays one recorded lab run (`apps/web/src/timeline`).
+
+- **Source.** `HistoryRecorder` sits next to the inspector's recorder in the lab session. It
+  keeps every local update of every client whole, as Yjs emitted it, with its time and author;
+  cable cuts and plugs; and when the relay mirror first held all of an update (its state vector
+  covers the insertions, its delete set the deletions). The starting content is kept once as the
+  base. This is the only history that has times and authors: the editor's IndexedDB store merges
+  updates and the relay's log has no client times, so neither can be replayed this way. "Open in
+  timeline" hands a copy to the page (in memory, and in session storage so a reload keeps it).
+- **Operations.** Updates of one client join into one operation while they carry on the same run
+  (typing on, erasing on) within 800 ms and without a cable change, and only while everything
+  they build on (origins, parents, deleted units) is the run's own or older than the run.
+  Operations are ordered by start, so each comes after every operation it depends on and any
+  prefix of them is a state Yjs can show without pending structs.
+- **Replay.** Position `p` is the base plus the first `p` operations, applied to a fresh document
+  with garbage collection off. A snapshot is kept every 64 operations; reaching a position
+  applies one snapshot and at most 63 operations, and moving forward from the shown position
+  applies only the operations in between. The view walks the replayed items: each unit carries
+  its author, whether it is part of the base, whether it was deleted by then and by which
+  operation (from the recorded delete sets), and whether the operation at the playhead made it.
+- **Derived marks.** Offline spans pair each cut with the next plug. A sync line is where
+  operations made offline reached the relay, grouped within 400 ms. The run ends at its last
+  event, not when it was handed over.
+- **Cost.** On a 5,000-update history (three clients typing, erasing and syncing), building the
+  operations and snapshots takes about 0.2 s and a random scrub step, replay plus view tree, has
+  a median of about 1 ms. The lanes draw their ticks twice, faint and full, and clip the full
+  layer at the playhead, so moving the playhead restyles one element per lane.
 
 ## Client documents and persistence
 

@@ -20,10 +20,11 @@
 
 ## Modules
 
-| Module | Scope                                                | State |
-| ------ | ---------------------------------------------------- | ----- |
-| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done  |
-| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done  |
+| Module | Scope                                                | State     |
+| ------ | ---------------------------------------------------- | --------- |
+| M1     | Own FugueMax CRDT in Rust, compiled to WebAssembly   | Done      |
+| M6     | OT engine, scenario runner and OT vs CRDT comparison | Done      |
+| M2     | Timeline scrubber                                    | In review |
 
 ## P1 — Local-only editor
 
@@ -156,3 +157,23 @@
   [observability.md](observability.md).
 - Published numbers in [benchmarks.md](benchmarks.md#sync-protocol): sync payload versus full
   state, time to converge after reconnect, fuzz statistics.
+
+## M2 — Timeline scrubber
+
+- The lab records every client's own updates whole, with time and author, cable cuts and when
+  the relay held each update; "Open in timeline" hands the recording to `/timeline`.
+- Updates join into operations (runs of typing or erasing that build only on older text), and a
+  snapshot cache every 64 operations replays any position; text is underlined in its author's
+  colour, deleted text is struck through with its deleter, and the operation at the playhead is
+  flagged and named in a side card with its id range, content, origins and delivery.
+- Scrubber: one lane per client with a tick per operation, hatched offline spans, dashed sync
+  lines, lime playhead, later ticks at 35 % opacity; play and pause at 1×, 4× or 16×, step by
+  operation or by sync; the lanes are a `slider` (arrow keys, Page Up/Down, Home, End, Space) and
+  take pointer scrubbing. A point can be saved as a new document.
+- Tests: recorder on lab runs (one update per keystroke, delivery after reconnect), replay end
+  equal to the converged clients, offline span, offline ops and the sync derived from a run,
+  attribution of inserts and deletions, run grouping (pauses, places, text that arrived during a
+  run), every position of a 400-update history in any order equal to applying the ops one by
+  one, a 5,000-update performance check, serialization; Playwright: scrubbing a lab run to the
+  start, middle and end by keyboard and pointer, hiding deleted text, step by sync, play and
+  pause, the empty state.
