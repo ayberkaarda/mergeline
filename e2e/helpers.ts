@@ -1,4 +1,4 @@
-import { expect, type Page } from '@playwright/test';
+import { expect, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test';
 
 /** Editable area of the document editor. */
 export const editorContent = (page: Page) =>
@@ -22,4 +22,30 @@ export async function waitForServiceWorker(page: Page): Promise<void> {
     await navigator.serviceWorker.ready;
   });
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+}
+
+/**
+ * Lets a test hold back what the relay sends to the pages of a context, and deliver it later in
+ * order. Edits made on two sides while both are held are truly concurrent, whatever the timing.
+ * Call before the context opens a page.
+ */
+export async function relayGate(context: BrowserContext) {
+  let held: [WebSocketRoute, string | Buffer][] | null = null;
+  await context.routeWebSocket(/\/rooms\//, (page) => {
+    const relay = page.connectToServer();
+    relay.onMessage((message) => {
+      if (held) held.push([page, message]);
+      else page.send(message);
+    });
+  });
+  return {
+    hold() {
+      held ??= [];
+    },
+    release() {
+      const messages = held ?? [];
+      held = null;
+      for (const [page, message] of messages) page.send(message);
+    },
+  };
 }
