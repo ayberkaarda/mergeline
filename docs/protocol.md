@@ -42,13 +42,13 @@ bytes are rejected. Text frames are not part of the protocol; the relay closes t
 End-to-end encrypted documents use five more types, described in
 [End-to-end encrypted rooms](#end-to-end-encrypted-rooms):
 
-| Type | Name           | Direction      | Fields                                                                                                                                                                                                   |
-| ---- | -------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 7    | SealedHello    | client → relay | `docId: string`, `token: string`, `proof: bytes`, `afterSeq: uint`                                                                                                                                       |
+| Type | Name           | Direction      | Fields                                                                                                                                                                                                                        |
+| ---- | -------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 7    | SealedHello    | client → relay | `docId: string`, `token: string`, `proof: bytes`, `afterSeq: uint`                                                                                                                                                            |
 | 8    | SealedDiff     | relay → client | `epoch: uint`, `lastSeq: uint`, `sinceSnapshot: uint`, `snapshotSeq: uint`, `baseDigest: bytes`, `snapshot: bytes`, `checkSeq: uint`, `check: bytes`, `count: uint`, `count × (seq: uint, bytes: bytes)`, `more: u8` (0 or 1) |
-| 9    | SealedAck      | relay → client | `ref: uint`, `seq: uint`, `status: u8` (0 stored, 1 stale, 2 refused)                                                                                                                                    |
+| 9    | SealedAck      | relay → client | `ref: uint`, `seq: uint`, `status: u8` (0 stored, 1 stale, 2 refused)                                                                                                                                                         |
 | 10   | SealedSnapshot | client → relay | `ref: uint`, `uptoSeq: uint`, `baseSeq: uint`, `baseDigest: bytes`, `snapshot: bytes`                                                                                                                                         |
-| 11   | Rotate         | client → relay | `ref: uint`, `epoch: uint`, `verifier: bytes`, `uptoSeq: uint`, `snapshot: bytes`                                                                                                                        |
+| 11   | Rotate         | client → relay | `ref: uint`, `epoch: uint`, `verifier: bytes`, `uptoSeq: uint`, `snapshot: bytes`                                                                                                                                             |
 
 - **Hello** opens a session (and may be repeated to resynchronise or to renew the token). `docId`
   must match the URL; `token` is the room token; `stateVector` is `Y.encodeStateVector(doc)`.
@@ -79,7 +79,7 @@ Example: `Ack { ref: 5 }` is the three bytes `01 03 05`.
 | 7    | HandshakeTimeout   | No Hello within the deadline (10 s by default)               |
 | 8    | KeyRequired        | The document is end-to-end encrypted; a plain Hello came     |
 | 9    | KeyRejected        | Wrong or rotated key                                         |
-| 10   | PlainRoom          | Sealed handshake refused because the room is plain            |
+| 10   | PlainRoom          | Sealed handshake refused because the room is plain           |
 
 ## Session
 

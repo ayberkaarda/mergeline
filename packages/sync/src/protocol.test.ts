@@ -248,7 +248,19 @@ describe('protocol codec', () => {
   it('refuses a SealedDiff whose entry count the frame cannot hold', () => {
     // Version, type, epoch, lastSeq, since, snapshotSeq, empty digest, empty snapshot,
     // checkSeq, empty check, count 100.
-    const frame = Uint8Array.of(PROTOCOL_VERSION, MessageType.SealedDiff, 0, 0, 0, 0, 0, 0, 0, 0, 100);
+    const frame = Uint8Array.of(
+      PROTOCOL_VERSION,
+      MessageType.SealedDiff,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      100,
+    );
     expect(() => decodeMessage(frame)).toThrow(ProtocolError);
   });
 

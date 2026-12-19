@@ -374,7 +374,8 @@ export class SyncProvider extends ObservableV2<SyncProviderEvents> {
     if (!this.#shouldConnect || this.#destroyed || this.#locked) {
       throw new RotationRefusedError('not connected to the relay');
     }
-    if (this.#rotationAbort) throw new RotationRefusedError('a key rotation is already in progress');
+    if (this.#rotationAbort)
+      throw new RotationRefusedError('a key rotation is already in progress');
 
     const controller = new AbortController();
     const { signal } = controller;

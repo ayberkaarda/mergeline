@@ -196,7 +196,12 @@ export function promoteKey(
             (key) => !beforeHandshake.pending?.some((earlier) => sameBytes(earlier, key)),
           )
         : undefined;
-      return { ...current, verifiedAt: now, staged, pending: pending?.length ? pending : undefined };
+      return {
+        ...current,
+        verifiedAt: now,
+        staged,
+        pending: pending?.length ? pending : undefined,
+      };
     }
     const fromRotation = current.pending?.some((key) => sameBytes(key, secret)) ?? false;
     return {
