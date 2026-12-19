@@ -121,6 +121,11 @@
   caret-color: var(--ink-1);
 }
 
+/* The writing surface shows its caret, not a focus ring. */
+.ml-root .ml-editor__content:focus-visible {
+  outline: none;
+}
+
 .ml-editor__content > :first-child {
   margin-top: 0;
 }
