@@ -439,7 +439,12 @@ function Text({ value }: { readonly value: string }) {
 function MeasureTable({ rows }: { readonly rows: readonly Row[] }) {
   const captionId = useId();
   return (
-    <section className="sc-card sc-scrollx cmp-table" aria-labelledby={captionId}>
+    <section
+      className="sc-card sc-scrollx cmp-table"
+      aria-labelledby={captionId}
+      // Scrolls sideways on narrow screens, so it has to be reachable by keyboard.
+      tabIndex={0}
+    >
       <table className="sc-table">
         <caption id={captionId} className="cmp-table__caption">
           Measured in this run

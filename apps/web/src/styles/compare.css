@@ -263,6 +263,11 @@
   padding: 4px 4px 0;
 }
 
+.cmp-table:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .cmp-table__caption {
   caption-side: top;
   text-align: left;
