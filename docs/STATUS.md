@@ -1,11 +1,11 @@
 # Status
 
-| Field          | Value                    |
-| -------------- | ------------------------ |
-| Current phase  | P3 — Lab page            |
-| Open PR        | P3 lab page (`feat/lab`) |
-| Last CI result | Green on `main`          |
-| Next step      | P4 — Inspector           |
+| Field          | Value                            |
+| -------------- | -------------------------------- |
+| Current phase  | P4 — Inspector                   |
+| Open PR        | P4 inspector (`feat/inspector`)  |
+| Last CI result | Green on `main`                  |
+| Next step      | P5 — Hardening and observability |
 
 ## Phases
 
@@ -14,8 +14,8 @@
 | P0    | Workspace, web app, relay, Compose, CI | Done      |
 | P1    | Local-only editor                      | Done      |
 | P2    | Sync protocol and relay                | Done      |
-| P3    | Lab page                               | In review |
-| P4    | Inspector                              | Planned   |
+| P3    | Lab page                               | Done      |
+| P4    | Inspector                              | In review |
 | P5    | Hardening and observability            | Planned   |
 
 ## Modules
@@ -83,3 +83,33 @@
   cut-edit-reconnect, latency with packet drop, three seeded random runs through the UI, four
   clients after the flaky-network scenario, each checking verdict, connections, queues and text
   in one observation.
+
+## P4 — Inspector
+
+- Docked under the lab: tabs Op log · Items · Clocks · Delete set, and a Follow control (a radio
+  group: A, B, … or Relay) that picks whose state is shown. With three or four clients it starts
+  as a 40 px bar that expands.
+- Everything is read from the documents, never mocked. Each client's updates are decoded as they
+  are made or received, and the relay's are decoded as it commits them, into a bounded op log
+  (newest 500 rows per party, runs of typing folded into one row): client, clock range, insert or
+  delete, content, left and right origins, and whether the relay has stored it yet.
+- Items: the struct store walked in document order, tombstones included, with each run's id,
+  origins and author. Lab clients keep deleted content (no garbage collection) so tombstones show
+  their text; the relay collects it and keeps only ids and lengths.
+- Decisive item: two items with the same parent, the same left origin and the same right origin,
+  made by different clients, were inserted concurrently at one position, and only the client id
+  ordered them (`1873 < 4120 → A left of B`). Only that case is explained, because it can be
+  proven from the store.
+- Clocks: every party's state vector with deficits against the union, and a two-way comparison
+  with the followed party (`lacks A:110–116`, `has B:0–9 that Client A lacks`). Delete set: the
+  followed party's deleted ranges with their content where it is kept.
+- The dock redraws at most once per animation frame, derives only what the open tab needs, and
+  does nothing while collapsed. New op-log rows fade from the accent tint over 900 ms (instant
+  with reduced motion).
+- Code: `packages/inspector` (op-log decoding and ring buffer, item walker, tie detector, clock
+  and delete-set helpers), `apps/web/src/lab/inspector/recorder.ts` (per-party recording and the
+  relay mirror), `apps/web/src/lab/Inspector.tsx` (the dock).
+- Tests: item walker, tie detector (the same-sentence scenario with ids 1873 and 4120, three-way
+  ties, inserts that had seen each other, split runs), op-log decoding and folding, ring buffer,
+  clock deltas, recorder; Playwright: the decisive card and item after the same-sentence
+  scenario, Follow changing the clock comparison, the four-client bar expanding.

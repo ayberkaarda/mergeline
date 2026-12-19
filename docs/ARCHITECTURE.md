@@ -39,7 +39,7 @@ flowchart LR
 | `apps/relay`         | Node 22 + `ws` relay: rooms, update log, compaction                  |
 | `packages/editor`    | Editor binding (TipTap on top of the CRDT document)                  |
 | `packages/sync`      | Custom sync provider: state-vector handshake, delta queue, reconnect |
-| `packages/inspector` | Reads CRDT internals and renders the op log and item origins         |
+| `packages/inspector` | Reads CRDT internals: decoded op log, item list with origins, ties   |
 | `deploy/`            | Docker Compose stack: Postgres, relay, web (nginx)                   |
 
 ## Critical path: offline edits on two clients, then reconnect
@@ -96,6 +96,30 @@ the room-token check; the lab page can run the same `RoomHost` in memory behind 
 Decisions are recorded in [ADR 0001](adr/0001-crdt-over-ot.md) (CRDT over OT) and
 [ADR 0002](adr/0002-custom-sync-provider.md) (custom provider). The relay must run as a single
 instance per database ([ADR 0003](adr/0003-single-relay-instance.md)).
+
+## Inspector
+
+The lab's Inspector shows one party's state at a time: a client or the relay.
+
+- **Recording.** `InspectorRecorder` (`apps/web/src/lab/inspector`) listens to each client
+  document's `update` event and tells local edits from remote ones by the transaction origin (the
+  sync provider applies remote updates). The relay's state comes from a mirror: the lab gives the
+  in-page `RoomHost` an update log that also applies every appended update to its own document,
+  and the relay appends right before it applies, so the mirror equals the relay's committed
+  state. Updates are decoded into rows (`packages/inspector`) and kept in a ring buffer of 500
+  rows per party.
+- **Acknowledged or queued.** A client's own row counts as acknowledged once the relay's state
+  vector (insertions) or delete set (deletions) covers it.
+- **Who deleted.** Yjs delete sets do not name the deleter. A row says who deleted only when it
+  is known: the client itself for local deletions, the sending connection at the relay.
+- **Tombstones.** Lab clients run with garbage collection off, so deleted items keep their
+  content and the Items tab can show it; the relay collects deleted content as in production.
+- **Decisive item.** Yjs integrates an item between its left and right origin and, among
+  competing items with the same left origin, puts the lower client id to the left. Two items with
+  the same parent and the same two origins from different clients were made without seeing each
+  other, so that comparison alone ordered them. The detector reports only this case.
+- **Cost.** The dock subscribes only while expanded, redraws once per animation frame and walks
+  the store only when the followed document changed.
 
 ## Client documents and persistence
 
