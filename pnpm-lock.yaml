@@ -276,6 +276,9 @@ importers:
       react-dom:
         specifier: ^19.3.1
         version: 19.3.1(react@19.3.1)
+      yjs:
+        specifier: ^13.6.33
+        version: 13.6.33
     devDependencies:
       '@testing-library/dom':
         specifier: ^10.4.2
@@ -310,9 +313,6 @@ importers:
       workbox-window:
         specifier: ^7.4.1
         version: 7.4.1
-      yjs:
-        specifier: ^13.6.33
-        version: 13.6.33
 
   packages/crdt-wasm:
     devDependencies:

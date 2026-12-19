@@ -24,10 +24,29 @@ export interface LinkStats {
   connections: number;
 }
 
+/** A frame put on the wire, as reported to {@link SimulatedLinkOptions.onFrame}. */
+export interface LinkFrame {
+  /** Unique per link. */
+  id: number;
+  /** `up` travels from the client to the server, `down` from the server to the client. */
+  direction: 'up' | 'down';
+  frame: Uint8Array;
+  /** When the frame was sent and when it is due to arrive (ms since the epoch). */
+  sentAt: number;
+  arriveAt: number;
+}
+
+/** How a frame left the wire: it arrived, or the connection was cut while it travelled. */
+export type FrameOutcome = 'delivered' | 'cut';
+
 export interface SimulatedLinkOptions extends Partial<LinkConditions> {
   accept: AcceptFn;
   /** Random source in [0, 1); injectable for reproducible runs. */
   random?: () => number;
+  /** Called for every frame put on the wire (lost frames are counted in stats, not reported). */
+  onFrame?: (frame: LinkFrame) => void;
+  /** Called once a reported frame has arrived or was discarded by a cut. */
+  onFrameSettled?: (id: number, outcome: FrameOutcome) => void;
 }
 
 const CLOSE_ABNORMAL = 1006;
@@ -43,29 +62,50 @@ interface Connection {
 /** One direction of a connection: delivers frames in order after the configured delay. */
 class Lane {
   #lastDelivery = 0;
-  #timers = new Set<ReturnType<typeof setTimeout>>();
+  #timers = new Map<ReturnType<typeof setTimeout>, number | undefined>();
+  #immediate = new Set<number>();
 
-  constructor(readonly link: SimulatedLink) {}
+  constructor(
+    readonly link: SimulatedLink,
+    readonly direction: LinkFrame['direction'],
+  ) {}
 
-  push(deliver: () => void): void {
+  /** Schedules `deliver` after the link delay; `frame` is reported to the link's observer. */
+  push(deliver: () => void, frame?: Uint8Array): void {
     const { latencyMs, jitterMs } = this.link.conditions;
+    const now = Date.now();
     if (latencyMs <= 0 && jitterMs <= 0 && this.#timers.size === 0) {
-      queueMicrotask(deliver);
+      const id = frame && this.link.reportFrame(this.direction, frame, now, now);
+      if (id !== undefined) this.#immediate.add(id);
+      queueMicrotask(() => {
+        if (id !== undefined) {
+          if (!this.#immediate.delete(id)) return;
+          this.link.settleFrame(id, 'delivered');
+        }
+        deliver();
+      });
       return;
     }
     const jitter = jitterMs > 0 ? this.link.random() * jitterMs : 0;
-    const at = Math.max(Date.now() + latencyMs + jitter, this.#lastDelivery);
+    const at = Math.max(now + latencyMs + jitter, this.#lastDelivery);
     this.#lastDelivery = at;
+    const id = frame && this.link.reportFrame(this.direction, frame, now, at);
     const timer = setTimeout(() => {
       this.#timers.delete(timer);
+      if (id !== undefined) this.link.settleFrame(id, 'delivered');
       deliver();
-    }, at - Date.now());
-    this.#timers.add(timer);
+    }, at - now);
+    this.#timers.set(timer, id);
   }
 
   clear(): void {
-    for (const timer of this.#timers) clearTimeout(timer);
+    for (const [timer, id] of this.#timers) {
+      clearTimeout(timer);
+      if (id !== undefined) this.link.settleFrame(id, 'cut');
+    }
     this.#timers.clear();
+    for (const id of this.#immediate) this.link.settleFrame(id, 'cut');
+    this.#immediate.clear();
   }
 }
 
@@ -87,11 +127,47 @@ export class SimulatedLink {
   readonly random: () => number;
   readonly #accept: AcceptFn;
   readonly #connections = new Set<Connection>();
+  readonly #onFrame: SimulatedLinkOptions['onFrame'];
+  readonly #onFrameSettled: SimulatedLinkOptions['onFrameSettled'];
+  #nextFrameId = 1;
+  #inFlight = 0;
 
-  constructor({ accept, random = Math.random, ...conditions }: SimulatedLinkOptions) {
+  constructor({
+    accept,
+    random = Math.random,
+    onFrame,
+    onFrameSettled,
+    ...conditions
+  }: SimulatedLinkOptions) {
     this.#accept = accept;
     this.random = random;
+    this.#onFrame = onFrame;
+    this.#onFrameSettled = onFrameSettled;
     this.conditions = { online: true, latencyMs: 0, jitterMs: 0, dropRate: 0, ...conditions };
+  }
+
+  /** Frames on the wire right now, in both directions. */
+  get inFlight(): number {
+    return this.#inFlight;
+  }
+
+  /** @internal */
+  reportFrame(
+    direction: LinkFrame['direction'],
+    frame: Uint8Array,
+    sentAt: number,
+    arriveAt: number,
+  ): number {
+    const id = this.#nextFrameId++;
+    this.#inFlight++;
+    this.#onFrame?.({ id, direction, frame, sentAt, arriveAt });
+    return id;
+  }
+
+  /** @internal */
+  settleFrame(id: number, outcome: FrameOutcome): void {
+    this.#inFlight--;
+    this.#onFrameSettled?.(id, outcome);
   }
 
   /** Connects or cuts the cable. Cutting closes every open connection on both ends. */
@@ -125,8 +201,8 @@ export class SimulatedLink {
     };
 
     const connection: Connection = {
-      toClient: new Lane(this),
-      toServer: new Lane(this),
+      toClient: new Lane(this, 'down'),
+      toServer: new Lane(this, 'up'),
       cut: (info) => finish(info, true),
     };
 
@@ -147,7 +223,7 @@ export class SimulatedLink {
           this.stats.framesDown++;
           this.stats.bytesDown += frame.length;
           const copy = frame.slice();
-          connection.toClient.push(() => !closed && handlers.onMessage(copy));
+          connection.toClient.push(() => !closed && handlers.onMessage(copy), copy);
         },
         // The server hung up: the client learns about it after the link delay.
         close: (code, reason) => {
@@ -168,7 +244,7 @@ export class SimulatedLink {
         this.stats.framesUp++;
         this.stats.bytesUp += data.length;
         const copy = data.slice();
-        connection.toServer.push(() => !closed && server?.receive(copy));
+        connection.toServer.push(() => !closed && server?.receive(copy), copy);
       },
       close: (code = 1000, reason = '') => finish({ code, reason }, true),
     };

@@ -8,6 +8,10 @@ export interface DocumentEditorProps {
   readonly document: CollaborativeDocument;
   readonly className?: string;
   readonly autoFocus?: boolean;
+  /** Shows the block format bar above the text (default `true`). */
+  readonly toolbar?: boolean;
+  /** Accessible name of the editable area. */
+  readonly label?: string;
 }
 
 /** Schema kept deliberately small: paragraphs, headings, lists, bold and italic. */
@@ -31,7 +35,13 @@ function baseExtensions() {
 }
 
 /** Rich-text-light editor bound to a {@link CollaborativeDocument}. */
-export function DocumentEditor({ document, className, autoFocus = false }: DocumentEditorProps) {
+export function DocumentEditor({
+  document,
+  className,
+  autoFocus = false,
+  toolbar = true,
+  label = 'Document content',
+}: DocumentEditorProps) {
   const editor = useEditor(
     {
       extensions: [...baseExtensions(), ...document.editorBinding()],
@@ -41,7 +51,7 @@ export function DocumentEditor({ document, className, autoFocus = false }: Docum
           class: 'ml-editor__content',
           role: 'textbox',
           'aria-multiline': 'true',
-          'aria-label': 'Document content',
+          'aria-label': label,
           spellcheck: 'true',
         },
       },
@@ -51,7 +61,7 @@ export function DocumentEditor({ document, className, autoFocus = false }: Docum
 
   return (
     <div className={className ? `ml-editor ${className}` : 'ml-editor'}>
-      <EditorToolbar editor={editor} />
+      {toolbar && <EditorToolbar editor={editor} />}
       <EditorContent editor={editor} className="ml-editor__surface" />
     </div>
   );

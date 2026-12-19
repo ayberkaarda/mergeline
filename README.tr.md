@@ -264,7 +264,7 @@ Belgeler şifrelenmez: relay her güncellemeyi saklar ve okuyabilir.
 | P0  | Çalışma alanı, web uygulaması ve relay iskeletleri, Docker Compose, CI                                                                           | Tamamlandı |
 | P1  | Yalnızca yerel editör: TipTap, IndexedDB kalıcılığı, belge listesi, çevrimdışı PWA                                                               | Tamamlandı |
 | P2  | Senkronizasyon protokolü ve relay: ikili protokol, `SyncProvider`, odalar, SQLite veya Postgres'te güncelleme günlüğü ve snapshot'lar, token'lar | Tamamlandı |
-| P3  | Lab sayfası: simüle bir ağ üzerinde yan yana birkaç istemci                                                                                      | Planlandı  |
+| P3  | Lab sayfası: simüle bir ağ üzerinde yan yana birkaç istemci                                                                                      | Tamamlandı |
 | P4  | Inspector: op log ve CRDT iç yapısı                                                                                                              | Planlandı  |
 | P5  | Sağlamlaştırma ve gözlemlenebilirlik                                                                                                             | Planlandı  |
 

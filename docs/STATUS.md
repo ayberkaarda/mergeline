@@ -9,14 +9,14 @@
 
 ## Phases
 
-| Phase | Scope                                  | State   |
-| ----- | -------------------------------------- | ------- |
-| P0    | Workspace, web app, relay, Compose, CI | Done    |
-| P1    | Local-only editor                      | Done    |
-| P2    | Sync protocol and relay                | Done    |
-| P3    | Lab page                               | Planned |
-| P4    | Inspector                              | Planned |
-| P5    | Hardening and observability            | Planned |
+| Phase | Scope                                  | State     |
+| ----- | -------------------------------------- | --------- |
+| P0    | Workspace, web app, relay, Compose, CI | Done      |
+| P1    | Local-only editor                      | Done      |
+| P2    | Sync protocol and relay                | Done      |
+| P3    | Lab page                               | In review |
+| P4    | Inspector                              | Planned   |
+| P5    | Hardening and observability            | Planned   |
 
 ## Modules
 
@@ -53,3 +53,33 @@
 - Tests: codec fuzzing, room-host race regressions, provider over a lossy link, integration over
   real WebSockets against SQLite and Postgres, Playwright with two browser contexts (concurrent
   edits, offline edits, late join).
+
+## P3 — Lab page
+
+- `/lab`: two to four simulated clients side by side, each with its own Yjs document, sync
+  provider and `SimulatedLink` to one in-page `RoomHost` over a `MemoryUpdateLog`. Nothing is
+  written to IndexedDB, and no client shares state with another except through the relay.
+- Per client: cable switch (cut, reconnecting with the backoff countdown, online), latency,
+  jitter and packet drop, queued updates, link statistics (frames up and down, frames lost) and
+  the state vector. Three or four clients use compact panes with the network ranges behind a
+  toggle and a one-line relay summary.
+- Convergence badge with a 64-bit FNV-1a hash of each replica's state vector and content:
+  converged when every replica has the same hash and nothing is queued or on the wire, syncing
+  while connected clients still have updates travelling, diverged otherwise (one hash per group
+  of identical replicas).
+- Relay lane: wire diagram with frames travelling at the simulated latency (hidden when reduced
+  motion is requested), recent messages folded by kind, updates held by a cut-off client.
+- Editor: remote carets and selections through awareness, and text written since the scenario
+  started marked in its author's colour.
+- Scenarios (same sentence with one client offline, flaky network with four clients, line
+  deleted while edited offline, slow link), reset, and an in-page fuzzer (100 random edits,
+  deletions and cable cuts, then every cable plugged back in).
+- Converged means every client is connected and synced, nothing is queued or on the wire, and
+  the full canonical states (state vector, delete set, content) are equal; the hash is only the
+  displayed fingerprint. Periodic re-handshakes neither resend acknowledged deletions nor make a
+  synced client look busy.
+- Tests: hash and verdict units, lab session runs on virtual time (cut and reconnect, latency and
+  loss, late joiners, every scenario, ten fuzz seeds, idle re-handshakes); Playwright:
+  cut-edit-reconnect, latency with packet drop, three seeded random runs through the UI, four
+  clients after the flaky-network scenario, each checking verdict, connections, queues and text
+  in one observation.

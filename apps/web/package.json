@@ -17,7 +17,8 @@
     "@mergeline/editor": "workspace:*",
     "@mergeline/sync": "workspace:*",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "yjs": "^13.6.33"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.2",
@@ -30,7 +31,6 @@
     "vite": "^8.4.4",
     "vite-plugin-pwa": "^2.0.0",
     "vitest": "^5.1.2",
-    "workbox-window": "^7.4.1",
-    "yjs": "^13.6.33"
+    "workbox-window": "^7.4.1"
   }
 }
