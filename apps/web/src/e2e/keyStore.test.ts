@@ -165,8 +165,7 @@ describe('key store', () => {
       Array.from({ length: 10 }, () => beginRotation(id, secret, generateSecret())),
     );
     expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(
-      markPlain,
-  MAX_PENDING_KEYS,
+      MAX_PENDING_KEYS,
     );
     expect((await getKey(id))!.pending).toHaveLength(MAX_PENDING_KEYS);
   });
