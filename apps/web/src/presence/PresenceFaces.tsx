@@ -194,18 +194,31 @@ function IdentityPanel({
   readonly onClose: () => void;
 }) {
   const [draft, setDraft] = useState(self.name);
+  const [edited, setEdited] = useState(false);
+  // Until the user types, the field follows a rename made elsewhere (another tab), so leaving it
+  // never sends back the name it showed when the form opened.
+  if (!edited && draft !== self.name) setDraft(self.name);
   const inputId = useId();
   const hintId = useId();
   const input = useRef<HTMLInputElement>(null);
   // Read by the commit that runs when the form closes, after the last render.
-  const latest = useRef({ draft: self.name, self, onChange, discarded: false, sent: self.name });
+  const latest = useRef({
+    draft: self.name,
+    edited: false,
+    self,
+    onChange,
+    discarded: false,
+    sent: self.name,
+  });
   useLayoutEffect(() => {
-    Object.assign(latest.current, { draft, self, onChange });
+    Object.assign(latest.current, { draft, edited, self, onChange });
   });
 
   const commit = useCallback(() => {
-    const { draft: name, self: current, onChange: change, discarded, sent } = latest.current;
-    if (discarded || name === current.name || name === sent || !cleanPresenceName(name)) return;
+    const { draft: name, edited: typed, self: current, onChange: change } = latest.current;
+    const { discarded, sent } = latest.current;
+    if (discarded || !typed || name === current.name || name === sent) return;
+    if (!cleanPresenceName(name)) return;
     latest.current.sent = name;
     change({ name });
   }, []);
@@ -243,7 +256,10 @@ function IdentityPanel({
           autoComplete="nickname"
           spellCheck={false}
           aria-describedby={hintId}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setEdited(true);
+          }}
           onBlur={commit}
           onKeyDown={(event) => {
             if (event.key !== 'Enter') return;

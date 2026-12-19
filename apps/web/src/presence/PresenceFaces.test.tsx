@@ -120,6 +120,20 @@ describe('PresenceFaces', () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it('follows a rename from another tab until the user types', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<PresenceFaces peers={[]} self={SELF} onChange={onChange} />);
+    fireEvent.click(screen.getByRole('button', { name: /^You: Ada/ }));
+    const field = screen.getByRole<HTMLInputElement>('textbox', { name: 'Your name' });
+    rerender(<PresenceFaces peers={[]} self={{ ...SELF, name: 'Ann' }} onChange={onChange} />);
+    expect(field.value).toBe('Ann');
+    // Picking a colour leaves the field: nothing was typed, so no name is sent back.
+    fireEvent.blur(field);
+    fireEvent.click(screen.getByRole('radio', { name: 'Cyan' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({ slot: 'd' });
+  });
+
   it('lists everyone by full name from the faces, for keyboard and touch', () => {
     const peers = ['Tomas Lindqvist', 'Mira', 'C3', 'D4', 'E5'].map((name, index) =>
       peer(index + 1, name),
